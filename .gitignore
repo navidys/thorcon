@@ -1,4 +1,10 @@
 .zig-cache/
+zig-cache/
 zig-out/
 zig-pkg/
-*.o
+test-out/
+.coverage/
+bin/
+tutorial/
+config.json
+docs/*bkp
