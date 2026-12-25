@@ -91,16 +91,15 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 }
 
 fn usage(io: std.Io) !void {
-    var buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.print("Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]\n\n", .{});
-    try stdout.print("  -d, --detach                 run in background with stdio on /dev/null (incompatible with -i and -t)\n", .{});
-    try stdout.print("  -i, --interactive            {s}\n", .{"forward stdin (use -it for terminal input)"});
-    try stdout.print("  -t, --tty                    {s}\n", .{"allocate a dedicated PTY"});
-    try stdout.print("  -u, --user=UID[:GID]         {s}\n", .{"set numeric IDs (default GID from PID 1), clear supplementary groups"});
-    try stdout.print("      --cwd=CWD                {s}\n", .{"current working directory"});
-    try stdout.print("  -h, --help                   {s}\n\n", .{"display help and exit"});
-    try stdout.flush();
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]
+        \\
+        \\  -d, --detach           run in background with stdio on /dev/null (incompatible with -i and -t)
+        \\  -i, --interactive      forward stdin (use -it for terminal input)
+        \\  -t, --tty              allocate a dedicated PTY
+        \\  -u, --user=UID[:GID]   set numeric IDs (default GID from PID 1), clear supplementary groups
+        \\      --cwd=CWD          current working directory
+        \\  -h, --help             display help and exit
+        \\
+    );
 }
