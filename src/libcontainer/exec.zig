@@ -34,6 +34,7 @@ pub const ExecConfig = struct {
     argv: [*:null]?[*:0]u8,
     cwd: [*:0]const u8 = "/",
     user: ?[]const u8 = null,
+    env: []const []const u8 = &.{},
     interactive: bool = false,
     tty: bool = false,
     detach: bool = false,
@@ -114,6 +115,8 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         return error.InvalidExecConfiguration;
     if (config.detach and (config.interactive or config.tty))
         return error.DetachIncompatibleWithInteractiveOrTty;
+    var overrides = try environmentOverrides(allocator, config.env);
+    defer overrides.deinit(allocator);
     const user = if (config.user) |value| try ExecUser.parse(value) else null;
     if (c.geteuid() != 0) return error.RootRequired;
     for ([_]c_int{ 0, 1, 2 }) |fd| {
@@ -177,7 +180,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         const rec = &parsed.value;
         if (rec.status != .running) return error.ContainerNotRunning;
 
-        var target = try openTarget(a, rec);
+        var target = try openTarget(a, rec, &overrides);
         defer target.deinit();
         if (user) |override| override.apply(&target.identity);
 
@@ -223,7 +226,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     return code;
 }
 
-fn openTarget(a: std.mem.Allocator, rec: *state.Record) !Target {
+fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment) !Target {
     var t: Target = .{};
     errdefer t.deinit();
 
@@ -276,7 +279,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record) !Target {
     if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
-    t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"));
+    t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
 
     const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
     t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
@@ -504,12 +507,30 @@ fn field(status: []const u8, name: []const u8) ![]const u8 {
     return error.InvalidProcIdentity;
 }
 
-fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8) ![*:null]?[*:0]u8 {
+const Environment = std.StringArrayHashMapUnmanaged([]const u8);
+
+fn environmentOverrides(a: std.mem.Allocator, entries: []const []const u8) !Environment {
+    var result: Environment = .empty;
+    errdefer result.deinit(a);
+    for (entries) |entry| {
+        const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
+        if (sep == 0 or std.mem.indexOfScalar(u8, entry, 0) != null) return error.InvalidEnvironment;
+        try result.put(a, entry[0..sep], entry);
+    }
+    return result;
+}
+
+fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const Environment) ![*:null]?[*:0]u8 {
     var items: std.ArrayList(?[*:0]u8) = .empty;
     var it = std.mem.splitScalar(u8, bytes, 0);
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, entry, '=') == null) return error.InvalidEnvironment;
+        const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
+        // Remove every inherited copy so getenv and execvp see the override.
+        if (overrides.contains(entry[0..sep])) continue;
+        try items.append(a, (try a.dupeZ(u8, entry)).ptr);
+    }
+    for (overrides.values()) |entry| {
         try items.append(a, (try a.dupeZ(u8, entry)).ptr);
     }
     const result = try a.allocSentinel(?[*:0]u8, items.items.len, null);
@@ -987,4 +1008,21 @@ test "effective credentials and status parsing" {
     try std.testing.expectEqualSlices(c.gid_t, &.{ 10, 20 }, id.groups);
     try std.testing.expectEqual(@as(u8, 143), decodeStatus(15));
     try std.testing.expectEqual(@as(u8, 42), decodeStatus(42 << 8));
+}
+
+test "exec environment replaces duplicates and preserves empty values and equals signs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const overrides = try environmentOverrides(a, &.{ "PATH=/first", "EMPTY=", "PATH=/last", "TOKEN=a=b" });
+    const env = try parseEnvironment(a, "PATH=/bin\x00PATH_EXT=keep\x00PATH=/other\x00", &overrides);
+    const expected = [_][]const u8{ "PATH_EXT=keep", "PATH=/last", "EMPTY=", "TOKEN=a=b" };
+    for (expected, 0..) |entry, i| try std.testing.expectEqualStrings(entry, std.mem.span(env[i].?));
+    try std.testing.expect(env[expected.len] == null);
+}
+
+test "exec environment requires a nonempty key and explicit value" {
+    for ([_][]const u8{ "", "KEY", "=value", "KEY=a\x00b" }) |entry| {
+        try std.testing.expectError(error.InvalidEnvironment, environmentOverrides(std.testing.allocator, &.{ "A=1", entry }));
+    }
 }

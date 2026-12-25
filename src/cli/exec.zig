@@ -8,6 +8,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
         \\-d, --detach         run in the background without stdin or a TTY.
+        \\-e, --env <str>...   set KEY=VALUE for this command (repeatable).
         \\-i, --interactive    forward stdin (use -it for terminal input).
         \\-t, --tty            allocate a dedicated PTY.
         \\-u, --user <str>     run as numeric UID[:GID].
@@ -84,6 +85,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         .argv = argv.ptr,
         .cwd = cwd_z.ptr,
         .user = res.args.user,
+        .env = res.args.env,
         .interactive = res.args.interactive != 0,
         .detach = res.args.detach != 0,
         .tty = res.args.tty != 0,
@@ -95,6 +97,7 @@ fn usage(io: std.Io) !void {
         \\Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]
         \\
         \\  -d, --detach           run in background with stdio on /dev/null (incompatible with -i and -t)
+        \\  -e, --env=KEY=VALUE    set a variable for this command (repeatable, last value wins)
         \\  -i, --interactive      forward stdin (use -it for terminal input)
         \\  -t, --tty              allocate a dedicated PTY
         \\  -u, --user=UID[:GID]   set numeric IDs (default GID from PID 1), clear supplementary groups
