@@ -7,6 +7,7 @@ const state = @import("cli/state.zig");
 const delete = @import("cli/delete.zig");
 const kill = @import("cli/kill.zig");
 const list = @import("cli/list.zig");
+const exec = @import("cli/exec.zig");
 
 const VERSION: []const u8 = "0.1.0-dev";
 
@@ -18,6 +19,7 @@ const SubCommands = enum {
     delete,
     kill,
     list,
+    exec,
 };
 
 const main_parsers = .{
@@ -74,6 +76,10 @@ pub fn main(init: std.process.Init) !void {
         .delete => try delete.exec(init, &iter, res),
         .kill => try kill.exec(init, &iter, res),
         .list => try list.exec(init, &iter, res),
+        .exec => {
+            const exit_code = try exec.exec(init, &iter, res);
+            std.process.exit(exit_code);
+        },
     }
 }
 
@@ -86,6 +92,7 @@ fn usage(io: std.Io) !void {
     try stdout.print("COMMANDS:\n", .{});
     try stdout.print("        create   - {s}\n", .{"create a container"});
     try stdout.print("        delete   - {s}\n", .{"remove definition for a container"});
+    try stdout.print("        exec     - {s}\n", .{"exec a command in a running container"});
     try stdout.print("        kill     - {s}\n", .{"send a signal to the container init process"});
     try stdout.print("        list     - {s}\n", .{"list known containers"});
     try stdout.print("        start    - {s}\n", .{"start a container"});

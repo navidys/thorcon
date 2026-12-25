@@ -1,6 +1,7 @@
 pub const cgroup = @import("cgroup.zig");
 pub const config = @import("config.zig");
 pub const credentials = @import("credentials.zig");
+pub const exec = @import("exec.zig");
 pub const init = @import("init.zig");
 pub const monitor = @import("monitor.zig");
 pub const namespace = @import("namespace.zig");
@@ -9,3 +10,4 @@ pub const rootfs = @import("rootfs.zig");
 pub const runtime = @import("runtime.zig");
 pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");
+pub const terminal = @import("terminal.zig");

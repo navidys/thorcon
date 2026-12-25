@@ -15,6 +15,7 @@ const runconfig = @import("config.zig");
 const state = @import("state.zig");
 const sync = @import("sync.zig");
 const terminal = @import("terminal.zig");
+const exec_process = @import("exec.zig");
 
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
@@ -106,6 +107,14 @@ const Mode = enum { foreground, detached };
 // The inferred error sets preserve errors returned by state/sync/config,
 // including allocation and JSON errors, rather than hiding diagnostics.
 // ------------------------------------------------------------------
+
+pub const ExecConfig = exec_process.ExecConfig;
+
+/// Run an additional foreground command in an already-running container.
+/// This does not change the recorded PID 1 or its OCI lifecycle state.
+pub fn exec(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
+    return exec_process.run(allocator, config);
+}
 
 pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
     const ns_config = try validateConfig(config, .detached);

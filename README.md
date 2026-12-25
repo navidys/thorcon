@@ -56,7 +56,7 @@ Edit config.json and modify process section to run sleep 30
 | checkpoint | checkpoint a container                        |       |
 | create     | create a container                            | ✅    |
 | delete     | remove definition for a container             | ✅    |
-| exec       | exec a command in a running container         |       |
+| exec       | exec a command in a running container         | 🔶    |
 | list       | list known containers                         | ✅    |
 | mounts     | add or remove mounts from a running container |       |
 | kill       | send a signal to the container init process   | ✅    |
