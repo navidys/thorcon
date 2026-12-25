@@ -26,11 +26,11 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     if (res.args.help != 0)
         return usage(init.io);
 
-    const rootdir = main_args.args.root orelse libcontainer.state.default_root;
+    const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
     try libcontainer.runtime.delete(
         allocator,
-        rootdir,
+        root_dir,
         container_name,
     );
 }

@@ -57,7 +57,7 @@ Edit config.json and modify process section to run sleep 30
 | create     | create a container                            | ✅    |
 | delete     | remove definition for a container             | ✅    |
 | exec       | exec a command in a running container         |       |
-| list       | list known containers                         | 🔶    |
+| list       | list known containers                         | ✅    |
 | mounts     | add or remove mounts from a running container |       |
 | kill       | send a signal to the container init process   | ✅    |
 | run        | run a container                               |       |

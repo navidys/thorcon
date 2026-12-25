@@ -27,6 +27,8 @@ const c = @cImport({
     @cInclude("sys/file.h");
     @cInclude("sys/vfs.h");
     @cInclude("sys/syscall.h");
+    @cInclude("dirent.h");
+    @cInclude("stdlib.h");
 });
 
 pub const RuntimeConfig = struct {
@@ -39,6 +41,19 @@ pub const RuntimeConfig = struct {
     state_root: []const u8 = state.default_root,
     create_timeout_ms: u32 = sync.default_create_timeout_ms,
     start_timeout_ms: u32 = sync.default_start_timeout_ms,
+};
+
+pub const ContainerInfo = struct {
+    id: []const u8,
+    pid: u32,
+    status: state.Status,
+    bundle: []const u8,
+    created_at: ?i64 = null,
+
+    fn deinit(self: ContainerInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.bundle);
+    }
 };
 
 pub const RuntimeError = error{
@@ -67,6 +82,13 @@ pub const RuntimeError = error{
     ProcessNotFound,
     PidfdUnavailable,
     StartOutcomeUnknown,
+};
+
+pub const CollectError = error{
+    InvalidStateRoot,
+    InsecureStateDirectory,
+    OpenStateFailed,
+    ReadDirectoryFailed,
 };
 
 const pending_name = "start.pending";
@@ -259,6 +281,157 @@ pub fn deleteAt(
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     try deleteLocked(allocator, &dir, &parsed.value);
+}
+
+pub fn freeRows(allocator: std.mem.Allocator, rows: []ContainerInfo) void {
+    for (rows) |row| row.deinit(allocator);
+    allocator.free(rows);
+}
+
+pub fn collect(
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+) ![]ContainerInfo {
+    var rows: std.ArrayList(ContainerInfo) = .empty;
+    errdefer {
+        for (rows.items) |row| row.deinit(allocator);
+        rows.deinit(allocator);
+    }
+
+    if (root_dir.len == 0 or root_dir[0] != '/' or
+        std.mem.indexOfScalar(u8, root_dir, 0) != null)
+    {
+        return error.InvalidStateRoot;
+    }
+
+    const clean_root = std.mem.trimEnd(u8, root_dir, "/");
+    if (clean_root.len == 0)
+        return error.InvalidStateRoot;
+
+    const root_z = try allocator.dupeZ(u8, clean_root);
+    defer allocator.free(root_z);
+
+    const root_fd = c.open(
+        root_z.ptr,
+        c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC,
+    );
+
+    if (root_fd < 0) {
+        const err = std.c._errno().*;
+        if (err == c.ENOENT)
+            return rows.toOwnedSlice(allocator);
+        return collectFailed("open state root", err, error.OpenStateFailed);
+    }
+
+    // fdopendir() assumes ownership on success.
+    var own_fd = true;
+    defer {
+        if (own_fd)
+            _ = c.close(root_fd);
+    }
+
+    // Match StateDir.open()'s private root ownership policy.
+    var root_stat: c.struct_stat = undefined;
+    if (c.fstat(root_fd, &root_stat) != 0)
+        return collectFailed("fstat state root", std.c._errno().*, error.OpenStateFailed);
+    if (root_stat.st_uid != c.geteuid() or
+        (root_stat.st_mode & 0o077) != 0)
+    {
+        return error.InsecureStateDirectory;
+    }
+
+    const stream = c.fdopendir(root_fd);
+    if (stream == null)
+        return collectFailed("fdopendir state root", std.c._errno().*, error.ReadDirectoryFailed);
+    own_fd = false;
+    defer _ = c.closedir(stream);
+
+    while (true) {
+        // readdir returns null on EOF or error; errno distinguishes them.
+        std.c._errno().* = 0;
+        const entry_or_null: ?*c.struct_dirent = c.readdir(stream);
+        const entry = entry_or_null orelse {
+            const err = std.c._errno().*;
+            if (err != 0)
+                return collectFailed("readdir state root", err, error.ReadDirectoryFailed);
+            break;
+        };
+
+        // The readdir buffer is borrowed until the next call. Each row
+        // duplicates the strings it needs before advancing the iterator.
+        const name_z: [*:0]const u8 = @ptrCast(&entry.d_name);
+        const id = std.mem.span(name_z);
+
+        // Skip "." / ".." and any name that isn't a valid Thorcon ID.
+        state.validateId(id) catch continue;
+
+        // Do not rely on d_type (which may be DT_UNKNOWN). Never follow
+        // symlinks, and ignore ordinary files under the runtime root.
+        var info: c.struct_stat = undefined;
+        if (c.fstatat(root_fd, name_z, &info, c.AT_SYMLINK_NOFOLLOW) != 0) {
+            const err = std.c._errno().*;
+            if (err == c.ENOENT)
+                continue;
+            return collectFailed("fstatat container directory", err, error.ReadDirectoryFailed);
+        }
+
+        const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
+        if (kind != @as(c.mode_t, @intCast(c.S_IFDIR)))
+            continue;
+
+        if (try readContainer(allocator, clean_root, id)) |row| {
+            rows.append(allocator, row) catch |err| {
+                row.deinit(allocator);
+                return err;
+            };
+        }
+    }
+
+    // Stable output regardless of filesystem enumeration order.
+    std.mem.sort(ContainerInfo, rows.items, {}, lessThan);
+    return rows.toOwnedSlice(allocator);
+}
+
+fn readContainer(
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+    id: []const u8,
+) !?ContainerInfo {
+    var dir = state.StateDir.open(allocator, root_dir, id) catch |err| switch (err) {
+        error.ContainerNotFound => return null,
+        else => return err,
+    };
+    defer dir.deinit();
+
+    // This persists running/created -> stopped if the recorded process
+    // disappeared, became a zombie, or its PID was reused.
+    const parsed = dir.loadFresh() catch |err| switch (err) {
+        error.StateNotReady => return null,
+        else => return err,
+    };
+    defer parsed.deinit();
+
+    const record = &parsed.value;
+    const owned_id = try allocator.dupe(u8, record.id);
+    errdefer allocator.free(owned_id);
+    const owned_bundle = try allocator.dupe(u8, record.bundle);
+
+    return .{
+        .id = owned_id,
+        .pid = record.pid,
+        .status = record.status,
+        .bundle = owned_bundle,
+        .created_at = record.created_at,
+    };
+}
+
+fn lessThan(_: void, a: ContainerInfo, b: ContainerInfo) bool {
+    return std.mem.lessThan(u8, a.id, b.id);
+}
+
+fn collectFailed(operation: []const u8, err: c_int, result: CollectError) CollectError {
+    std.log.err("{s} failed: errno={d}", .{ operation, err });
+    return result;
 }
 
 // ------------------------------------------------------------------
