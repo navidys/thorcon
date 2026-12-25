@@ -89,6 +89,7 @@ pub fn setup(
     // 10. Mount virtual filesystems.
     try mountProc();
     try mountSys();
+    try mountCgroup();
     try mountDev();
     try mountDevPts();
     try mountDevShm();
@@ -194,6 +195,22 @@ fn mountProc() RootfsError!void {
         .target = "/proc",
         .filesystem = "proc",
         .flags = c.MS_NOSUID |
+            c.MS_NODEV |
+            c.MS_NOEXEC,
+    });
+}
+
+// --------------------------------------------------
+// //sys/fs/cgroup
+// --------------------------------------------------
+
+fn mountCgroup() RootfsError!void {
+    try mountFilesystem(.{
+        .source = "cgroup2",
+        .target = "/sys/fs/cgroup",
+        .filesystem = "cgroup2",
+        .flags = c.MS_RDONLY |
+            c.MS_NOSUID |
             c.MS_NODEV |
             c.MS_NOEXEC,
     });

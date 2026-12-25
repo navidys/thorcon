@@ -14,6 +14,12 @@ pub const InitConfig = struct {
     credentials: credentials.CredentialsConfig,
 };
 
+pub fn prepare(config: InitConfig) !void {
+    try rootfs.setup(config.rootfs_path);
+    try process.prepare(config.process);
+    try credentials.apply(config.credentials);
+}
+
 pub fn run(config: InitConfig) noreturn {
     std.log.debug(
         "container initialization: pid={d}",
@@ -22,14 +28,14 @@ pub fn run(config: InitConfig) noreturn {
 
     // Stage 1: filesystem initialization.
     // TODO: all the mounts properly from config
-    rootfs.setup(config.rootfs_path) catch |err| {
-        std.log.err(
-            "rootfs setup failed: {s}",
-            .{@errorName(err)},
-        );
+    //rootfs.setup(config.rootfs_path) catch |err| {
+    //    std.log.err(
+    //        "rootfs setup failed: {s}",
+    //       .{@errorName(err)},
+    //    );
 
-        c._exit(125);
-    };
+    //    c._exit(125);
+    //};
 
     // Stage 2: console initialization.
     // TODO: console.setup();
@@ -41,14 +47,14 @@ pub fn run(config: InitConfig) noreturn {
     // TODO: capabilities.prepare();
 
     // Stage 5: configure UID, GID and groups.
-    credentials.apply(config.credentials) catch |err| {
-        std.log.err(
-            "credentials setup failed: {s}",
-            .{@errorName(err)},
-        );
-
-        c._exit(125);
-    };
+    //credentials.apply(config.credentials) catch |err| {
+    //    std.log.err(
+    //        "credentials setup failed: {s}",
+    //        .{@errorName(err)},
+    //    );
+    //
+    //    c._exit(125);
+    //};
 
     // Stage 6: finalize capabilities.
     // TODO: capabilities.apply();

@@ -1,4 +1,10 @@
+// Thorcon: Linux namespace creation for the rootful OCI runtime.
+//
+// Caller must be single-threaded when createPaused() is called. The raw
+// clone syscalls have fork-like semantics but do not run libc's atfork hooks.
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
@@ -15,7 +21,10 @@ pub const NamespaceConfig = struct {
     new_mount: bool = true,
     new_pid: bool = true,
     new_network: bool = false,
+    new_cgroup: bool = false,
 
+    // Used only when creating a UTS namespace.
+    // runtime.zig validates explicit OCI hostnames when UTS is inherited.
     hostname: []const u8 = "thorcon",
     domainname: ?[]const u8 = null,
 };
@@ -26,144 +35,279 @@ pub const SpawnResult = union(enum) {
 };
 
 pub const NamespaceError = error{
-    UnshareFailed,
-    ForkFailed,
+    CloneFailed,
+    InvalidUTSConfiguration,
+    InvalidSynchronizationDescriptors,
     HostnameFailed,
     DomainnameFailed,
-    InvalidUTSConfiguration,
+    CgroupNamespaceFailed,
+    ChildReleaseFailed,
 };
 
-/// Create namespaces and fork a child which waits for the parent.
+// Linux clone_args version 0 (64-byte ABI). All optional fields are zero.
+// No CLONE_VM, CLONE_FILES, CLONE_THREAD or CLONE_SIGHAND: the child
+// has its own address space and descriptor table, like fork().
+const CloneArgs = extern struct {
+    flags: u64 = 0,
+    pidfd: u64 = 0,
+    child_tid: u64 = 0,
+    parent_tid: u64 = 0,
+    exit_signal: u64 = 0,
+    stack: u64 = 0,
+    stack_size: u64 = 0,
+    tls: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(CloneArgs) != 64)
+        @compileError("Unexpected clone_args version 0 layout");
+}
+
+const uts_name_max = 64;
+const setup_failure_exit: c_int = 125;
+const release_token: u8 = 1;
+
+/// Spawn a direct child in the requested namespaces, without changing the
+/// runtime parent's namespaces.
 ///
-/// Parent:
-///   Returns child PID in the parent's PID namespace.
+/// Parent: closes ready_read_fd, returns the child's host-visible PID.
+/// Child: closes ready_write_fd, blocks until it receives byte 1, closes
+/// ready_read_fd, creates the cgroup namespace (if requested), sets UTS
+/// names and returns .child.
 ///
-/// Child:
-///   Blocks on ready_fd until the parent writes one byte.
+/// On a pre-clone error both descriptors remain owned by the caller.
+/// A child-side error terminates the child; it does not return into the
+/// runtime's parent-side cleanup code.
 pub fn createPaused(
     config: NamespaceConfig,
     ready_read_fd: c_int,
     ready_write_fd: c_int,
 ) NamespaceError!SpawnResult {
-    var flags: c_int = 0;
+    try validateConfig(config);
+
+    if (ready_read_fd < 0 or ready_write_fd < 0 or
+        ready_read_fd == ready_write_fd)
+    {
+        return error.InvalidSynchronizationDescriptors;
+    }
+
+    const pid = try spawn(namespaceFlags(config));
+
+    if (pid != 0) {
+        _ = c.close(ready_read_fd);
+        return .{ .parent = pid };
+    }
+
+    // Only the child enters this branch. Never return an error to the
+    // caller here: it would execute the host runtime's cleanup logic.
+    _ = c.close(ready_write_fd);
+    waitForParent(ready_read_fd) catch |err| childFailure(err);
+
+    // The parent has now moved us into the target container cgroup.
+    // Creating the namespace before attachment would select the wrong
+    // cgroup root.
+    setupCgroupNamespace(config) catch |err| childFailure(err);
 
     if (config.new_uts) {
-        flags |= c.CLONE_NEWUTS;
+        setupUTS(config) catch |err| childFailure(err);
     }
 
-    if (config.new_ipc) {
-        flags |= c.CLONE_NEWIPC;
-    }
-
-    if (config.new_mount) {
-        flags |= c.CLONE_NEWNS;
-    }
-
-    if (config.new_pid) {
-        flags |= c.CLONE_NEWPID;
-    }
-
-    if (config.new_network) {
-        flags |= c.CLONE_NEWNET;
-    }
-
-    // Create namespaces. The PID namespace applies to
-    // subsequently created children.
-    if (c.unshare(flags) != 0) {
-        return error.UnshareFailed;
-    }
-
-    // Set hostname inside the new UTS namespace.
-    if (config.new_uts) {
-        try setupUTS(config);
-    }
-
-    const pid = c.fork();
-
-    if (pid < 0) {
-        return error.ForkFailed;
-    }
-
-    if (pid == 0) {
-        // Child process.
-        //
-        // Close inherited descriptors and wait for the parent
-        // to attach this process to its cgroup.
-        _ = c.close(ready_write_fd);
-        waitForParent(ready_read_fd);
-
-        return .child;
-    }
-
-    // Parent process.
-    _ = c.close(ready_read_fd);
-    return .{ .parent = pid };
+    return .{ .child = {} };
 }
 
-/// Wait until the parent releases the child.
-///
-/// A single byte with value 1 indicates success.
-fn waitForParent(fd: c_int) void {
+fn validateConfig(config: NamespaceConfig) NamespaceError!void {
+    if (!config.new_uts) {
+        // Do not alter the inherited UTS namespace. The default hostname
+        // is a runtime fallback, not an explicit OCI hostname.
+        if (config.domainname != null or
+            !std.mem.eql(u8, config.hostname, "thorcon"))
+        {
+            return error.InvalidUTSConfiguration;
+        }
+        return;
+    }
+
+    if (!validUTSName(config.hostname))
+        return error.InvalidUTSConfiguration;
+
+    if (config.domainname) |domainname| {
+        if (!validUTSName(domainname))
+            return error.InvalidUTSConfiguration;
+    }
+}
+
+fn validUTSName(name: []const u8) bool {
+    return name.len <= uts_name_max and
+        std.mem.indexOfScalar(u8, name, 0) == null;
+}
+
+/// Deliberately exclude CLONE_NEWCGROUP. The child creates it only after
+/// receiving confirmation that the parent attached it to its cgroup.
+fn namespaceFlags(config: NamespaceConfig) usize {
+    var flags: usize = 0;
+
+    if (config.new_uts)
+        flags |= c.CLONE_NEWUTS;
+    if (config.new_ipc)
+        flags |= c.CLONE_NEWIPC;
+    if (config.new_mount)
+        flags |= c.CLONE_NEWNS;
+    if (config.new_pid)
+        flags |= c.CLONE_NEWPID;
+    if (config.new_network)
+        flags |= c.CLONE_NEWNET;
+
+    return flags;
+}
+
+fn spawn(flags: usize) NamespaceError!c.pid_t {
+    const args = CloneArgs{
+        .flags = @intCast(flags),
+        .exit_signal = @intCast(c.SIGCHLD),
+    };
+
+    // clone3 creates the namespaces in the child, atomically at birth.
+    // With neither CLONE_VM nor a custom stack, both processes continue
+    // on their own copy of the calling stack.
+    var result = linux.syscall2(
+        .clone3,
+        @intFromPtr(&args),
+        @sizeOf(CloneArgs),
+    );
+
+    // Native Linux syscalls return negative errno, not libc's -1.
+    // On x86-64 only, support older kernels without clone3.
+    // Do not retry on EPERM/EACCES or other errors.
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (syscallErrno(result) == c.ENOSYS) {
+            result = linux.syscall5(
+                .clone,
+                flags | @as(usize, c.SIGCHLD),
+                0, // child stack: retain the copied parent stack
+                0, // parent_tid
+                0, // child_tid
+                0, // TLS
+            );
+        }
+    }
+
+    const err = syscallErrno(result);
+    if (err != 0) {
+        std.log.err("namespace clone failed: errno={d}", .{err});
+        return error.CloneFailed;
+    }
+
+    return @intCast(result);
+}
+
+fn syscallErrno(result: usize) c_int {
+    const signed: isize = @bitCast(result);
+    if (signed < 0 and signed >= -4095)
+        return @intCast(-signed);
+    return 0;
+}
+
+/// Parent must write exactly one release byte with value 1.
+fn waitForParent(fd: c_int) NamespaceError!void {
+    defer _ = c.close(fd);
     var token: u8 = 0;
 
     while (true) {
         const result = c.read(fd, &token, 1);
 
         if (result == 1) {
-            break;
+            if (token != release_token)
+                return error.ChildReleaseFailed;
+            return;
         }
 
         if (result < 0) {
-            if (c.__errno_location().* == c.EINTR) {
+            const err = std.c._errno().*;
+            if (err == c.EINTR)
                 continue;
-            }
+            std.log.err("namespace release read failed: errno={d}", .{err});
         }
 
-        // EOF or an unexpected result means the parent failed.
-        c._exit(1);
-    }
-
-    _ = c.close(fd);
-
-    if (token != 1) {
-        c._exit(1);
+        // EOF: the parent failed or closed its release descriptor.
+        return error.ChildReleaseFailed;
     }
 }
 
 fn setupUTS(config: NamespaceConfig) NamespaceError!void {
-    if (c.sethostname(
-        config.hostname.ptr,
-        config.hostname.len,
-    ) != 0) {
-        std.log.err(
-            "sethostname({s}) failed: errno={d}",
-            .{ config.hostname, std.c._errno().* },
-        );
-
+    if (c.sethostname(config.hostname.ptr, config.hostname.len) != 0) {
+        const err = std.c._errno().*;
+        std.log.err("sethostname failed: errno={d}", .{err});
         return error.HostnameFailed;
     }
 
-    std.log.debug(
-        "container hostname: {s}",
-        .{config.hostname},
-    );
+    std.log.debug("container hostname: {s}", .{config.hostname});
 
     if (config.domainname) |domainname| {
-        if (c.setdomainname(
-            domainname.ptr,
-            domainname.len,
-        ) != 0) {
-            std.log.err(
-                "setdomainname({s}) failed: errno={d}",
-                .{ domainname, std.c._errno().* },
-            );
-
+        if (c.setdomainname(domainname.ptr, domainname.len) != 0) {
+            const err = std.c._errno().*;
+            std.log.err("setdomainname failed: errno={d}", .{err});
             return error.DomainnameFailed;
         }
 
-        std.log.debug(
-            "container domainname: {s}",
-            .{domainname},
-        );
+        std.log.debug("container domainname: {s}", .{domainname});
     }
+}
+
+fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
+    if (!config.new_cgroup)
+        return;
+
+    if (c.unshare(c.CLONE_NEWCGROUP) != 0) {
+        const err = std.c._errno().*;
+        std.log.err("unshare(CLONE_NEWCGROUP) failed: errno={d}", .{err});
+        return error.CgroupNamespaceFailed;
+    }
+
+    std.log.debug("container cgroup namespace created", .{});
+}
+
+fn childFailure(err: NamespaceError) noreturn {
+    std.log.err("container namespace setup failed: {s}", .{@errorName(err)});
+    c._exit(setup_failure_exit);
+}
+
+test "namespace flags exclude cgroup namespace" {
+    const flags = namespaceFlags(.{
+        .new_uts = true,
+        .new_ipc = true,
+        .new_mount = true,
+        .new_pid = true,
+        .new_network = true,
+        .new_cgroup = true,
+    });
+    const expected: usize = c.CLONE_NEWUTS | c.CLONE_NEWIPC |
+        c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWNET;
+
+    try std.testing.expectEqual(expected, flags);
+    try std.testing.expect((flags & c.CLONE_NEWCGROUP) == 0);
+}
+
+test "UTS names are validated before cloning" {
+    try validateConfig(.{});
+    try validateConfig(.{ .new_uts = false });
+    try validateConfig(.{ .domainname = "example.internal" });
+
+    try std.testing.expectError(error.InvalidUTSConfiguration, validateConfig(.{
+        .hostname = "bad\x00hostname",
+    }));
+    try std.testing.expectError(error.InvalidUTSConfiguration, validateConfig(.{
+        .hostname = "a" ** 65,
+    }));
+    try std.testing.expectError(error.InvalidUTSConfiguration, validateConfig(.{
+        .new_uts = false,
+        .domainname = "example.internal",
+    }));
+}
+
+test "raw syscall errno decoding" {
+    try std.testing.expectEqual(@as(c_int, 0), syscallErrno(0));
+    try std.testing.expectEqual(@as(c_int, 0), syscallErrno(1234));
+    try std.testing.expectEqual(@as(c_int, c.ENOSYS), syscallErrno(
+        @bitCast(-@as(isize, c.ENOSYS)),
+    ));
 }

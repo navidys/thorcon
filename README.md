@@ -1,5 +1,8 @@
 # thorcon
-Thor Container Runtime (**thorcon**) is a minimal Linux container runtime written in Zig
+Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig
+
+`NOTE:` we are in early phase of development and feel free to contribute.
+check available [commands](#commands) and [features](#features) (feel free to contribute)
 
 ## Development Environment
 
@@ -12,7 +15,7 @@ Thor Container Runtime (**thorcon**) is a minimal Linux container runtime writte
 $ make build
 ```
 
-## Usage
+## Tutorial
 
 Lets try to run a container that executes sleep 30 with thorcon. You may need root permission.
 
@@ -42,8 +45,48 @@ Edit config.json and modify process section to run sleep 30
 
 3. run and start the container
 ```
-./bin/thorcon -b /tmp/busybox01 cnt01
+./bin/thorcon create -b /tmp/busybox01 cnt01
+./bin/thorcon start -b /tmp/busybox01 cnt01
 ```
+
+## Commands
+
+| Command    | Description                                   | State |
+| ---------- | --------------------------------------------- | ----- |
+| checkpoint | checkpoint a container                        |       |
+| create     | create a container                            | ✅    |
+| delete     | remove definition for a container             | ✅    |
+| exec       | exec a command in a running container         |       |
+| list       | list known containers                         | 🔶    |
+| mounts     | add or remove mounts from a running container |       |
+| kill       | send a signal to the container init process   | ✅    |
+| run        | run a container                               |       |
+| spec       | generate a configuration file                 |       |
+| start      | start a container                             | ✅    |
+| state      | output the state of a container               | ✅    |
+| ps         | how the processes in the container            |       |
+| restore    | restore a container                           |       |
+| pause      | pause all the processes in the container      |       |
+| resume     | unpause the processes in the container        |       |
+| update     | update container resource constraints         |       |
+
+## Features and roadmap
+
+| Feature               | Description                                     | State |
+| --------------------- | ----------------------------------------------  | ----- |
+| pivot_root            | Change the root directory                       | ✅    |
+| Mounts                | Mount files and directory to container          | 🔶    |
+| Namespaces            | Isolation of various resources                  | ✅    |
+| Cgroups v2            | Improved version of v1                          | 🔶    |
+| Systemd cgroup driver | Setting up a cgroup using systemd               |       |
+| Seccomp               | Filtering system calls                          |       |
+| Hooks                 | Add custom processing during container creation |       |
+| Rootless              | Running a container without root privileges     |       |
+| Compliance            | Compliance with OCI Runtime Spec	              |       |
+| CRIU Integration      | Functionality to checkpoint/restore containers  |       |
+| Podman                | Running via Podman                              |       |
+| Docker                | Running via Docker                              |       |
+
 
 ## License
 Licensed under the [MIT License](https://github.com/navidys/thorcon/blob/main/LICENSE)

@@ -1,10 +1,19 @@
+// Thorcon rootful OCI lifecycle runtime, Zig 0.16.x / Linux.
+//
+// Uses the supplied config.zig, namespace.zig, cgroup.zig and monitor.zig,
+// plus state.zig and sync.zig. Requires init.prepare() and
+// process.execAfterStart() (see integration instructions).
 const std = @import("std");
 const ocispec = @import("ocispec");
+
 const monitor = @import("monitor.zig");
 const namespace = @import("namespace.zig");
 const cgroup = @import("cgroup.zig");
 const init = @import("init.zig");
+const process = @import("process.zig");
 const runconfig = @import("config.zig");
+const state = @import("state.zig");
+const sync = @import("sync.zig");
 
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
@@ -12,12 +21,24 @@ const c = @cImport({
     @cInclude("sys/wait.h");
     @cInclude("errno.h");
     @cInclude("fcntl.h");
+    @cInclude("signal.h");
+    @cInclude("sys/socket.h");
+    @cInclude("sys/stat.h");
+    @cInclude("sys/file.h");
+    @cInclude("sys/vfs.h");
+    @cInclude("sys/syscall.h");
 });
 
 pub const RuntimeConfig = struct {
     container_id: []const u8,
     cgroup_parent: []const u8 = "/sys/fs/cgroup/thorcon",
+
+    // Borrowed: the caller retains ownership and deinitializes it.
     spec: runconfig.Config,
+
+    state_root: []const u8 = state.default_root,
+    create_timeout_ms: u32 = sync.default_create_timeout_ms,
+    start_timeout_ms: u32 = sync.default_start_timeout_ms,
 };
 
 pub const RuntimeError = error{
@@ -29,98 +50,443 @@ pub const RuntimeError = error{
     PipeFailed,
     ChildReleaseFailed,
     MonitorFailed,
+    InvalidContainerState,
+    InvalidConfiguration,
+    UnsupportedNamespace,
+    MountNamespaceNotIsolated,
+    PidNamespaceNotIsolated,
+    HostNamespaceChanged,
+    TerminalNotSupported,
+    LogSetupFailed,
+    ContainerInitializationFailed,
+    ContainerExecutionFailed,
+    CleanupFailed,
+    CgroupBusy,
+    SignalFailed,
+    InvalidSignal,
+    ProcessNotFound,
+    PidfdUnavailable,
+    StartOutcomeUnknown,
 };
 
-pub fn run(
-    allocator: std.mem.Allocator,
-    config: RuntimeConfig,
-) RuntimeError!u8 {
-    // 1. Create cgroup.
-    std.log.debug("cgroup create parent", .{});
-    cgroup.createParent(config.cgroup_parent) catch {
-        return error.CgroupCreationFailed;
-    };
+const pending_name = "start.pending";
+const log_name = "container.log";
+const Mode = enum { foreground, detached };
 
-    std.log.debug("cgroup enable parent controllers", .{});
+// ------------------------------------------------------------------
+// Public lifecycle API.
+// The inferred error sets preserve errors returned by state/sync/config,
+// including allocation and JSON errors, rather than hiding diagnostics.
+// ------------------------------------------------------------------
 
-    cgroup.enableParentControllers(config.cgroup_parent) catch |err| {
-        std.debug.print(
-            "thorcon: parent controller initialization failed: {s}\n",
-            .{@errorName(err)},
-        );
-
-        return error.CgroupConfigurationFailed;
-    };
-
-    std.log.debug("cgroup create", .{});
-
-    var cg = cgroup.create(
+pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
+    const ns_config = try validateConfig(config, .detached);
+    var dir = try state.StateDir.reserve(
         allocator,
-        config.cgroup_parent,
+        config.state_root,
         config.container_id,
-    ) catch return error.CgroupCreationFailed;
+    );
+    defer dir.deinit();
 
-    defer cg.deinit();
+    _ = try launchLocked(allocator, config, ns_config, &dir, .detached, null);
+    // No waitpid or cgroup destruction on success. The child remains
+    // paused at start.sock after this CLI process exits.
+}
 
-    const climits = config.spec.cgroupLimits() catch |err| {
-        std.log.err(
-            "invalid cgroup resource configuration: {s}",
-            .{@errorName(err)},
-        );
+pub fn start(allocator: std.mem.Allocator, root_dir: []const u8, container_id: []const u8) !void {
+    return startAt(allocator, root_dir, container_id, sync.default_start_timeout_ms);
+}
 
-        return error.CgroupConfigurationFailed;
+pub fn startAt(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    timeout_ms: u32,
+) !void {
+    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    defer dir.deinit();
+
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    try startLocked(allocator, &dir, &parsed.value, timeout_ms);
+}
+
+pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
+    const ns_config = try validateConfig(config, .foreground);
+
+    // Block monitoring signals before spawning the child.
+    var mon = monitor.Monitor.init() catch |err| {
+        return reported("monitor initialization", err, error.MonitorFailed);
     };
-    // 2. Configure resource limits.
-    std.log.debug("configure resource limits", .{});
-    cg.configure(climits) catch {
-        cg.destroy() catch {};
-        return error.CgroupConfigurationFailed;
-    };
+    defer mon.deinit();
 
-    // 3. Create a synchronization pipe.
-    std.log.debug("create a synchronization pipe", .{});
-    var pipe_fds: [2]c_int = undefined;
+    var dir = try state.StateDir.reserve(
+        allocator,
+        config.state_root,
+        config.container_id,
+    );
+    defer dir.deinit();
 
-    if (c.pipe2(&pipe_fds, c.O_CLOEXEC) != 0) {
-        cg.destroy() catch {};
-        return error.PipeFailed;
+    // Combined create + start, serialized under a single state lock.
+    const pid = try launchLocked(allocator, config, ns_config, &dir, .foreground, &mon);
+
+    var reaped = false;
+    defer {
+        if (!reaped) {
+            if (cancelChild(pid)) {
+                finishForeground(allocator, &dir, null) catch |err| {
+                    std.log.err("foreground rollback failed: {s}", .{@errorName(err)});
+                };
+            }
+        }
     }
 
-    const ns_config = namespace.NamespaceConfig{
+    // Release the lock while waiting so state/kill can run concurrently.
+    // Keep our original directory FD, so a deleted/recreated ID cannot
+    // cause this instance to update the replacement container's state.
+    try unlockDir(dir.fd);
+
+    const code = mon.wait(pid) catch |err| {
+        return reported("container wait", err, error.MonitorFailed);
+    };
+    reaped = true;
+
+    finishForeground(allocator, &dir, code) catch |err| {
+        // Do not replace the workload's exit code with a cleanup error.
+        // If cleanup failed, stopped state is retained for delete.
+        std.log.err("container cleanup failed: {s}", .{@errorName(err)});
+    };
+
+    std.log.debug("container {s} exited with code {d}", .{ config.container_id, code });
+    return code;
+}
+
+pub fn queryState(allocator: std.mem.Allocator, root_dir: []const u8, container_id: []const u8) ![]u8 {
+    return queryStateAt(allocator, root_dir, container_id);
+}
+
+pub fn queryStateAt(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+) ![]u8 {
+    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    defer dir.deinit();
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    return parsed.value.json(allocator); // caller frees result
+}
+
+// Only signal a live created/running container. A pidfd avoids signaling
+// an unrelated process if a numeric PID is recycled after validation.
+pub fn kill(
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+    container_id: []const u8,
+    signal_number: c_int,
+) !void {
+    return killAt(allocator, root_dir, container_id, signal_number);
+}
+
+pub fn killAt(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    signal_number: c_int,
+) !void {
+    if (signal_number <= 0 or signal_number >= c.NSIG)
+        return error.InvalidSignal;
+    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    defer dir.deinit();
+
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    const rec = &parsed.value;
+    if (rec.status != .created and rec.status != .running)
+        return error.InvalidContainerState;
+
+    if (comptime !@hasDecl(c, "SYS_pidfd_open") or
+        !@hasDecl(c, "SYS_pidfd_send_signal"))
+        return error.PidfdUnavailable;
+
+    const opened = c.syscall(
+        @as(c_long, c.SYS_pidfd_open),
+        @as(c_int, @intCast(rec.pid)),
+        @as(c_uint, 0),
+    );
+    if (opened < 0) {
+        const err = std.c._errno().*;
+        if (err == c.ENOSYS) return error.PidfdUnavailable;
+        if (err == c.ESRCH) return error.ProcessNotFound;
+        return errnoReported("pidfd_open", err, error.SignalFailed);
+    }
+    const pidfd: c_int = @intCast(opened);
+    defer _ = c.close(pidfd);
+
+    // Revalidate identity after obtaining the stable handle.
+    if (try rec.refresh()) {
+        try dir.save(rec);
+        return error.ProcessNotFound;
+    }
+
+    const rc = c.syscall(
+        @as(c_long, c.SYS_pidfd_send_signal),
+        @as(c_int, pidfd),
+        @as(c_int, signal_number),
+        @as(?*const anyopaque, null),
+        @as(c_uint, 0),
+    );
+    if (rc != 0) {
+        const err = std.c._errno().*;
+        if (err == c.ENOSYS) return error.PidfdUnavailable;
+        if (err == c.ESRCH) return error.ProcessNotFound;
+        return errnoReported("pidfd_send_signal", err, error.SignalFailed);
+    }
+}
+
+// Deliberately stopped-only: do not kill live containers implicitly.
+pub fn delete(allocator: std.mem.Allocator, root_dir: []const u8, container_id: []const u8) !void {
+    return deleteAt(allocator, root_dir, container_id);
+}
+
+pub fn deleteAt(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+) !void {
+    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    defer dir.deinit();
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    try deleteLocked(allocator, &dir, &parsed.value);
+}
+
+// ------------------------------------------------------------------
+// Create and start internals.
+// ------------------------------------------------------------------
+
+fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig {
+    try state.validateId(config.container_id);
+    _ = try state.Record.init(config.container_id, config.spec.bundle_path);
+
+    if (config.cgroup_parent.len == 0 or config.cgroup_parent[0] != '/' or
+        std.mem.indexOfScalar(u8, config.cgroup_parent, 0) != null)
+        return error.InvalidConfiguration;
+    if (config.create_timeout_ms == 0 or config.start_timeout_ms == 0)
+        return error.InvalidConfiguration;
+
+    // Ensure the persistent AF_UNIX pathname fits Linux sun_path.
+    const root = std.mem.trimEnd(u8, config.state_root, "/");
+    if (root.len == 0 or root[0] != '/' or
+        std.mem.indexOfScalar(u8, root, 0) != null or
+        root.len + config.container_id.len + sync.socket_name.len + 2 >= 108)
+        return error.InvalidConfiguration;
+
+    // Preserve the namespace fields and enum names from the supplied code.
+    var ns = namespace.NamespaceConfig{
         .new_uts = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Uts),
         .new_ipc = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Ipc),
         .new_mount = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Mount),
         .new_pid = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Pid),
         .new_network = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Network),
+        .new_cgroup = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Cgroup),
         .hostname = config.spec.hostname() orelse "thorcon",
     };
 
-    // 4. Create namespaces and a paused child.
-    var mon = monitor.Monitor.init() catch {
-        return error.MonitorFailed;
-    };
+    ns.new_mount = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Mount);
+    if (comptime @hasField(namespace.NamespaceConfig, "new_cgroup"))
+        ns.new_cgroup = false; // Only enable if requested below.
+    if (comptime @hasField(namespace.NamespaceConfig, "domainname") and
+        @hasDecl(runconfig.Config, "domainname"))
+    {
+        ns.domainname = config.spec.domainname();
+        if (!ns.new_uts and config.spec.domainname() != null)
+            return error.UnsupportedNamespace;
+    }
 
-    defer mon.deinit();
+    // The current rootfs implementation pivots root, mounts proc and
+    // creates an isolated /dev/mqueue. Require dedicated namespaces.
+    if (!ns.new_mount or !ns.new_pid or !ns.new_ipc)
+        return error.UnsupportedNamespace;
+    if (!ns.new_uts and config.spec.hostname() != null)
+        return error.UnsupportedNamespace;
+    if (mode == .detached and config.spec.terminal())
+        return error.TerminalNotSupported;
 
-    std.log.debug("create namespaces and a paused child", .{});
+    // Configurations that require joining a namespace are not supported
+    // by the boolean namespace API. Reject them, rather than silently
+    // creating a different namespace.
+    const oci = config.spec.spec();
+    if (oci.linux) |linux| {
+        if (linux.namespaces) |entries| {
+            for (entries) |entry| {
+                if (entry.path != null) return error.UnsupportedNamespace;
+                switch (entry.type) {
+                    .Uts, .Ipc, .Mount, .Pid, .Network, .Cgroup => {},
+                    else => {
+                        // Optional compatibility with namespace.zig versions
+                        // that implement the post-attachment cgroup namespace.
+                        if (comptime @hasField(namespace.NamespaceConfig, "new_cgroup")) {
+                            const tag = @tagName(entry.type);
+                            if (std.mem.eql(u8, tag, "Cgroup") or
+                                std.mem.eql(u8, tag, "CGroup"))
+                            {
+                                ns.new_cgroup = true;
+                                continue;
+                            }
+                        }
+                        return error.UnsupportedNamespace;
+                    },
+                }
+            }
+        }
+        // This version manages exactly cgroup_parent/container_id.
+        // Reject an explicitly different OCI cgroupsPath, if provided.
+        if (comptime @hasField(@TypeOf(linux), "cgroupsPath")) {
+            if (linux.cgroupsPath) |configured| {
+                const mount_prefix = "/sys/fs/cgroup";
+                const parent = std.mem.trimEnd(u8, config.cgroup_parent, "/");
+                if (!std.mem.startsWith(u8, parent, mount_prefix) or
+                    (parent.len > mount_prefix.len and parent[mount_prefix.len] != '/'))
+                    return error.InvalidConfiguration;
+                var path_buffer: [4096]u8 = undefined;
+                const actual = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ parent[mount_prefix.len..], config.container_id });
+                if (!std.mem.eql(u8, configured, actual) and
+                    !std.mem.eql(u8, configured, actual[1..]))
+                    return error.InvalidConfiguration;
+            }
+        }
+    }
 
-    const result = namespace.createPaused(
-        ns_config,
-        pipe_fds[0],
-        pipe_fds[1],
-    ) catch {
-        _ = c.close(pipe_fds[0]);
-        _ = c.close(pipe_fds[1]);
+    // Prevent host-only descriptors from accidentally occupying 0/1/2.
+    for ([_]c_int{ 0, 1, 2 }) |fd| {
+        if (c.fcntl(fd, c.F_GETFD) < 0)
+            return error.LogSetupFailed;
+    }
+    return ns;
+}
 
-        return error.NamespaceCreationFailed;
-    };
+fn launchLocked(
+    allocator: std.mem.Allocator,
+    config: RuntimeConfig,
+    ns_config: namespace.NamespaceConfig,
+    dir: *state.StateDir,
+    mode: Mode,
+    mon: ?*monitor.Monitor,
+) !c_int {
+    var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+
+    // The optional cgroup lives until rollback has completed.
+    var cg_opt: ?cgroup.Cgroup = null;
+    defer if (cg_opt) |*cg| cg.deinit();
+
+    var child_pid: ?c_int = null;
+    var keep = false;
+    defer {
+        if (!keep) {
+            const stopped = if (child_pid) |pid| cancelChild(pid) else true;
+            if (stopped) {
+                rec.markStopped(null);
+                if (cg_opt) |*cg| {
+                    if (cg.destroy()) |_| {
+                        rec.cgroup_path = null;
+                    } else |err| {
+                        std.log.err("cgroup rollback failed: {s}", .{@errorName(err)});
+                    }
+                }
+                // Persist stopped state so a failed cleanup can be retried.
+                dir.save(&rec) catch |err| {
+                    std.log.err("cannot save rollback state: {s}", .{@errorName(err)});
+                };
+                if (rec.cgroup_path == null) {
+                    deleteLocked(allocator, dir, &rec) catch |err| {
+                        std.log.err("state rollback failed: {s}", .{@errorName(err)});
+                    };
+                }
+            } else {
+                std.log.err("cannot confirm child termination; retaining resources for recovery", .{});
+            }
+        }
+    }
+
+    // Validate resource configuration before creating kernel resources.
+    const limits = config.spec.cgroupLimits() catch |err|
+        return reported("invalid resource configuration", err, error.CgroupConfigurationFailed);
+
+    try dir.save(&rec);
+
+    cgroup.createParent(config.cgroup_parent) catch |err|
+        return reported("cgroup parent creation", err, error.CgroupCreationFailed);
+    cgroup.enableParentControllers(config.cgroup_parent) catch |err|
+        return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
+
+    cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
+        return reported("cgroup creation", err, error.CgroupCreationFailed);
+    const cg = &cg_opt.?;
+    rec.cgroup_path = cg.path;
+    try dir.save(&rec);
+    cg.configure(limits) catch |err|
+        return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
+
+    const socket_path = try dir.filePath(sync.socket_name);
+    defer allocator.free(socket_path);
+    var gate = try sync.StartGate.create(socket_path);
+    defer gate.deinit();
+    var ready = try sync.ReadyPair.init();
+    defer ready.deinit();
+
+    // Preserve namespace.createPaused(read_fd, write_fd)'s contract.
+    // A Unix socketpair behaves like a pipe for read(), but send() with
+    // MSG_NOSIGNAL avoids SIGPIPE if the child exits before release.
+    var release: [2]c_int = undefined;
+    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release) != 0)
+        return errnoReported("cgroup release socketpair", std.c._errno().*, error.PipeFailed);
+    defer closeFd(&release[0]);
+    defer closeFd(&release[1]);
+
+    // Detached create cannot retain the invoking CLI's terminal/stdio.
+    var log_fd: c_int = -1;
+    defer closeFd(&log_fd);
+    var null_fd: c_int = -1;
+    defer closeFd(&null_fd);
+    if (mode == .detached) {
+        log_fd = c.openat(dir.fd, log_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+        if (log_fd < 0)
+            return errnoReported("open container log", std.c._errno().*, error.LogSetupFailed);
+        null_fd = c.open("/dev/null", c.O_RDONLY | c.O_CLOEXEC);
+        if (null_fd < 0)
+            return errnoReported("open /dev/null", std.c._errno().*, error.LogSetupFailed);
+    }
+
+    // Save the original host mount namespace identity. Check after clone,
+    // before release: pivot_root must never run in the runtime namespace.
+    const host_mount = try namespaceIdentity("/proc/self/ns/mnt");
+
+    const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
+        return reported("namespace creation", err, error.NamespaceCreationFailed);
 
     switch (result) {
         .child => {
-            // Close the inherited host signal descriptor.
-            mon.closeInChild();
+            // createPaused already owns/closes both release descriptors.
+            if (mon) |m| m.closeInChild();
+            dir.closeInChild();
+            ready.childCloseParent();
 
-            init.run(.{
+            // Some versions of the cgroup module retain a host directory FD.
+            if (comptime @hasField(cgroup.Cgroup, "parent_fd"))
+                _ = c.close(cg.parent_fd);
+
+            if (mode == .detached) {
+                if (c.getsid(0) != c.getpid() and c.setsid() < 0)
+                    childError(&ready, "setsid", 102);
+                if (c.dup2(null_fd, 0) < 0 or c.dup2(log_fd, 1) < 0 or
+                    c.dup2(log_fd, 2) < 0)
+                    childError(&ready, "redirect stdio", 103);
+                closeFd(&null_fd);
+                closeFd(&log_fd);
+            }
+
+            const init_config = init.InitConfig{
                 .rootfs_path = config.spec.rootfs_path,
                 .process = .{
                     .path = config.spec.process_path,
@@ -129,66 +495,316 @@ pub fn run(
                     .cwd = config.spec.cwd,
                 },
                 .credentials = config.spec.credentials(),
-            });
+            };
+
+            init.prepare(init_config) catch |err| {
+                std.log.err("container preparation failed: {s}", .{@errorName(err)});
+                childError(&ready, "container preparation", 101);
+            };
+
+            std.log.debug("Waiting for create commit", .{});
+
+            ready.readyAndWaitCommit(config.create_timeout_ms) catch |err| {
+                std.log.err("create commit failed: {s}", .{@errorName(err)});
+                c._exit(125);
+            };
+            ready.deinit();
+
+            var ticket = gate.waitForStart(null) catch |err| {
+                std.log.err("start gate failed: {s}", .{@errorName(err)});
+                c._exit(125);
+            };
+
+            std.log.debug("Start command received", .{});
+
+            process.execAfterStart(init_config.process, &ticket);
         },
-
         .parent => |pid| {
-            var reaped = false;
+            // createPaused already closed the parent's read endpoint.
+            release[0] = -1;
+            child_pid = pid;
+            ready.parentCloseChild();
+            gate.deinit();
+            closeFd(&null_fd);
+            closeFd(&log_fd);
 
-            defer {
-                if (!reaped) {
-                    monitor.terminateAndReap(pid);
-                }
+            try verifyIsolation(pid, host_mount);
+
+            cg.attach(pid) catch |err|
+                return reported("cgroup attachment", err, error.CgroupAttachFailed);
+
+            try releaseChild(release[1]);
+            closeFd(&release[1]);
+
+            switch (try ready.waitReady(config.create_timeout_ms)) {
+                .ready => {},
+                .failed => |detail| {
+                    std.log.err("child setup failed: stage={d}", .{detail});
+                    return error.ContainerInitializationFailed;
+                },
             }
 
-            // Attach the paused child to its cgroup.
-            cg.attach(pid) catch {
-                _ = c.close(pipe_fds[1]);
+            try rec.markCreated(pid);
+            try dir.save(&rec);
+            try ready.commit(config.create_timeout_ms);
+            ready.deinit();
 
-                return error.CgroupAttachFailed;
-            };
+            if (mode == .foreground)
+                try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
-            // Allow container initialization to continue.
-            const token: u8 = 1;
-
-            while (true) {
-                const written = c.write(
-                    pipe_fds[1],
-                    &token,
-                    1,
-                );
-
-                if (written == 1)
-                    break;
-
-                if (written < 0 and
-                    std.c._errno().* == c.EINTR)
-                {
-                    continue;
-                }
-
-                _ = c.close(pipe_fds[1]);
-
-                return error.ChildReleaseFailed;
-            }
-
-            _ = c.close(pipe_fds[1]);
-
-            // Monitor the container from the host.
-            const exit_code = mon.wait(pid) catch {
-                return error.MonitorFailed;
-            };
-
-            reaped = true;
-
-            cg.destroy() catch {};
-
-            std.log.debug(
-                "container {s} exited with code {d}",
-                .{ config.container_id, exit_code },
-            );
-
-            return exit_code;
+            keep = true;
+            return pid;
         },
     }
+}
+
+fn startLocked(
+    allocator: std.mem.Allocator,
+    dir: *state.StateDir,
+    rec: *state.Record,
+    timeout_ms: u32,
+) !void {
+    if (rec.status != .created)
+        return error.InvalidContainerState;
+
+    const path = try dir.filePath(sync.socket_name);
+    defer allocator.free(path);
+
+    // Persist an intent marker BEFORE attempting start. If acknowledgement
+    // is lost or state saving fails after exec, do not allow a blind retry.
+    const intent = c.openat(dir.fd, pending_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+    if (intent < 0) {
+        const err = std.c._errno().*;
+        if (err == c.EEXIST) return error.StartOutcomeUnknown;
+        return errnoReported("create start intent", err, error.CleanupFailed);
+    }
+    _ = c.close(intent);
+
+    const outcome = sync.start(path, timeout_ms) catch |err| {
+        if (err != error.StartOutcomeUnknown) {
+            unlinkKnown(dir.fd, pending_name) catch |cleanup_err| {
+                std.log.err("start intent cleanup failed: {s}", .{@errorName(cleanup_err)});
+            };
+        }
+        return err;
+    };
+
+    switch (outcome) {
+        .exec_channel_closed => {
+            // EOF is the normal close-on-exec notification. The state module
+            // checks liveness again (a very short-lived workload may be stopped).
+            try rec.markRunning();
+            try dir.save(rec);
+            try sync.removeSocket(path);
+            try unlinkKnown(dir.fd, pending_name);
+        },
+        .exec_failed => |err| {
+            std.log.err("execve failed: errno={d}", .{err});
+            try sync.removeSocket(path);
+            // The child may not yet have completed _exit; keep the intent
+            // and let loadFresh/kill/delete reconcile its observed liveness.
+            return error.ContainerExecutionFailed;
+        },
+    }
+}
+
+// ------------------------------------------------------------------
+// Host-only monitoring and resource cleanup.
+// ------------------------------------------------------------------
+
+fn finishForeground(
+    allocator: std.mem.Allocator,
+    dir: *state.StateDir,
+    exit_code: ?u8,
+) !void {
+    try lockDir(dir.fd);
+    defer unlockDir(dir.fd) catch {};
+
+    // A concurrent delete may already have removed this ORIGINAL directory.
+    // Do not reopen by ID, which could resolve to a replacement container.
+    var parsed = dir.load() catch |err| switch (err) {
+        error.StateNotReady => return,
+        else => return err,
+    };
+    defer parsed.deinit();
+    parsed.value.markStopped(exit_code);
+    try dir.save(&parsed.value);
+    try deleteLocked(allocator, dir, &parsed.value);
+}
+
+fn deleteLocked(
+    allocator: std.mem.Allocator,
+    dir: *state.StateDir,
+    rec: *state.Record,
+) !void {
+    if (rec.status != .stopped)
+        return error.InvalidContainerState;
+
+    if (rec.cgroup_path) |path| {
+        try removeCgroup(allocator, path, rec.id);
+        rec.cgroup_path = null;
+        // Persist deletion before deleting the rest of the state.
+        try dir.save(rec);
+    }
+
+    const socket_path = try dir.filePath(sync.socket_name);
+    defer allocator.free(socket_path);
+    try sync.removeSocket(socket_path);
+    try unlinkKnown(dir.fd, pending_name);
+    try unlinkKnown(dir.fd, log_name);
+    try unlinkKnown(dir.fd, "state.json.tmp");
+    try unlinkKnown(dir.fd, "state.json");
+
+    // Only remove the now-empty owned state directory. No recursive delete.
+    if (c.rmdir(dir.path.ptr) != 0) {
+        const err = std.c._errno().*;
+        // Preserve a usable state record if an unexpected file remains.
+        dir.save(rec) catch |save_err| {
+            std.log.err("cannot restore stopped state: {s}", .{@errorName(save_err)});
+        };
+        return errnoReported("remove state directory", err, error.CleanupFailed);
+    }
+}
+
+fn removeCgroup(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    id: []const u8,
+) !void {
+    // A state record is private, but still verify that it points to a
+    // cgroup-v2 directory whose basename matches the container ID.
+    if (!std.mem.eql(u8, std.fs.path.basename(path), id))
+        return error.InvalidConfiguration;
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    const fd = c.open(path_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    if (fd < 0) {
+        const err = std.c._errno().*;
+        if (err == c.ENOENT) return;
+        return errnoReported("open container cgroup", err, error.CleanupFailed);
+    }
+    defer _ = c.close(fd);
+    var fs: c.struct_statfs = undefined;
+    if (c.fstatfs(fd, &fs) != 0)
+        return errnoReported("fstatfs cgroup", std.c._errno().*, error.CleanupFailed);
+    // CGROUP2_SUPER_MAGIC.
+    if (fs.f_type != 0x63677270)
+        return error.InvalidConfiguration;
+
+    if (c.rmdir(path_z.ptr) != 0) {
+        const err = std.c._errno().*;
+        if (err == c.ENOENT) return;
+        if (err == c.EBUSY or err == c.ENOTEMPTY)
+            return errnoReported("cgroup still populated or contains child cgroups", err, error.CgroupBusy);
+        return errnoReported("rmdir container cgroup", err, error.CleanupFailed);
+    }
+}
+
+fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
+    if (c.unlinkat(fd, name, 0) != 0) {
+        const err = std.c._errno().*;
+        if (err != c.ENOENT)
+            return errnoReported("unlink state artifact", err, error.CleanupFailed);
+    }
+}
+
+// Cancel only our own unreaped direct child. Never signal a PID after
+// waitpid says it is no longer our child.
+fn cancelChild(pid: c_int) bool {
+    while (true) {
+        const rc = c.waitpid(pid, null, c.WNOHANG);
+        if (rc == pid) return true;
+        if (rc == 0) break;
+        const err = std.c._errno().*;
+        if (err == c.EINTR) continue;
+        if (err == c.ECHILD) return true;
+        std.log.err("waitpid before cancellation failed: errno={d}", .{err});
+        return false;
+    }
+    if (c.kill(pid, c.SIGKILL) != 0 and std.c._errno().* != c.ESRCH) {
+        std.log.err("cancel child failed: errno={d}", .{std.c._errno().*});
+        return false;
+    }
+    while (true) {
+        if (c.waitpid(pid, null, 0) == pid) return true;
+        const err = std.c._errno().*;
+        if (err == c.EINTR) continue;
+        return err == c.ECHILD;
+    }
+}
+
+fn releaseChild(fd: c_int) !void {
+    const token: u8 = 1;
+    while (true) {
+        const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
+        if (n == 1) return;
+        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        return errnoReported("release cgroup-attached child", std.c._errno().*, error.ChildReleaseFailed);
+    }
+}
+
+fn childError(ready: *const sync.ReadyPair, stage: []const u8, code: i32) noreturn {
+    std.log.err("child initialization failed: {s}", .{stage});
+    ready.reportFailure(code) catch {};
+    c._exit(125);
+}
+
+fn closeFd(fd: *c_int) void {
+    if (fd.* >= 0) _ = c.close(fd.*);
+    fd.* = -1;
+}
+
+fn lockDir(fd: c_int) !void {
+    while (c.flock(fd, c.LOCK_EX) != 0) {
+        const err = std.c._errno().*;
+        if (err != c.EINTR)
+            return errnoReported("lock state directory", err, error.CleanupFailed);
+    }
+}
+
+fn unlockDir(fd: c_int) !void {
+    if (c.flock(fd, c.LOCK_UN) != 0)
+        return errnoReported("unlock state directory", std.c._errno().*, error.CleanupFailed);
+}
+
+const NsIdentity = struct { device: u64, inode: u64 };
+
+fn namespaceIdentity(path: [*:0]const u8) !NsIdentity {
+    var info: c.struct_stat = undefined;
+    // stat follows the procfs namespace magic link.
+    if (c.stat(path, &info) != 0)
+        return errnoReported("stat namespace", std.c._errno().*, error.NamespaceCreationFailed);
+    return .{ .device = @intCast(info.st_dev), .inode = @intCast(info.st_ino) };
+}
+
+fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
+    return a.device == b.device and a.inode == b.inode;
+}
+
+fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
+    if (pid <= 0) return error.NamespaceCreationFailed;
+    const current = try namespaceIdentity("/proc/self/ns/mnt");
+    if (!sameNamespace(original_mount, current))
+        return error.HostNamespaceChanged;
+
+    var buffer: [128]u8 = undefined;
+    const child_mount = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/mnt", .{pid});
+    if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)))
+        return error.MountNamespaceNotIsolated;
+
+    const host_pid = try namespaceIdentity("/proc/self/ns/pid");
+    const child_pid = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/pid", .{pid});
+    if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)))
+        return error.PidNamespaceNotIsolated;
+}
+
+fn reported(operation: []const u8, err: anyerror, result: RuntimeError) RuntimeError {
+    std.log.err("{s} failed: {s}", .{ operation, @errorName(err) });
+    return result;
+}
+
+fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) RuntimeError {
+    std.log.err("{s} failed: errno={d}", .{ operation, err });
+    return result;
 }

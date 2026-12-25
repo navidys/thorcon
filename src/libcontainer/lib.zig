@@ -7,3 +7,5 @@ pub const namespace = @import("namespace.zig");
 pub const process = @import("process.zig");
 pub const rootfs = @import("rootfs.zig");
 pub const runtime = @import("runtime.zig");
+pub const state = @import("state.zig");
+pub const sync = @import("sync.zig");

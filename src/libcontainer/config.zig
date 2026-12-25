@@ -20,7 +20,7 @@ pub const ConfigError = error{
 };
 
 pub const Config = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Allocator,
 
     parsed: std.json.Parsed(Spec),
 
@@ -52,21 +52,14 @@ pub const Config = struct {
 
         try validateString(bundle_path);
 
-        var arena =
-            std.heap.ArenaAllocator.init(allocator);
-
-        errdefer arena.deinit();
-
-        const a = arena.allocator();
-
-        const bundle = try a.dupeZ(
+        const bundle = try allocator.dupeZ(
             u8,
             bundle_path,
         );
 
-        const runtime_spec = config_path orelse try joinPath(a, bundle, "config.json");
+        const runtime_spec = config_path orelse try joinPath(allocator, bundle, "config.json");
 
-        const runspec = try a.dupeZ(
+        const runspec = try allocator.dupeZ(
             u8,
             runtime_spec,
         );
@@ -88,7 +81,7 @@ pub const Config = struct {
         try validate(oci_spec);
 
         const rootfs_path = try resolveRootfs(
-            a,
+            allocator,
             bundle,
             oci_spec.root.path,
         );
@@ -97,7 +90,7 @@ pub const Config = struct {
         const args = proc.args.?;
 
         const argv = try makeCStringArray(
-            a,
+            allocator,
             args,
         );
 
@@ -108,22 +101,22 @@ pub const Config = struct {
                 &.{};
 
         const envp = try makeCStringArray(
-            a,
+            allocator,
             env,
         );
 
-        const process_path = try a.dupeZ(
+        const process_path = try allocator.dupeZ(
             u8,
             args[0],
         );
 
-        const cwd = try a.dupeZ(
+        const cwd = try allocator.dupeZ(
             u8,
             proc.cwd,
         );
 
         return .{
-            .arena = arena,
+            .arena = allocator,
             .parsed = parsed,
 
             .bundle_path = bundle,
