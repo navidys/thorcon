@@ -16,4 +16,6 @@ pub const terminal = @import("terminal.zig");
 test {
     _ = exec;
     _ = ps;
+    _ = state;
+    _ = cgroup;
 }

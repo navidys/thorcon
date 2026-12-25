@@ -21,7 +21,7 @@ pub fn collect(arena: std.mem.Allocator, io: Io, root: []const u8, id: []const u
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     const rec = &parsed.value;
-    if (rec.status != .running) return error.ContainerNotRunning;
+    if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
 
     const proc = try Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true });
     defer proc.close(io);

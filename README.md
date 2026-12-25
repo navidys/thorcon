@@ -1,3 +1,6 @@
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Build](https://github.com/navidys/thorcon/workflows/build/badge.svg)
+
 # thorcon
 Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig
 
@@ -52,6 +55,18 @@ Edit config.json and modify process section to run sleep 30
 ./bin/thorcon exec -i -t cnt01 /bin/sh
 ```
 
+### Pause and resume
+
+```sh
+./bin/thorcon pause cnt01
+./bin/thorcon state cnt01
+./bin/thorcon resume cnt01
+```
+
+Pausing uses the cgroup v2 freezer and waits for the kernel to confirm the
+freeze. While paused, the container remains visible in `list`, `state` and
+`ps`. Resume it before starting another `exec` command.
+
 ## Commands
 
 ```
@@ -63,9 +78,12 @@ COMMANDS:
         exec     - exec a command in a running container
         kill     - send a signal to the container init process
         list     - list known containers
+        pause    - freeze all processes in a container
         ps       - show processes in a container
+        resume   - resume all processes in a paused container
         start    - start a container
         state    - output the state of a container
+
 
   -r, --root=DIR         container state directory
   -d, --debug            enable debug

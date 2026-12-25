@@ -279,21 +279,8 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record) !Target {
     t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"));
 
     const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
-    if (!std.mem.eql(u8, std.fs.path.basename(cgpath), rec.id))
-        return error.InvalidCgroupPath;
-    const cgz = try a.dupeZ(u8, cgpath);
-    t.cgfd = c.open(cgz.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
-    if (t.cgfd < 0) return failed("open container cgroup", error.OpenCgroupFailed);
-    try checkFs(t.cgfd, 0x63677270); // CGROUP2_SUPER_MAGIC
-    // This runtime stores the exact cgroup directory. Check that it
-    // still contains the recorded init before joining it.
-    const members = try readProc(a, t.cgfd, "cgroup.procs");
-    var pids = std.mem.tokenizeAny(u8, members, " \t\n");
-    var member = false;
-    while (pids.next()) |pid| {
-        if ((std.fmt.parseInt(u32, pid, 10) catch continue) == rec.pid) member = true;
-    }
-    if (!member) return error.ContainerCgroupMismatch;
+    t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
+    if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
 
     if (try rec.refresh()) return error.ContainerNotRunning;
     try ensureAlive(t.pidfd);
