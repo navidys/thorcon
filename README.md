@@ -94,6 +94,10 @@ COMMANDS:
 | Namespaces            | Isolation of various resources                  | ✅    |
 | Cgroups v2            | Improved version of v1                          | 🔶    |
 | Systemd cgroup driver | Setting up a cgroup using systemd               |       |
+| User namespaces       |                                                 |       |
+| UID/GID mapping       |                                                 |       |
+| Joining existing namespaces during |                         |       |
+| Time namespaces       |                                                 |       |
 | Seccomp               | Filtering system calls                          |       |
 | Hooks                 | Add custom processing during container creation |       |
 | Rootless              | Running a container without root privileges     |       |
