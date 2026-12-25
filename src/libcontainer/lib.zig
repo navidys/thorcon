@@ -18,4 +18,5 @@ test {
     _ = ps;
     _ = state;
     _ = cgroup;
+    _ = rootfs;
 }

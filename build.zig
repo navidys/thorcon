@@ -77,6 +77,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
 
+    libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
 
     const exe_unit_tests = b.addTest(.{
