@@ -24,6 +24,7 @@ pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
     // 1. Pivot to rootfs and mount proc, private /dev and devpts.
+    // TODO: read from spec and mount
     try rootfs.setup(config.rootfs_path);
 
     // 2. Allocate PTY, bind its slave to /dev/console, establish

@@ -130,6 +130,41 @@ pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
     // paused at start.sock after this CLI process exits.
 }
 
+pub fn pause(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
+    try setPaused(allocator, root, id, true);
+}
+
+pub fn @"resume"(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
+    try setPaused(allocator, root, id, false);
+}
+
+fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, paused: bool) !void {
+    var dir = try state.StateDir.open(allocator, root, id);
+    defer dir.deinit();
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    const rec = &parsed.value;
+    if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
+
+    const path = rec.cgroup_path orelse return error.MissingCgroup;
+    const fd = try cgroup.openVerified(allocator, path, rec.id, rec.pid);
+    defer _ = c.close(fd);
+    if (try rec.refresh()) return error.ContainerNotRunning;
+
+    // Remember the local request separately from the effective frozen state,
+    // which can also reflect an ancestor cgroup.
+    const before = try cgroup.freezeRequested(fd);
+    if (before != paused) try cgroup.requestFreeze(fd, paused);
+    errdefer if (before != paused) {
+        cgroup.requestFreeze(fd, before) catch |err|
+            std.log.err("restore cgroup.freeze: {s}", .{@errorName(err)});
+    };
+    try cgroup.waitFrozen(fd, paused, 5000);
+    if (try rec.refresh()) return error.ContainerNotRunning;
+    rec.status = if (paused) .paused else .running;
+    try dir.save(rec);
+}
+
 pub fn start(allocator: std.mem.Allocator, root_dir: []const u8, container_id: []const u8) !void {
     return startAt(allocator, root_dir, container_id, sync.default_start_timeout_ms);
 }
@@ -239,7 +274,7 @@ pub fn killAt(
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     const rec = &parsed.value;
-    if (rec.status != .created and rec.status != .running)
+    if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
     if (comptime !@hasDecl(c, "SYS_pidfd_open") or

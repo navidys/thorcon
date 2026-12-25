@@ -8,6 +8,7 @@ const delete = @import("cli/delete.zig");
 const kill = @import("cli/kill.zig");
 const list = @import("cli/list.zig");
 const exec = @import("cli/exec.zig");
+const pause = @import("cli/pause.zig");
 const ps = @import("cli/ps.zig");
 
 const VERSION: []const u8 = "0.1.0-dev";
@@ -21,6 +22,8 @@ const SubCommands = enum {
     kill,
     list,
     exec,
+    pause,
+    @"resume",
     ps,
 };
 
@@ -78,6 +81,8 @@ pub fn main(init: std.process.Init) !void {
         .delete => try delete.exec(init, &iter, res),
         .kill => try kill.exec(init, &iter, res),
         .list => try list.exec(init, &iter, res),
+        .pause => try pause.exec(init, &iter, res, .pause),
+        .@"resume" => try pause.exec(init, &iter, res, .@"resume"),
         .ps => try ps.exec(init, &iter, res),
         .exec => {
             const exit_code = try exec.exec(init, &iter, res);
@@ -96,7 +101,9 @@ fn usage(io: std.Io) !void {
         \\        exec     - exec a command in a running container
         \\        kill     - send a signal to the container init process
         \\        list     - list known containers
+        \\        pause    - freeze all processes in a container
         \\        ps       - show processes in a container
+        \\        resume   - resume all processes in a paused container
         \\        start    - start a container
         \\        state    - output the state of a container
         \\

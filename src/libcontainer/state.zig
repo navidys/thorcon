@@ -27,6 +27,7 @@ pub const Status = enum {
     creating,
     created,
     running,
+    paused,
     stopped,
 };
 
@@ -83,7 +84,7 @@ pub const Record = struct {
                 return error.InvalidCreatedAt;
         }
         switch (self.status) {
-            .created, .running => {
+            .created, .running, .paused => {
                 if (self.pid == 0 or self.pid > std.math.maxInt(c_int) or
                     self.pid_start_time == null)
                     return error.InvalidState;
@@ -135,7 +136,7 @@ pub const Record = struct {
     // Permission/read errors are propagated rather than treated as death.
     pub fn refresh(self: *Record) !bool {
         try self.validate();
-        if (self.status != .created and self.status != .running)
+        if (self.status != .created and self.status != .running and self.status != .paused)
             return false;
 
         if (try readProcIdentity(self.pid)) |identity| {
@@ -585,6 +586,9 @@ test "record transitions and OCI JSON" {
     try std.testing.expectEqualStrings("cnt01", parsed.value.id);
     try std.testing.expectEqual(Status.running, parsed.value.status);
 
+    record.status = .paused;
+    try std.testing.expect(!(try record.refresh()));
+    try std.testing.expectEqual(Status.paused, record.ociState().status);
     record.markStopped(42);
     try std.testing.expectEqual(@as(u32, 0), record.pid);
     try std.testing.expectEqual(@as(?u8, 42), record.exit_code);
