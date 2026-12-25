@@ -8,6 +8,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
         \\-b, --bundle <str>  path to the root of the bundle dir
+        \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\-f, --config <str>  override the config file name
         \\-h, --help          display help and exit.
         \\<str>
@@ -44,6 +45,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         .cgroup_parent = "/sys/fs/cgroup/thorcon/",
         .spec = runtimeConfig,
         .state_root = root_dir,
+        .console_socket = res.args.@"console-socket",
     };
 
     try libcontainer.runtime.create(
@@ -59,6 +61,7 @@ fn usage(io: std.Io) !void {
 
     try stdout.print("Usage: thorcon [OPTION...] create [OPTION...] CONTAINER\n\n", .{});
     try stdout.print("  -b, --bundle=DIR             {s}\n", .{"path to the root of the bundle dir (default \".\")"});
+    try stdout.print("      --console-socket=SOCK    {s}\n", .{"path to a socket that will receive the ptmx end of the tty"});
     try stdout.print("  -f, --config=PATH            {s}\n", .{"override the config file name"});
     try stdout.print("  -h, --help                   {s}\n\n", .{"display help and exit"});
     try stdout.flush();
