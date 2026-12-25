@@ -96,8 +96,10 @@ COMMANDS:
 | Systemd cgroup driver | Setting up a cgroup using systemd               |       |
 | User namespaces       |                                                 |       |
 | UID/GID mapping       |                                                 |       |
-| Joining existing namespaces during |                         |       |
+| Joining existing namespaces during |                                    |       |
 | Time namespaces       |                                                 |       |
+| Resource limits (rlimits) |                                             |       |
+| Capabilities configuration |                                            | 🔶    |
 | Seccomp               | Filtering system calls                          |       |
 | Hooks                 | Add custom processing during container creation |       |
 | Rootless              | Running a container without root privileges     |       |
