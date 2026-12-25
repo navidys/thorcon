@@ -11,6 +11,8 @@ const c = @cImport({
 
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
+    mounts: []rootfs.MountConfig,
+    readonly: bool,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
 
@@ -23,9 +25,8 @@ pub const InitConfig = struct {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // 1. Pivot to rootfs and mount proc, private /dev and devpts.
-    // TODO: read from spec and mount
-    try rootfs.setup(config.rootfs_path);
+    // 1. Pivot and apply the ordered OCI mount list.
+    try rootfs.setup(config.rootfs_path, config.mounts, config.readonly);
 
     // 2. Allocate PTY, bind its slave to /dev/console, establish
     //    the controlling terminal and pass the master to the host.

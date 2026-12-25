@@ -49,23 +49,8 @@ Edit config.json and modify process section to run sleep 30
 3. run and start the container
 ```
 ./bin/thorcon create -b /tmp/busybox01 cnt01
-./bin/thorcon start -b /tmp/busybox01 cnt01
-./bin/thorcon ps cnt01
-./bin/thorcon ps --format json cnt01
-./bin/thorcon exec -i -t cnt01 /bin/sh
+./bin/thorcon start cnt01
 ```
-
-### Pause and resume
-
-```sh
-./bin/thorcon pause cnt01
-./bin/thorcon state cnt01
-./bin/thorcon resume cnt01
-```
-
-Pausing uses the cgroup v2 freezer and waits for the kernel to confirm the
-freeze. While paused, the container remains visible in `list`, `state` and
-`ps`. Resume it before starting another `exec` command.
 
 ## Commands
 

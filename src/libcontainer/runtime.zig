@@ -737,6 +737,8 @@ fn launchLocked(
 
             const init_config = init.InitConfig{
                 .rootfs_path = config.spec.rootfs_path,
+                .mounts = config.spec.mounts,
+                .readonly = config.spec.readonlyRootfs(),
                 .process = .{
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,

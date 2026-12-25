@@ -3,6 +3,8 @@ const std = @import("std");
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("unistd.h");
+    @cInclude("fcntl.h");
+    @cInclude("sys/syscall.h");
     @cInclude("sys/mount.h");
     @cInclude("sys/stat.h");
     @cInclude("sys/sysmacros.h");
@@ -33,11 +35,201 @@ pub const MountConfig = struct {
     filesystem: ?[*:0]const u8 = null,
     flags: c_ulong = 0,
     data: ?[*:0]const u8 = null,
+    recursive: bool = false,
+    tree: c_int = -1,
 };
+
+const Mount = @import("ocispec").runtime.Mount;
+
+const defaults = [_]MountConfig{
+    .{ .source = "proc", .target = "/proc", .filesystem = "proc", .flags = restricted },
+    .{ .source = "sysfs", .target = "/sys", .filesystem = "sysfs", .flags = restricted | c.MS_RDONLY },
+    .{ .source = "cgroup2", .target = "/sys/fs/cgroup", .filesystem = "cgroup2", .flags = restricted | c.MS_RDONLY },
+    .{ .source = "tmpfs", .target = "/dev", .filesystem = "tmpfs", .flags = c.MS_NOSUID | c.MS_NOEXEC, .data = "mode=0755,size=65536k" },
+    .{ .source = "devpts", .target = "/dev/pts", .filesystem = "devpts", .flags = c.MS_NOSUID | c.MS_NOEXEC, .data = "newinstance,ptmxmode=0666,mode=0620,gid=5" },
+    .{ .source = "shm", .target = "/dev/shm", .filesystem = "tmpfs", .flags = restricted, .data = "mode=1777,size=65536k" },
+    .{ .source = "mqueue", .target = "/dev/mqueue", .filesystem = "mqueue", .flags = restricted },
+    .{ .source = "tmpfs", .target = "/run", .filesystem = "tmpfs", .flags = c.MS_NOSUID | c.MS_NODEV, .data = "mode=0755,size=65536k" },
+    .{ .source = "tmpfs", .target = "/tmp", .filesystem = "tmpfs", .flags = c.MS_NOSUID | c.MS_NODEV, .data = "mode=1777,size=65536k" },
+};
+const restricted = c.MS_NOSUID | c.MS_NODEV | c.MS_NOEXEC;
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn validString(s: []const u8) bool {
+    return s.len != 0 and std.mem.indexOfScalar(u8, s, 0) == null;
+}
+
+fn validateTarget(path: []const u8) !void {
+    if (!validString(path) or path[0] != '/' or path.len >= 4096) return error.InvalidMountPoint;
+    var parts = std.mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidMountPoint;
+    }
+}
+
+const Flag = struct { set: []const u8, clear: []const u8, mask: c_ulong };
+const flags = [_]Flag{
+    .{ .set = "ro", .clear = "rw", .mask = c.MS_RDONLY },
+    .{ .set = "nosuid", .clear = "suid", .mask = c.MS_NOSUID },
+    .{ .set = "nodev", .clear = "dev", .mask = c.MS_NODEV },
+    .{ .set = "noexec", .clear = "exec", .mask = c.MS_NOEXEC },
+    .{ .set = "sync", .clear = "async", .mask = c.MS_SYNCHRONOUS },
+    .{ .set = "nodiratime", .clear = "diratime", .mask = c.MS_NODIRATIME },
+    .{ .set = "lazytime", .clear = "nolazytime", .mask = c.MS_LAZYTIME },
+};
+
+fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
+    try validateTarget(m.destination);
+    const kind = m.type orelse "bind";
+    const source = m.source orelse kind;
+    if (!validString(source) or !validString(kind)) return error.InvalidMount;
+    var result = MountConfig{ .target = (try a.dupeZ(u8, m.destination)).ptr };
+    var bind = eq(kind, "bind");
+    var private_pts = false;
+    var data: std.ArrayList(u8) = .empty;
+    options: for (m.options orelse &.{}) |opt| {
+        if (!validString(opt) or std.mem.indexOfScalar(u8, opt, ',') != null) return error.InvalidMountOption;
+        if (eq(opt, "defaults")) continue;
+        if (eq(opt, "bind") or eq(opt, "rbind")) {
+            bind = true;
+            result.recursive = eq(opt, "rbind");
+            continue;
+        }
+        for (flags) |flag| {
+            if (eq(opt, flag.set)) {
+                result.flags |= flag.mask;
+                continue :options;
+            }
+            if (eq(opt, flag.clear)) {
+                result.flags &= ~flag.mask;
+                continue :options;
+            }
+        }
+        if (eq(opt, "strictatime") or eq(opt, "relatime") or eq(opt, "noatime") or eq(opt, "atime")) {
+            result.flags &= ~@as(c_ulong, c.MS_STRICTATIME | c.MS_RELATIME | c.MS_NOATIME);
+            if (eq(opt, "strictatime")) result.flags |= c.MS_STRICTATIME;
+            if (eq(opt, "relatime")) result.flags |= c.MS_RELATIME;
+            if (eq(opt, "noatime")) result.flags |= c.MS_NOATIME;
+            continue;
+        }
+        if (eq(opt, "newinstance")) private_pts = true;
+        if (data.items.len != 0) try data.append(a, ',');
+        try data.appendSlice(a, opt);
+    }
+    if (bind) {
+        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY) != 0)
+            return error.UnsupportedBindMount;
+        result.source = if (source[0] == '/') (try a.dupeZ(u8, source)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
+    } else {
+        const fs = if (eq(kind, "cgroup")) "cgroup2" else kind;
+        if (!eq(fs, "tmpfs") and !eq(fs, "proc") and !eq(fs, "sysfs") and !eq(fs, "devpts") and !eq(fs, "mqueue") and !eq(fs, "cgroup2"))
+            return error.UnsupportedFilesystem;
+        if (eq(fs, "devpts") and !private_pts) return error.PrivateDevptsRequired;
+        if (eq(fs, "proc")) result.flags |= restricted;
+        if (eq(fs, "sysfs") or eq(fs, "cgroup2")) result.flags |= restricted | c.MS_RDONLY;
+        result.source = (try a.dupeZ(u8, source)).ptr;
+        result.filesystem = (try a.dupeZ(u8, fs)).ptr;
+        if (data.items.len != 0) result.data = (try a.dupeZ(u8, data.items)).ptr;
+    }
+    if (eq(m.destination, "/dev") and (bind or !eq(kind, "tmpfs") or result.flags & (c.MS_NODEV | c.MS_RDONLY) != 0))
+        return error.PrivateDevRequired;
+    return result;
+}
+
+// Build all strings and validate the entire list before creating namespaces.
+pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, console: bool) ![]MountConfig {
+    const entries = mounts orelse return a.dupe(MountConfig, &defaults);
+    const result = try a.alloc(MountConfig, entries.len);
+    var dev = false;
+    var pts = false;
+    for (entries, 0..) |entry, i| {
+        const dest = entry.destination;
+        result[i] = try parseMount(a, bundle, entry);
+        for (result[0..i]) |prev| {
+            const parent = std.mem.span(prev.target);
+            if (eq(dest, parent)) return error.DuplicateMount;
+            // Never create mount points inside a host bind.
+            if (prev.filesystem == null and std.mem.startsWith(u8, dest, parent) and dest.len > parent.len and dest[parent.len] == '/')
+                return error.NestedBindTarget;
+        }
+        if (eq(dest, "/dev")) dev = true;
+        if (eq(dest, "/dev/pts")) pts = dev and result[i].filesystem != null and eq(std.mem.span(result[i].filesystem.?), "devpts");
+        if (console and eq(dest, "/dev/console")) return error.InvalidMountPoint;
+    }
+    if (console and !pts) return error.PrivateDevptsRequired;
+    return result;
+}
+
+// Clone host bind sources before pivot_root. Detached mount descriptors
+// remain usable after the old root has been unmounted.
+fn cloneBind(m: *MountConfig) !void {
+    var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
+    if (m.recursive) opts |= c.AT_RECURSIVE;
+    const fd = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), m.source.?, opts);
+    if (fd < 0) {
+        logErrno("open_tree", m.source.?);
+        return error.BindSourceFailed;
+    }
+    m.tree = @intCast(fd);
+    if (m.flags != 0) {
+        // Linux MS_{RDONLY,NOSUID,NODEV,NOEXEC} share their low four
+        // bits with MOUNT_ATTR_*. Preserve inherited restrictions.
+        const scope: c_uint = if (m.recursive) c.AT_RECURSIVE else 0;
+        try setAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, m.flags);
+    }
+}
+
+fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
+    var attr = std.mem.zeroes(c.struct_mount_attr);
+    attr.attr_set = mask;
+    if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
+        logErrno("mount_setattr", path);
+        return error.MountFailed;
+    }
+}
+
+fn applyMount(m: MountConfig) !void {
+    var file = false;
+    if (m.tree >= 0) {
+        var stat: c.struct_stat = undefined;
+        if (c.fstat(m.tree, &stat) != 0) return error.BindSourceFailed;
+        file = stat.st_mode & c.S_IFMT != c.S_IFDIR;
+    }
+    // Reject symlinks in every component, including the final target.
+    var path: [4096]u8 = undefined;
+    const dest = std.mem.span(m.target);
+    @memcpy(path[0..dest.len], dest);
+    for (1..dest.len) |i| {
+        if (path[i] != '/') continue;
+        path[i] = 0;
+        try makeDirectory(path[0..i :0].ptr, 0o755);
+        path[i] = '/';
+    }
+    if (file) {
+        const fd = c.open(m.target, c.O_CREAT | c.O_EXCL | c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o644));
+        if (fd >= 0) {
+            _ = c.close(fd);
+        } else {
+            var st: c.struct_stat = undefined;
+            if (std.c._errno().* != c.EEXIST or c.lstat(m.target, &st) != 0 or st.st_mode & c.S_IFMT != c.S_IFREG)
+                return error.InvalidMountPoint;
+        }
+    } else try makeDirectory(m.target, 0o755);
+    if (m.tree < 0) return mountFilesystem(m);
+    if (c.syscall(c.SYS_move_mount, m.tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
+        logErrno("move_mount", m.target);
+        return error.MountFailed;
+    }
+}
 
 pub fn setup(
     rootfs_path: [*:0]const u8,
-) RootfsError!void {
+    mounts: []MountConfig,
+    readonly: bool,
+) !void {
     std.log.debug(
         "setup rootfs: {s}",
         .{rootfs_path},
@@ -48,6 +240,14 @@ pub fn setup(
         .target = "/",
         .flags = c.MS_REC | c.MS_PRIVATE,
     });
+
+    defer for (mounts) |*m| {
+        if (m.tree >= 0) _ = c.close(m.tree);
+        m.tree = -1;
+    };
+    for (mounts) |*m| {
+        if (m.filesystem == null) try cloneBind(m);
+    }
 
     // 2. Make rootfs a mount point.
     try mountFilesystem(.{
@@ -83,65 +283,42 @@ pub fn setup(
         return error.RemoveFailed;
     }
 
-    // 9. Prepare container mount points.
-    try prepareDirectories();
-
-    // 10. Mount virtual filesystems.
-    try mountProc();
-    try mountSys();
-    try mountCgroup();
-    try mountDev();
-    try mountDevPts();
-    try mountDevShm();
-    try mountDevMqueue();
-    try mountRun();
-    try mountTmp();
-
-    // 11. Create standard devices and symlinks.
-    try createDevices();
-    try createDeviceLinks();
-
-    // 12. Setup mtab
-    try setupMtab();
-
+    // Create mtab before host binds so setup cannot write into a bound /etc.
+    for (mounts) |m| {
+        if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
+            try setupMtab();
+            break;
+        }
+    }
+    for (mounts) |m| {
+        try applyMount(m);
+        if (eq(std.mem.span(m.target), "/dev")) {
+            try createDevices();
+            try createDeviceLinks();
+        }
+    }
+    if (readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
-}
-
-// --------------------------------------------------
-// Directory preparation
-// --------------------------------------------------
-
-fn prepareDirectories() RootfsError!void {
-    try makeDirectory("/proc", 0o555);
-    try makeDirectory("/sys", 0o555);
-    try makeDirectory("/dev", 0o755);
-    try makeDirectory("/run", 0o755);
-    try makeDirectory("/tmp", 0o1777);
 }
 
 fn makeDirectory(
     path: [*:0]const u8,
     mode: c.mode_t,
 ) RootfsError!void {
-    if (c.mkdir(path, mode) == 0)
-        return;
-
-    const err = std.c._errno().*;
-
-    if (err == c.EEXIST) {
-        var info: c.struct_stat = undefined;
-
-        if (c.lstat(path, &info) != 0) {
-            logErrno("lstat", path);
-            return error.MkdirFailed;
-        }
-
+    // A parent mount such as /sys can already be read-only.
+    var info: c.struct_stat = undefined;
+    if (c.lstat(path, &info) == 0) {
         if ((info.st_mode & c.S_IFMT) != c.S_IFDIR)
             return error.InvalidMountPoint;
 
         return;
     }
 
+    if (std.c._errno().* != c.ENOENT) {
+        logErrno("lstat", path);
+        return error.MkdirFailed;
+    }
+    if (c.mkdir(path, mode) == 0) return;
     logErrno("mkdir", path);
     return error.MkdirFailed;
 }
@@ -183,150 +360,6 @@ pub fn mountFilesystem(
         logErrno("mount", config.target);
         return error.MountFailed;
     }
-}
-
-// --------------------------------------------------
-// /proc
-// --------------------------------------------------
-
-fn mountProc() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "proc",
-        .target = "/proc",
-        .filesystem = "proc",
-        .flags = c.MS_NOSUID |
-            c.MS_NODEV |
-            c.MS_NOEXEC,
-    });
-}
-
-// --------------------------------------------------
-// //sys/fs/cgroup
-// --------------------------------------------------
-
-fn mountCgroup() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "cgroup2",
-        .target = "/sys/fs/cgroup",
-        .filesystem = "cgroup2",
-        .flags = c.MS_RDONLY |
-            c.MS_NOSUID |
-            c.MS_NODEV |
-            c.MS_NOEXEC,
-    });
-}
-
-// --------------------------------------------------
-// /sys
-// --------------------------------------------------
-
-fn mountSys() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "sysfs",
-        .target = "/sys",
-        .filesystem = "sysfs",
-        .flags = c.MS_RDONLY |
-            c.MS_NOSUID |
-            c.MS_NODEV |
-            c.MS_NOEXEC,
-    });
-}
-
-// --------------------------------------------------
-// /dev
-// --------------------------------------------------
-
-fn mountDev() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "tmpfs",
-        .target = "/dev",
-        .filesystem = "tmpfs",
-        .flags = c.MS_NOSUID |
-            c.MS_NOEXEC,
-        .data = "mode=0755,size=65536k",
-    });
-
-    // These directories must be created AFTER
-    // mounting tmpfs on /dev.
-    try makeDirectory("/dev/pts", 0o755);
-    try makeDirectory("/dev/shm", 0o1777);
-    try makeDirectory("/dev/mqueue", 0o755);
-}
-
-// --------------------------------------------------
-// /dev/pts
-// --------------------------------------------------
-
-fn mountDevPts() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "devpts",
-        .target = "/dev/pts",
-        .filesystem = "devpts",
-        .flags = c.MS_NOSUID |
-            c.MS_NOEXEC,
-        .data = "newinstance,ptmxmode=0666,mode=0620,gid=5",
-    });
-}
-
-// --------------------------------------------------
-// /dev/shm
-// --------------------------------------------------
-
-fn mountDevShm() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "shm",
-        .target = "/dev/shm",
-        .filesystem = "tmpfs",
-        .flags = c.MS_NOSUID |
-            c.MS_NODEV |
-            c.MS_NOEXEC,
-        .data = "mode=1777,size=65536k",
-    });
-}
-
-// --------------------------------------------------
-// /dev/mqueue
-// --------------------------------------------------
-
-fn mountDevMqueue() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "mqueue",
-        .target = "/dev/mqueue",
-        .filesystem = "mqueue",
-        .flags = c.MS_NOSUID |
-            c.MS_NODEV |
-            c.MS_NOEXEC,
-    });
-}
-
-// --------------------------------------------------
-// /run
-// --------------------------------------------------
-
-fn mountRun() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "tmpfs",
-        .target = "/run",
-        .filesystem = "tmpfs",
-        .flags = c.MS_NOSUID |
-            c.MS_NODEV,
-        .data = "mode=0755,size=65536k",
-    });
-}
-
-// --------------------------------------------------
-// /tmp
-// --------------------------------------------------
-
-fn mountTmp() RootfsError!void {
-    try mountFilesystem(.{
-        .source = "tmpfs",
-        .target = "/tmp",
-        .filesystem = "tmpfs",
-        .flags = c.MS_NOSUID |
-            c.MS_NODEV,
-        .data = "mode=1777,size=65536k",
-    });
 }
 
 // --------------------------------------------------
@@ -484,4 +517,47 @@ fn logErrno(
         "{s}({s}) failed: errno={d}",
         .{ operation, path, err },
     );
+}
+
+test "sample OCI configuration retains mount order, flags and filesystem data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = try @import("ocispec").runtime.Spec.initFromFile(a, "docs/config.json");
+    defer parsed.deinit();
+    const mounts = try plan(a, "/bundle", parsed.value.mounts, true);
+    try std.testing.expectEqual(parsed.value.mounts.?.len, mounts.len);
+    for (parsed.value.mounts.?, mounts) |entry, m| {
+        try std.testing.expectEqualStrings(entry.destination, std.mem.span(m.target));
+    }
+    try std.testing.expect(mounts[1].flags & c.MS_STRICTATIME != 0);
+    try std.testing.expectEqualStrings("mode=755,size=65536k", std.mem.span(mounts[1].data.?));
+    try std.testing.expectEqualStrings("cgroup2", std.mem.span(mounts[6].filesystem.?));
+    try std.testing.expect(mounts[6].flags & c.MS_RDONLY != 0);
+}
+
+test "omitted mounts retain defaults and empty mounts are explicit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(defaults.len, (try plan(a, "/", null, false)).len);
+    try std.testing.expectEqual(0, (try plan(a, "/", &.{}, false)).len);
+    try std.testing.expectError(error.PrivateDevptsRequired, plan(a, "/", &.{}, true));
+}
+
+test "bundle relative binds and unsafe mount targets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var options = [_][]const u8{ "rbind", "ro", "nosuid" };
+    const bind = Mount{ .destination = "/data", .source = "assets", .options = &options };
+    const m = try parseMount(a, "/bundle", bind);
+    try std.testing.expectEqualStrings("/bundle/assets", std.mem.span(m.source.?));
+    try std.testing.expect(m.recursive);
+    try std.testing.expectEqual(c.MS_RDONLY | c.MS_NOSUID, m.flags);
+    try std.testing.expectError(error.NestedBindTarget, plan(a, "/", &.{ bind, .{ .type = "tmpfs", .destination = "/data/sub" } }, false));
+    for ([_][]const u8{ "/", "relative", "/dev/../tmp", "/a/./b", "/a//b", "/a\x00b" }) |path| {
+        try std.testing.expectError(error.InvalidMountPoint, validateTarget(path));
+    }
+    try std.testing.expectError(error.PrivateDevptsRequired, parseMount(a, "/", .{ .destination = "/dev/pts", .type = "devpts" }));
 }

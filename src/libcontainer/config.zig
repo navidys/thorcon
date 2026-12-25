@@ -1,6 +1,7 @@
 const std = @import("std");
 const ocispec = @import("ocispec");
 const cgroup = @import("cgroup.zig");
+const rootfs_mounts = @import("rootfs.zig");
 const creds = @import("credentials.zig");
 
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,7 @@ pub const Config = struct {
     bundle_path: [:0]const u8,
     config_path: [:0]const u8,
     rootfs_path: [:0]const u8,
+    mounts: []rootfs_mounts.MountConfig,
 
     process_path: [:0]const u8,
     cwd: [:0]const u8,
@@ -122,6 +124,7 @@ pub const Config = struct {
             .bundle_path = bundle,
             .config_path = runspec,
             .rootfs_path = rootfs_path,
+            .mounts = try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, proc.terminal orelse false),
 
             .process_path = process_path,
             .cwd = cwd,
