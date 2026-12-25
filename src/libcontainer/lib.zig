@@ -4,6 +4,7 @@ pub const credentials = @import("credentials.zig");
 pub const exec = @import("exec.zig");
 pub const init = @import("init.zig");
 pub const monitor = @import("monitor.zig");
+pub const mounts = @import("mounts.zig");
 pub const namespace = @import("namespace.zig");
 pub const process = @import("process.zig");
 pub const ps = @import("ps.zig");
@@ -19,4 +20,5 @@ test {
     _ = state;
     _ = cgroup;
     _ = rootfs;
+    _ = mounts;
 }

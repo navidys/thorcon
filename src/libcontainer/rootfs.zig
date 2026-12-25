@@ -62,7 +62,7 @@ fn validString(s: []const u8) bool {
     return s.len != 0 and std.mem.indexOfScalar(u8, s, 0) == null;
 }
 
-fn validateTarget(path: []const u8) !void {
+pub fn validateTarget(path: []const u8) !void {
     if (!validString(path) or path[0] != '/' or path.len >= 4096) return error.InvalidMountPoint;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
     while (parts.next()) |part| {
@@ -165,7 +165,7 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
 
 // Clone host bind sources before pivot_root. Detached mount descriptors
 // remain usable after the old root has been unmounted.
-fn cloneBind(m: *MountConfig) !void {
+pub fn cloneBind(m: *MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
     if (m.recursive) opts |= c.AT_RECURSIVE;
     const fd = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), m.source.?, opts);

@@ -63,6 +63,7 @@ COMMANDS:
         exec     - exec a command in a running container
         kill     - send a signal to the container init process
         list     - list known containers
+        mounts   - add or remove mounts in a running container
         pause    - freeze all processes in a container
         ps       - show processes in a container
         resume   - resume all processes in a paused container
