@@ -25,17 +25,24 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // Here we pass the partially parsed argument iterator.
     var diag = clap.Diagnostic{};
-    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, iter, .{
-        .diagnostic = &diag,
-        .allocator = allocator,
-    }) catch |err| {
+    var res = clap.parseEx(
+        clap.Help,
+        &params,
+        clap.parsers.default,
+        iter,
+        .{
+            .diagnostic = &diag,
+            .allocator = allocator,
+        },
+    ) catch |err| {
         try diag.reportToFile(init.io, .stderr(), err);
-        return err; // propagate error
+        return err;
     };
     defer res.deinit();
 
-    if (res.args.help != 0)
-        return usage(init.io);
+    if (res.args.help != 0) {
+        return try usage(init.io);
+    }
 
     // validate argument
     const root_dir = main_args.args.root orelse libcontainer.state.default_root;
@@ -155,7 +162,7 @@ fn usage(io: std.Io) !void {
     const stdout = &stdout_writer.interface;
 
     try stdout.print("Usage: thorcon [OPTION...] list\n\n", .{});
-    try stdout.print("  -f, --format=FORMAT      {s}\n\n", .{"select one of: table or json (default: \"table\""});
+    try stdout.print("  -f, --format=FORMAT      {s}\n", .{"select one of: table or json (default: \"table\""});
     try stdout.print("  -h, --help               {s}\n\n", .{"display help and exit"});
     try stdout.flush();
 }

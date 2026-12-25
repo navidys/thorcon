@@ -14,17 +14,24 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // Here we pass the partially parsed argument iterator.
     var diag = clap.Diagnostic{};
-    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, iter, .{
-        .diagnostic = &diag,
-        .allocator = allocator,
-    }) catch |err| {
+    var res = clap.parseEx(
+        clap.Help,
+        &params,
+        clap.parsers.default,
+        iter,
+        .{
+            .diagnostic = &diag,
+            .allocator = allocator,
+        },
+    ) catch |err| {
         try diag.reportToFile(init.io, .stderr(), err);
-        return err; // propagate error
+        return err;
     };
     defer res.deinit();
 
-    if (res.args.help != 0)
-        return usage(init.io);
+    if (res.args.help != 0) {
+        return try usage(init.io);
+    }
 
     const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
