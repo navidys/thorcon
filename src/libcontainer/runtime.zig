@@ -1065,3 +1065,9 @@ fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) Runtim
     std.log.err("{s} failed: errno={d}", .{ operation, err });
     return result;
 }
+
+test "isolation check rejects a process in the runtime mount namespace" {
+    const host = try namespaceIdentity("/proc/self/ns/mnt");
+    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host));
+    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host));
+}

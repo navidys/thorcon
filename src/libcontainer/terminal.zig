@@ -452,9 +452,15 @@ test "exec PTY descriptor handoff and window size" {
     defer _ = c.close(channel[0]);
     defer _ = c.close(channel[1]);
 
-    // Isolated per-test PTY; do not change the test runner's session.
-    var pair = try PtyPair.open(.{ .uid = c.getuid(), .gid = c.getgid() }, .{}, null);
+    // The host may expose only /dev/ptmx to unprivileged users. Allocate
+    // a real pair without requiring a container's private devpts mount.
+    var pair: PtyPair = .{};
     defer pair.deinit();
+    pair.master = c.open("/dev/ptmx", c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC);
+    if (pair.master < 0) return error.OpenPtyFailed;
+    var unlocked: c_int = 0;
+    _ = try ioctl(pair.master, c.TIOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
+    pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer, @intCast(c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC), error.PtyPeerFailed));
     try sendPtyMaster(channel[0], pair.master, 1000);
     const fd = (try receivePtyMaster(channel[1])) orelse return error.TestMissingPty;
     defer _ = c.close(fd);

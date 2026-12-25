@@ -377,3 +377,13 @@ fn parseLimit(value: i64) !?u64 {
 
     return @intCast(value);
 }
+
+test "relative rootfs resolves against the bundle and absolute paths stay absolute" {
+    const a = std.testing.allocator;
+    const relative = try resolveRootfs(a, "/bundles/demo", "rootfs");
+    defer a.free(relative);
+    try std.testing.expectEqualStrings("/bundles/demo/rootfs", relative);
+    const absolute = try resolveRootfs(a, "/bundles/demo", "/srv/rootfs");
+    defer a.free(absolute);
+    try std.testing.expectEqualStrings("/srv/rootfs", absolute);
+}

@@ -234,3 +234,10 @@ fn logErrno(operation: []const u8) void {
         .{ operation, std.c._errno().* },
     );
 }
+
+test "wait status distinguishes normal exits, signals and core dumps" {
+    try std.testing.expectEqual(0, decodeExitStatus(0));
+    try std.testing.expectEqual(42, decodeExitStatus(42 << 8));
+    try std.testing.expectEqual(143, decodeExitStatus(c.SIGTERM));
+    try std.testing.expectEqual(139, decodeExitStatus(c.SIGSEGV | 0x80));
+}
