@@ -48,6 +48,7 @@ pub const ContainerInfo = struct {
     pid: u32,
     status: state.Status,
     bundle: []const u8,
+    created_at: ?i64 = null,
 
     fn deinit(self: ContainerInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -420,6 +421,7 @@ fn readContainer(
         .pid = record.pid,
         .status = record.status,
         .bundle = owned_bundle,
+        .created_at = record.created_at,
     };
 }
 

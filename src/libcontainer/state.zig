@@ -10,11 +10,18 @@ const c = @cImport({
     @cInclude("sys/file.h");
     @cInclude("stdio.h");
     @cInclude("errno.h");
+    @cInclude("time.h");
 });
 
 pub const default_root = "/run/thorcon";
 pub const oci_version = "1.1.0";
 const max_state_bytes = 64 * 1024;
+
+// YYYY-MM-DDTHH:MM:SSZ plus the C terminator.
+pub const created_at_buffer_size: usize = 21;
+pub const created_at_display_width: usize = created_at_buffer_size - 1;
+// Final second of year 9999, to keep the UTC display fixed-width.
+const max_created_at: i64 = 253_402_300_799;
 
 pub const Status = enum {
     creating,
@@ -43,14 +50,21 @@ pub const Record = struct {
     bundle: []const u8,
     annotations: ?std.json.ArrayHashMap([]const u8) = null,
 
+    // Wall-clock Unix epoch seconds (UTC), captured once when the
+    // container record is initialized. Null means an older record did
+    // not store creation time. Never backfill it from a restarted PID
+    // or from state.json modification time.
+    created_at: ?i64 = null,
+
     // /proc/PID/stat field 22, in clock ticks since boot.
     pid_start_time: ?u64 = null,
     cgroup_path: ?[]const u8 = null,
     exit_code: ?u8 = null,
 
     pub fn init(id: []const u8, bundle: []const u8) !Record {
-        const record: Record = .{ .id = id, .bundle = bundle };
+        var record: Record = .{ .id = id, .bundle = bundle };
         try record.validate();
+        record.created_at = try creationTimeNow();
         return record;
     }
 
@@ -64,6 +78,10 @@ pub const Record = struct {
         }
         if (self.ociVersion.len == 0)
             return error.InvalidState;
+        if (self.created_at) |timestamp| {
+            if (!validCreatedAt(timestamp))
+                return error.InvalidCreatedAt;
+        }
         switch (self.status) {
             .created, .running => {
                 if (self.pid == 0 or self.pid > std.math.maxInt(c_int) or
@@ -206,8 +224,7 @@ pub const StateDir = struct {
         const path_z = try allocator.dupeZ(u8, path);
         errdefer allocator.free(path_z);
 
-        const fd = c.openat(root_fd, id_z.ptr,
-            c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        const fd = c.openat(root_fd, id_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
         if (fd < 0) {
             const err = std.c._errno().*;
             if (err == c.ENOENT) return error.ContainerNotFound;
@@ -250,7 +267,9 @@ pub const StateDir = struct {
             return error.StateIdMismatch;
 
         const bytes = try std.json.Stringify.valueAlloc(
-            self.allocator, record.*, .{ .whitespace = .indent_2 },
+            self.allocator,
+            record.*,
+            .{ .whitespace = .indent_2 },
         );
         defer self.allocator.free(bytes);
         if (bytes.len > max_state_bytes) return error.StateTooLarge;
@@ -261,9 +280,7 @@ pub const StateDir = struct {
             if (err != c.ENOENT)
                 return fail("unlink state temp", err, error.WriteStateFailed);
         }
-        const fd = c.openat(self.fd, "state.json.tmp",
-            c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC,
-            @as(c.mode_t, 0o600));
+        const fd = c.openat(self.fd, "state.json.tmp", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
         if (fd < 0)
             return fail("open state temp", std.c._errno().*, error.WriteStateFailed);
         defer _ = c.close(fd);
@@ -286,8 +303,7 @@ pub const StateDir = struct {
     // Caller must call parsed.deinit(). The input buffer is freed before
     // returning, so allocate all parsed strings independently.
     pub fn load(self: *const StateDir) !std.json.Parsed(Record) {
-        const fd = c.openat(self.fd, "state.json",
-            c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+        const fd = c.openat(self.fd, "state.json", c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
         if (fd < 0) {
             const err = std.c._errno().*;
             if (err == c.ENOENT) return error.StateNotReady;
@@ -308,7 +324,10 @@ pub const StateDir = struct {
         if (bytes.len > max_state_bytes) return error.StateTooLarge;
 
         const parsed = try std.json.parseFromSlice(
-            Record, self.allocator, bytes, .{ .allocate = .alloc_always },
+            Record,
+            self.allocator,
+            bytes,
+            .{ .allocate = .alloc_always },
         );
         errdefer parsed.deinit();
         try parsed.value.validate();
@@ -340,8 +359,7 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
         if (err != c.EEXIST)
             return fail("mkdir state root", err, error.CreateStateFailed);
     }
-    const fd = c.open(root_z.ptr,
-        c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = c.open(root_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
     if (fd < 0) {
         const err = std.c._errno().*;
         if (err == c.ENOENT) return error.ContainerNotFound;
@@ -478,6 +496,50 @@ fn syncFd(fd: c_int) !void {
         if (err != c.EINTR)
             return fail("fsync state", err, error.WriteStateFailed);
     }
+}
+
+fn creationTimeNow() !i64 {
+    var now: c.struct_timespec = undefined;
+    if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0)
+        return fail("clock_gettime(CLOCK_REALTIME)", std.c._errno().*, error.ClockFailed);
+
+    const timestamp = std.math.cast(i64, now.tv_sec) orelse
+        return error.InvalidCreatedAt;
+    if (!validCreatedAt(timestamp))
+        return error.InvalidCreatedAt;
+    return timestamp;
+}
+
+fn validCreatedAt(timestamp: i64) bool {
+    return timestamp >= 0 and timestamp <= max_created_at;
+}
+
+/// Format an optional Unix epoch timestamp as RFC 3339 UTC.
+/// The returned slice borrows buffer, or is "-" for a legacy record.
+/// No memory allocation and no dependency on the container's timezone.
+pub fn formatCreatedAt(timestamp: ?i64, buffer: []u8) ![]const u8 {
+    const value = timestamp orelse return "-";
+    if (!validCreatedAt(value))
+        return error.InvalidCreatedAt;
+    if (buffer.len < created_at_buffer_size)
+        return error.BufferTooSmall;
+
+    const seconds = std.math.cast(c.time_t, value) orelse
+        return error.InvalidCreatedAt;
+    var calendar: c.struct_tm = undefined;
+    if (c.gmtime_r(&seconds, &calendar) == null)
+        return error.InvalidCreatedAt;
+
+    const n = c.strftime(
+        buffer.ptr,
+        buffer.len,
+        "%Y-%m-%dT%H:%M:%SZ",
+        &calendar,
+    );
+    if (n != created_at_display_width)
+        return error.InvalidCreatedAt;
+
+    return buffer[0..n];
 }
 
 fn fail(operation: []const u8, err: c_int, result: anyerror) anyerror {

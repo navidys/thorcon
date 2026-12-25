@@ -66,6 +66,7 @@ fn printTable(rows: []const libcontainer.runtime.ContainerInfo) !void {
     var pid_width: usize = "PID".len;
     var status_width: usize = "STATUS".len;
     var pid_buf: [16]u8 = undefined;
+    var created_buf: [libcontainer.state.created_at_buffer_size]u8 = undefined;
 
     for (rows) |row| {
         id_width = @max(id_width, row.id.len);
@@ -77,6 +78,7 @@ fn printTable(rows: []const libcontainer.runtime.ContainerInfo) !void {
     try writeColumn("ID", id_width);
     try writeColumn("PID", pid_width);
     try writeColumn("STATUS", status_width);
+    try writeColumn("CREATED (UTC)", libcontainer.state.created_at_display_width);
     try writeAll("BUNDLE\n");
 
     for (rows) |row| {
@@ -84,6 +86,8 @@ fn printTable(rows: []const libcontainer.runtime.ContainerInfo) !void {
         try writeColumn(row.id, id_width);
         try writeColumn(pid, pid_width);
         try writeColumn(@tagName(row.status), status_width);
+        const created = try libcontainer.state.formatCreatedAt(row.created_at, &created_buf);
+        try writeColumn(created, libcontainer.state.created_at_display_width);
         try writePath(row.bundle);
         try writeAll("\n");
     }
