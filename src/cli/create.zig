@@ -62,14 +62,13 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 }
 
 fn usage(io: std.Io) !void {
-    var buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.print("Usage: thorcon [OPTION...] create [OPTION...] CONTAINER\n\n", .{});
-    try stdout.print("  -b, --bundle=DIR             {s}\n", .{"path to the root of the bundle dir (default \".\")"});
-    try stdout.print("      --console-socket=SOCK    {s}\n", .{"path to a socket that will receive the ptmx end of the tty"});
-    try stdout.print("  -f, --config=PATH            {s}\n", .{"override the config file name"});
-    try stdout.print("  -h, --help                   {s}\n\n", .{"display help and exit"});
-    try stdout.flush();
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] create [OPTION...] CONTAINER
+        \\
+        \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
+        \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
+        \\  -f, --config=PATH            override the config file name
+        \\  -h, --help                   display help and exit
+        \\
+    );
 }

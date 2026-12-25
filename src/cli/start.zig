@@ -45,11 +45,10 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 }
 
 fn usage(io: std.Io) !void {
-    var buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.print("Usage: thorcon [OPTION...] start CONTAINER\n\n", .{});
-    try stdout.print("  -h, --help                   {s}\n\n", .{"display help and exit"});
-    try stdout.flush();
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] start CONTAINER
+        \\
+        \\  -h, --help             display help and exit
+        \\
+    );
 }

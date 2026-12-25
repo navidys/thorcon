@@ -8,6 +8,7 @@ const delete = @import("cli/delete.zig");
 const kill = @import("cli/kill.zig");
 const list = @import("cli/list.zig");
 const exec = @import("cli/exec.zig");
+const ps = @import("cli/ps.zig");
 
 const VERSION: []const u8 = "0.1.0-dev";
 
@@ -20,6 +21,7 @@ const SubCommands = enum {
     kill,
     list,
     exec,
+    ps,
 };
 
 const main_parsers = .{
@@ -76,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
         .delete => try delete.exec(init, &iter, res),
         .kill => try kill.exec(init, &iter, res),
         .list => try list.exec(init, &iter, res),
+        .ps => try ps.exec(init, &iter, res),
         .exec => {
             const exit_code = try exec.exec(init, &iter, res);
             std.process.exit(exit_code);
@@ -84,23 +87,23 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(io: std.Io) !void {
-    var buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.print("Usage: thorcon [OPTION...] COMMAND [OPTION...]\n\n", .{});
-    try stdout.print("COMMANDS:\n", .{});
-    try stdout.print("        create   - {s}\n", .{"create a container"});
-    try stdout.print("        delete   - {s}\n", .{"remove definition for a container"});
-    try stdout.print("        exec     - {s}\n", .{"exec a command in a running container"});
-    try stdout.print("        kill     - {s}\n", .{"send a signal to the container init process"});
-    try stdout.print("        list     - {s}\n", .{"list known containers"});
-    try stdout.print("        start    - {s}\n", .{"start a container"});
-    try stdout.print("        state    - {s}\n", .{"output the state of a container"});
-    try stdout.print("\n", .{});
-    try stdout.print("      --root=DIR\n", .{});
-    try stdout.print("  -d, --debug\n", .{});
-    try stdout.print("  -h, --help\n", .{});
-    try stdout.print("  -v, --version\n", .{});
-    try stdout.flush();
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] COMMAND [OPTION...]
+        \\
+        \\COMMANDS:
+        \\        create   - create a container
+        \\        delete   - remove definition for a container
+        \\        exec     - exec a command in a running container
+        \\        kill     - send a signal to the container init process
+        \\        list     - list known containers
+        \\        ps       - show processes in a container
+        \\        start    - start a container
+        \\        state    - output the state of a container
+        \\
+        \\  -r, --root=DIR         container state directory
+        \\  -d, --debug            enable debug
+        \\  -h, --help             display help and exit
+        \\  -v, --version          display version and exit
+        \\
+    );
 }

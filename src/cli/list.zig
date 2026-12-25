@@ -157,12 +157,11 @@ pub fn parseFormat(value: ?[]const u8) !Format {
 }
 
 fn usage(io: std.Io) !void {
-    var buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.print("Usage: thorcon [OPTION...] list\n\n", .{});
-    try stdout.print("  -f, --format=FORMAT      {s}\n", .{"select one of: table or json (default: \"table\""});
-    try stdout.print("  -h, --help               {s}\n\n", .{"display help and exit"});
-    try stdout.flush();
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] list [OPTION...]
+        \\
+        \\  -f, --format=FORMAT    table (default) or json
+        \\  -h, --help             display help and exit
+        \\
+    );
 }

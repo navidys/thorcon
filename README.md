@@ -47,29 +47,32 @@ Edit config.json and modify process section to run sleep 30
 ```
 ./bin/thorcon create -b /tmp/busybox01 cnt01
 ./bin/thorcon start -b /tmp/busybox01 cnt01
+./bin/thorcon ps cnt01
+./bin/thorcon ps --format json cnt01
 ./bin/thorcon exec -i -t cnt01 /bin/sh
 ```
 
 ## Commands
 
-| Command    | Description                                   | State |
-| ---------- | --------------------------------------------- | ----- |
-| checkpoint | checkpoint a container                        |       |
-| create     | create a container                            | ✅    |
-| delete     | remove definition for a container             | ✅    |
-| exec       | exec a command in a running container         | ✅    |
-| list       | list known containers                         | ✅    |
-| mounts     | add or remove mounts from a running container |       |
-| kill       | send a signal to the container init process   | ✅    |
-| run        | run a container                               |       |
-| spec       | generate a configuration file                 |       |
-| start      | start a container                             | ✅    |
-| state      | output the state of a container               | ✅    |
-| ps         | how the processes in the container            | 🔶    |
-| restore    | restore a container                           |       |
-| pause      | pause all the processes in the container      |       |
-| resume     | unpause the processes in the container        |       |
-| update     | update container resource constraints         |       |
+```
+Usage: thorcon [OPTION...] COMMAND [OPTION...]
+
+COMMANDS:
+        create   - create a container
+        delete   - remove definition for a container
+        exec     - exec a command in a running container
+        kill     - send a signal to the container init process
+        list     - list known containers
+        ps       - show processes in a container
+        start    - start a container
+        state    - output the state of a container
+
+  -r, --root=DIR         container state directory
+  -d, --debug            enable debug
+  -h, --help             display help and exit
+  -v, --version          display version and exit
+
+```
 
 ## Features and roadmap
 
