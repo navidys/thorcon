@@ -1026,3 +1026,33 @@ test "exec environment requires a nonempty key and explicit value" {
         try std.testing.expectError(error.InvalidEnvironment, environmentOverrides(std.testing.allocator, &.{ "A=1", entry }));
     }
 }
+
+test "exec rejects incomplete identities and reserved group IDs" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "Uid: 0\nGid: 0 0\nGroups:",
+        "Uid: 0 0\nGroups:",
+        "Uid: 0 0\nGid: 0 0\nGroups: 4294967295",
+    }) |status| try std.testing.expectError(error.InvalidProcIdentity, parseIdentity(a, status));
+}
+
+test "invalid exec arguments fail before accessing the container" {
+    const a = std.testing.allocator;
+    var arg = "sh".*;
+    var argv = [_:null]?[*:0]u8{&arg};
+    var cfg = ExecConfig{ .container_id = "demo", .argv = &argv, .cwd = "relative" };
+    try std.testing.expectError(error.InvalidExecConfiguration, run(a, cfg));
+    cfg.cwd = "/";
+    cfg.detach = true;
+    cfg.tty = true;
+    try std.testing.expectError(error.DetachIncompatibleWithInteractiveOrTty, run(a, cfg));
+    cfg.tty = false;
+    cfg.interactive = true;
+    try std.testing.expectError(error.DetachIncompatibleWithInteractiveOrTty, run(a, cfg));
+    cfg.interactive = false;
+    cfg.env = &.{"MISSING_VALUE"};
+    try std.testing.expectError(error.InvalidEnvironment, run(a, cfg));
+    cfg.env = &.{"KEY=value"};
+    cfg.user = "1000:";
+    try std.testing.expectError(error.InvalidExecUser, run(a, cfg));
+}

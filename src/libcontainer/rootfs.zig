@@ -523,7 +523,7 @@ test "sample OCI configuration retains mount order, flags and filesystem data" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const parsed = try @import("ocispec").runtime.Spec.initFromFile(a, "docs/config.json");
+    const parsed = try @import("ocispec").runtime.Spec.initFromFile(a, "src/libcontainer/testdata/bundle.json");
     defer parsed.deinit();
     const mounts = try plan(a, "/bundle", parsed.value.mounts, true);
     try std.testing.expectEqual(parsed.value.mounts.?.len, mounts.len);

@@ -655,3 +655,23 @@ test "freezer waits for kernel confirmation independently of requested state" {
     try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.events", .data = "populated 1\n" });
     try std.testing.expectError(error.InvalidEvents, waitFrozen(fd, false, 0));
 }
+
+test "resource configuration writes control values and rejects invalid CPU limits" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const id = try a.dupeZ(u8, "demo");
+    defer a.free(id);
+    var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+    try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
+    try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
+    const names = [_][]const u8{ "cpu.max", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
+    for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+    try group.configure(.{ .cpu_quota = 50000, .memory_max = 4096, .memory_high = 2048, .memory_swap_max = 0, .pids_max = 12 });
+    var buffer: [128]u8 = undefined;
+    for (names, [_][]const u8{ "50000 100000", "4096", "2048", "0", "12" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, try group.readControl(name, &buffer));
+    }
+}

@@ -69,11 +69,11 @@ install.tools: .install.pre-commit .install.codespell .install.kcov ## Install n
 #=================================================
 
 .PHONY: test
-test: ## Run unit tests and generate code coverage
+test: ## Run unit tests
 	$(ZIG) build test
 
 .PHONY: coverage
-coverage: test ## Generates coverage report from unit tests
+coverage: test ## Measure unit tests and CLI help against the Thorcon executable
 	$(ZIG) build cov
 
 #=================================================

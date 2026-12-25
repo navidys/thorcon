@@ -118,3 +118,9 @@ fn usage(io: std.Io) !void {
         \\
     );
 }
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = kill;
+    _ = list;
+}

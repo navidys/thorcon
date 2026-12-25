@@ -80,15 +80,7 @@ pub fn build(b: *std.Build) void {
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
 
-    const exe_unit_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            //.target = b.resolveTargetQuery(target),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-
+    const exe_unit_tests = b.addTest(.{ .root_module = exe.root_module });
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
 
     // Similar to creating the run step earlier, this exposes a `test` step to
@@ -98,12 +90,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_libcontainer_unit_tests.step);
     test_step.dependOn(&run_exe_unit_tests.step);
 
-    // step generate code cov
-    const cov_step = b.step("cov", "Generate code coverage");
-
-    const cov_run = b.addSystemCommand(&.{ "kcov", "--clean", "--include-pattern=src/", ".coverage/" });
-    cov_run.addArtifactArg(libcontainer);
-
+    // kcov needs LLVM line tables. Keep the normal build backend unchanged.
+    const cov_step = b.step("cov", "Measure test hits against the Thorcon executable");
+    const coverage_exe = b.addExecutable(.{
+        .name = "thorcon",
+        .root_module = exe.root_module,
+        .use_llvm = true,
+    });
+    const cov_run = b.addSystemCommand(&.{"python3"});
+    cov_run.addFileArg(b.path("tools/line_coverage.py"));
+    cov_run.addArtifactArg(coverage_exe);
+    for ([_]*std.Build.Step.Compile{ libcontainer_unit_tests, exe_unit_tests }) |tests| {
+        cov_run.addArtifactArg(b.addTest(.{
+            .root_module = tests.root_module,
+            .use_llvm = true,
+        }));
+    }
     cov_step.dependOn(&cov_run.step);
 }
 

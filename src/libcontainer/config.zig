@@ -387,3 +387,46 @@ test "relative rootfs resolves against the bundle and absolute paths stay absolu
     defer a.free(absolute);
     try std.testing.expectEqualStrings("/srv/rootfs", absolute);
 }
+
+test "bundle loading resolves paths, credentials, argv, environment and limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = try Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json");
+    defer cfg.parsed.deinit();
+    try std.testing.expectEqualStrings("/bundle/rootfs", cfg.rootfs_path);
+    try std.testing.expectEqualStrings("/bin/sh", cfg.process_path);
+    try std.testing.expectEqualStrings("-c", std.mem.span(cfg.argv[1].?));
+    try std.testing.expect(cfg.argv[cfg.argv.len] == null);
+    try std.testing.expectEqualStrings("EMPTY=", std.mem.span(cfg.envp[1].?));
+    try std.testing.expect(cfg.envp[cfg.envp.len] == null);
+    try std.testing.expectEqual(1001, cfg.credentials().uid);
+    try std.testing.expectEqual(1002, cfg.credentials().gid);
+    const limits = try cfg.cgroupLimits();
+    try std.testing.expectEqual(50000, limits.cpu_quota.?);
+    try std.testing.expectEqual(1048576, limits.memory_max.?);
+    try std.testing.expectEqual(32, limits.pids_max.?);
+    cfg.parsed.value.linux.?.resources.?.cpu.?.period = 999;
+    try std.testing.expectError(error.InvalidCpuPeriod, cfg.cgroupLimits());
+}
+
+test "invalid bundle paths, process settings and resource limits" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidBundlePath, Config.load(a, "relative", null));
+    try std.testing.expectError(error.InvalidString, validateString("a\x00b"));
+    try std.testing.expectEqual(null, try parseLimit(-1));
+    try std.testing.expectError(error.InvalidResourceLimit, parseLimit(-2));
+
+    var parsed = try Spec.initFromFile(a, "src/libcontainer/testdata/bundle.json");
+    defer parsed.deinit();
+    var spec = parsed.value;
+    spec.process.?.cwd = "relative";
+    try std.testing.expectError(error.InvalidWorkingDirectory, validate(&spec));
+    spec.process.?.cwd = "/";
+    var env = [_][]const u8{"=bad"};
+    spec.process.?.env = &env;
+    try std.testing.expectError(error.InvalidEnvironment, validate(&spec));
+    spec.process.?.args = null;
+    try std.testing.expectError(error.MissingProcessArgs, validate(&spec));
+    spec.process = null;
+    try std.testing.expectError(error.MissingProcess, validate(&spec));
+}
