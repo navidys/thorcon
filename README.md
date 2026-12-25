@@ -83,7 +83,7 @@ COMMANDS:
 | Feature               | Description                                     | State |
 | --------------------- | ----------------------------------------------  | ----- |
 | pivot_root            | Change the root directory                       | ✅    |
-| Mounts                | Mount files and directory to container          | 🔶    |
+| Mounts                | Mount files and directory to container          | ✅    |
 | Namespaces            | Isolation of various resources                  | ✅    |
 | Cgroups v2            | Improved version of v1                          | 🔶    |
 | Systemd cgroup driver | Setting up a cgroup using systemd               |       |
