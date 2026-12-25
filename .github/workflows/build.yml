@@ -67,6 +67,7 @@ jobs:
           make coverage
 
       - name: Upload coverage reports to Codecov
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: codecov/codecov-action@v3
         with:
           files: .coverage/test/cov.xml
