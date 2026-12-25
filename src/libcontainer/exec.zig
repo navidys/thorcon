@@ -1,5 +1,5 @@
 // src/libcontainer/exec.zig — rootful Linux exec, Zig 0.16.x, libc.
-// Foreground commands with optional pipe input or a dedicated PTY.
+// Foreground commands with optional input or PTY, and detached commands.
 // Inherit PID-1 environment and effective credentials.
 const std = @import("std");
 const linux = std.os.linux;
@@ -33,8 +33,10 @@ pub const ExecConfig = struct {
     state_root: []const u8 = state.default_root,
     argv: [*:null]?[*:0]u8,
     cwd: [*:0]const u8 = "/",
+    user: ?[]const u8 = null,
     interactive: bool = false,
     tty: bool = false,
+    detach: bool = false,
 };
 
 const Identity = struct {
@@ -42,6 +44,52 @@ const Identity = struct {
     gid: c.gid_t,
     groups: []c.gid_t,
 };
+
+const ExecUser = struct {
+    uid: c.uid_t,
+    gid: ?c.gid_t,
+
+    fn parse(value: []const u8) !ExecUser {
+        var parts = std.mem.splitScalar(u8, value, ':');
+        const uid = try parseId(c.uid_t, parts.first());
+        const gid = if (parts.next()) |part| try parseId(c.gid_t, part) else null;
+        if (parts.next() != null) return error.InvalidExecUser;
+        return .{ .uid = uid, .gid = gid };
+    }
+
+    fn parseId(comptime T: type, value: []const u8) !T {
+        if (value.len == 0) return error.InvalidExecUser;
+        for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidExecUser;
+        const id = std.fmt.parseInt(T, value, 10) catch return error.InvalidExecUser;
+        // Linux treats (uid_t)-1 and (gid_t)-1 as "leave unchanged".
+        if (id == std.math.maxInt(T)) return error.InvalidExecUser;
+        return id;
+    }
+
+    fn apply(self: ExecUser, identity: *Identity) void {
+        identity.uid = self.uid;
+        if (self.gid) |gid| identity.gid = gid;
+        identity.groups = identity.groups[0..0];
+    }
+};
+
+test "exec user overrides numeric IDs and drops inherited supplementary groups" {
+    var groups = [_]c.gid_t{ 10, 20 };
+    var id = Identity{ .uid = 0, .gid = 42, .groups = &groups };
+    (try ExecUser.parse("1000")).apply(&id);
+    try std.testing.expectEqual(1000, id.uid);
+    try std.testing.expectEqual(42, id.gid);
+    try std.testing.expectEqual(0, id.groups.len);
+    (try ExecUser.parse("0:1001")).apply(&id);
+    try std.testing.expectEqual(0, id.uid);
+    try std.testing.expectEqual(1001, id.gid);
+}
+
+test "exec user rejects malformed, reserved and overflowing IDs" {
+    for ([_][]const u8{ "", ":1", "1:", "1:2:3", "root", "-1", "+1", "1_0", "1: 2", "4294967295", "1:4294967295", "4294967296" }) |value| {
+        try std.testing.expectError(error.InvalidExecUser, ExecUser.parse(value));
+    }
+}
 
 const Target = struct {
     pidfd: c_int = -1,
@@ -64,8 +112,11 @@ const Target = struct {
 pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     if (config.argv[0] == null or config.argv[0].?[0] == 0 or config.cwd[0] != '/')
         return error.InvalidExecConfiguration;
+    if (config.detach and (config.interactive or config.tty))
+        return error.DetachIncompatibleWithInteractiveOrTty;
+    const user = if (config.user) |value| try ExecUser.parse(value) else null;
     if (c.geteuid() != 0) return error.RootRequired;
-    for ([_]c_int{0, 1, 2}) |fd| {
+    for ([_]c_int{ 0, 1, 2 }) |fd| {
         if (c.fcntl(fd, c.F_GETFD) < 0) return error.InvalidStdio;
     }
     if (config.tty and config.interactive and c.isatty(0) != 1)
@@ -91,12 +142,15 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     var stage_pid: ?c_int = null;
     defer if (stage_pid) |pid| cancelAndReap(pid);
 
+    // In detached mode this CLOEXEC pipe carries only the startup status.
     var output = try makePipe();
     defer closePair(&output);
-    var errors = try makePipe();
+    var errors: [2]c_int = if (config.detach) .{ -1, -1 } else try makePipe();
     defer closePair(&errors);
-    try nonblocking(output[0]);
-    try nonblocking(errors[0]);
+    if (!config.detach) {
+        try nonblocking(output[0]);
+        try nonblocking(errors[0]);
+    }
 
     // Socketpair avoids SIGPIPE if the stage dies before release.
     var gate: [2]c_int = .{ -1, -1 };
@@ -109,8 +163,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     defer closePair(&tty_channel);
     const tty_size = terminal.hostWindowSize();
     const host_devpts: ?u64 = if (config.tty) try terminal.hostDevptsDevice() else null;
-    if (config.tty and c.socketpair(c.AF_UNIX,
-        c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel) != 0)
+    if (config.tty and c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel) != 0)
         return failed("exec PTY socketpair", error.PipeFailed);
     const host_pid = c.getpid();
 
@@ -126,6 +179,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
         var target = try openTarget(a, rec);
         defer target.deinit();
+        if (user) |override| override.apply(&target.identity);
 
         const pid = c.fork();
         if (pid < 0) return failed("fork exec stage", error.ForkFailed);
@@ -136,8 +190,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
             closeFd(&output[0]);
             closeFd(&errors[0]);
             closeFd(&tty_channel[0]);
-            stage(config, &target, gate[0], output[1], errors[1], host_pid,
-                tty_channel[1], tty_size, host_devpts);
+            stage(config, &target, gate[0], output[1], errors[1], host_pid, tty_channel[1], tty_size, host_devpts);
         }
 
         stage_pid = pid;
@@ -154,9 +207,16 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         closeFd(&gate[1]);
     }
 
+    if (config.detach) {
+        const status = try detachedStatus(output[0]);
+        if (status == 0) stage_pid = null; // The stage now supervises independently.
+        if (status == 126 or status == 127)
+            std.log.err("cannot execute {s} (status {d})", .{ config.argv[0].?, status });
+        return status;
+    }
+
     if (config.tty)
-        return superviseTty(stage_pid.?, &stage_pid, &signals, &output[0], &errors[0],
-            &tty_channel[0], config.interactive);
+        return superviseTty(stage_pid.?, &stage_pid, &signals, &output[0], &errors[0], &tty_channel[0], config.interactive);
 
     // Non-TTY stdout/stderr remain separate pipes.
     const code = try supervise(stage_pid.?, &stage_pid, &signals, &output[0], &errors[0]);
@@ -257,19 +317,24 @@ fn stage(
     if (c.getppid() != host_pid) c._exit(125);
     if (c.setsid() < 0) childFail("setsid exec stage", 125);
 
-    if (c.dup2(out, 1) < 0 or c.dup2(errout, 2) < 0)
-        childFail("exec stdio", 125);
-    _ = c.close(out);
-    _ = c.close(errout);
+    if (!config.detach) {
+        if (c.dup2(out, 1) < 0 or c.dup2(errout, 2) < 0)
+            childFail("exec stdio", 125);
+        _ = c.close(out);
+        _ = c.close(errout);
+    }
 
     // Even interactive PTY exec must not pass host stdin to the child.
     if (!config.interactive or config.tty) {
-        const fd = c.open("/dev/null", c.O_RDONLY | c.O_CLOEXEC);
+        const mode: c_int = if (config.detach) c.O_RDWR else c.O_RDONLY;
+        const fd = c.open("/dev/null", mode | c.O_CLOEXEC);
         if (fd < 0 or c.dup2(fd, 0) < 0) childFail("exec stdin", 125);
         _ = c.close(fd);
     }
     receiveRelease(gate) catch childFail("exec cgroup release", 125);
     _ = c.close(gate);
+    if (config.detach)
+        prctl(c.PR_SET_PDEATHSIG, 0) catch childFail("detach exec stage", 125);
     closeFd(&target.cgfd);
     closeFd(&target.procfd);
 
@@ -317,8 +382,9 @@ fn stage(
             pair.deinit();
         }
         if (tty_socket >= 0) _ = c.close(tty_socket);
-        workload(config, target, life[0]);
+        workload(config, target, life[0], if (config.detach) out else -1);
     }
+    if (config.detach) _ = c.close(out);
     // The supervisor owns neither end of the PTY nor the handoff socket.
     // Keeping a slave open here would suppress the master's EOF.
     if (pty) |*pair| pair.deinit();
@@ -341,7 +407,7 @@ fn stage(
     c._exit(code);
 }
 
-fn workload(config: ExecConfig, target: *const Target, life_fd: c_int) noreturn {
+fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: c_int) noreturn {
     // Fail closed rather than add host privilege to an exec command.
     // Drop all bounding/ambient/permitted/effective capabilities.
     // This is intentionally stricter than normal OCI process capabilities.
@@ -376,10 +442,49 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int) noreturn 
     // Set a conservative terminal type only if PID1 did not specify one.
     if (config.tty and c.setenv("TERM", "xterm", 0) != 0)
         childFail("setenv(TERM)", 125);
+    if (config.detach) {
+        // Keep host stderr for setup diagnostics only. stdin is already /dev/null.
+        if (c.dup2(0, 1) < 0 or c.dup2(0, 2) < 0) childFail("detach stdio", 125);
+        sendStatus(startup, 0);
+    }
     _ = libc.execvp(proc.path, proc.argv);
     const e = std.c._errno().*;
-    std.log.err("execvp({s}): errno={d}", .{proc.path, e});
+    if (config.detach) sendStatus(startup, if (e == c.ENOENT) 127 else 126);
+    std.log.err("execvp({s}): errno={d}", .{ proc.path, e });
     c._exit(if (e == c.ENOENT) 127 else 126);
+}
+
+fn sendStatus(fd: c_int, code: u8) void {
+    while (c.write(fd, &code, 1) != 1) {
+        if (std.c._errno().* != c.EINTR) c._exit(125);
+    }
+}
+
+// EOF before the ready byte means setup failed. After that byte, execvp
+// closes the writer on success or sends the failure status on return.
+fn detachedStatus(fd: c_int) !u8 {
+    var ready = false;
+    while (true) {
+        var code: u8 = undefined;
+        const n = c.read(fd, &code, 1);
+        if (n < 0) {
+            if (std.c._errno().* == c.EINTR) continue;
+            return error.ReadExecStatusFailed;
+        }
+        if (n == 0) return if (ready) 0 else 125;
+        if (code != 0) return code;
+        ready = true;
+    }
+}
+
+test "detached startup distinguishes setup failure, exec success and exec failure" {
+    for ([_][]const u8{ &.{}, &.{0}, &.{ 0, 126 }, &.{ 0, 127 } }, [_]u8{ 125, 0, 126, 127 }) |bytes, expected| {
+        var pipe = try makePipe();
+        defer closePair(&pipe);
+        for (bytes) |byte| sendStatus(pipe[1], byte);
+        closeFd(&pipe[1]);
+        try std.testing.expectEqual(expected, try detachedStatus(pipe[0]));
+    }
 }
 
 fn parseIdentity(a: std.mem.Allocator, status: []const u8) !Identity {
@@ -545,7 +650,7 @@ const Signals = struct {
         var set: c.sigset_t = undefined;
         var old: c.sigset_t = undefined;
         if (c.sigemptyset(&set) != 0) return error.SignalSetupFailed;
-        for ([_]c_int{c.SIGCHLD,c.SIGINT,c.SIGTERM,c.SIGHUP,c.SIGQUIT,c.SIGUSR1,c.SIGUSR2,c.SIGPIPE,c.SIGWINCH}) |sig| {
+        for ([_]c_int{ c.SIGCHLD, c.SIGINT, c.SIGTERM, c.SIGHUP, c.SIGQUIT, c.SIGUSR1, c.SIGUSR2, c.SIGPIPE, c.SIGWINCH }) |sig| {
             if (c.sigaddset(&set, sig) != 0) return error.SignalSetupFailed;
         }
         if (c.sigprocmask(c.SIG_BLOCK, &set, &old) != 0) return error.SignalSetupFailed;
@@ -667,7 +772,7 @@ fn superviseTty(
         }
 
         const can_read = interactive and master >= 0 and first == end;
-        const master_events: c_short = c.POLLIN |
+        const master_events: c_short = @as(c_short, c.POLLIN) |
             (if (first < end) @as(c_short, c.POLLOUT) else 0);
         var fds = [_]c.struct_pollfd{
             .{ .fd = signals.fd, .events = c.POLLIN, .revents = 0 },
@@ -870,19 +975,19 @@ fn sysErrno(raw: usize) c_int {
 }
 
 fn rawFailed(op: []const u8, raw: usize, e: anyerror) anyerror {
-    std.log.err("{s}: errno={d}", .{op, sysErrno(raw)});
+    std.log.err("{s}: errno={d}", .{ op, sysErrno(raw) });
     return e;
 }
 
 fn failed(op: []const u8, e: anyerror) anyerror {
     const eno = std.c._errno().*;
-    std.log.err("{s}: errno={d}", .{op, eno});
+    std.log.err("{s}: errno={d}", .{ op, eno });
     return e;
 }
 
 fn childFail(op: []const u8, code: c_int) noreturn {
     const eno = std.c._errno().*;
-    std.log.err("{s} failed (errno={d})", .{op, eno});
+    std.log.err("{s} failed (errno={d})", .{ op, eno });
     c._exit(code);
 }
 
@@ -892,7 +997,7 @@ test "effective credentials and status parsing" {
     const id = try parseIdentity(arena.allocator(), "Uid:\t0\t1000\t0\t1000\nGid:\t0\t1001\t0\t1001\nGroups:\t10 20\n");
     try std.testing.expectEqual(@as(c.uid_t, 1000), id.uid);
     try std.testing.expectEqual(@as(c.gid_t, 1001), id.gid);
-    try std.testing.expectEqualSlices(c.gid_t, &.{10, 20}, id.groups);
+    try std.testing.expectEqualSlices(c.gid_t, &.{ 10, 20 }, id.groups);
     try std.testing.expectEqual(@as(u8, 143), decodeStatus(15));
     try std.testing.expectEqual(@as(u8, 42), decodeStatus(42 << 8));
 }

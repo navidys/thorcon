@@ -11,3 +11,7 @@ pub const runtime = @import("runtime.zig");
 pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");
 pub const terminal = @import("terminal.zig");
+
+test {
+    _ = exec;
+}

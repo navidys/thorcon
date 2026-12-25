@@ -7,8 +7,10 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
-        \\-i, --interactive    pass non-terminal stdin.
+        \\-d, --detach         run in the background without stdin or a TTY.
+        \\-i, --interactive    forward stdin (use -it for terminal input).
         \\-t, --tty            allocate a dedicated PTY.
+        \\-u, --user <str>     run as numeric UID[:GID].
         \\    --cwd <str>      working directory inside the container.
         \\-h, --help           display help and exit.
         \\<str>
@@ -75,13 +77,16 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     const cwd_z = try a.dupeZ(u8, cwd);
 
-    // Return the workload exit status, not only success/failure.
+    // Detached commands return their startup status.
     return try libcontainer.runtime.exec(allocator, .{
         .container_id = container_name,
         .state_root = root_dir,
         .argv = argv.ptr,
         .cwd = cwd_z.ptr,
+        .user = res.args.user,
         .interactive = res.args.interactive != 0,
+        .detach = res.args.detach != 0,
+        .tty = res.args.tty != 0,
     });
 }
 
@@ -90,10 +95,12 @@ fn usage(io: std.Io) !void {
     var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
     const stdout = &stdout_writer.interface;
 
-    try stdout.print("Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER cmd\n\n", .{});
-    try stdout.print("   -i,--interactive            {s}\n\n", .{"pass non-terminal stdin"});
-    try stdout.print("   -t,--tty                    {s}\n\n", .{"allocate a dedicated PTY"});
-    try stdout.print("      --cwd=CWD                {s}\n\n", .{"current working directory"});
+    try stdout.print("Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]\n\n", .{});
+    try stdout.print("  -d, --detach                 run in background with stdio on /dev/null (incompatible with -i and -t)\n", .{});
+    try stdout.print("  -i, --interactive            {s}\n", .{"forward stdin (use -it for terminal input)"});
+    try stdout.print("  -t, --tty                    {s}\n", .{"allocate a dedicated PTY"});
+    try stdout.print("  -u, --user=UID[:GID]         {s}\n", .{"set numeric IDs (default GID from PID 1), clear supplementary groups"});
+    try stdout.print("      --cwd=CWD                {s}\n", .{"current working directory"});
     try stdout.print("  -h, --help                   {s}\n\n", .{"display help and exit"});
     try stdout.flush();
 }

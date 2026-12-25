@@ -47,6 +47,7 @@ Edit config.json and modify process section to run sleep 30
 ```
 ./bin/thorcon create -b /tmp/busybox01 cnt01
 ./bin/thorcon start -b /tmp/busybox01 cnt01
+./bin/thorcon exec -i -t cnt01 /bin/sh
 ```
 
 ## Commands
@@ -56,7 +57,7 @@ Edit config.json and modify process section to run sleep 30
 | checkpoint | checkpoint a container                        |       |
 | create     | create a container                            | ✅    |
 | delete     | remove definition for a container             | ✅    |
-| exec       | exec a command in a running container         | 🔶    |
+| exec       | exec a command in a running container         | ✅    |
 | list       | list known containers                         | ✅    |
 | mounts     | add or remove mounts from a running container |       |
 | kill       | send a signal to the container init process   | ✅    |
@@ -64,7 +65,7 @@ Edit config.json and modify process section to run sleep 30
 | spec       | generate a configuration file                 |       |
 | start      | start a container                             | ✅    |
 | state      | output the state of a container               | ✅    |
-| ps         | how the processes in the container            |       |
+| ps         | how the processes in the container            | 🔶    |
 | restore    | restore a container                           |       |
 | pause      | pause all the processes in the container      |       |
 | resume     | unpause the processes in the container        |       |

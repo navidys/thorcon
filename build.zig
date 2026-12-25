@@ -72,6 +72,7 @@ pub fn build(b: *std.Build) void {
     // but does not run it.
     const libcontainer_unit_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/libcontainer/lib.zig"),
+        .link_libc = true,
         .target = target,
         .optimize = optimize,
     }) });

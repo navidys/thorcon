@@ -176,8 +176,7 @@ pub const PtyPair = struct {
         var pair: PtyPair = .{};
         errdefer pair.deinit();
 
-        pair.master = c.open("/dev/pts/ptmx",
-            c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        pair.master = c.open("/dev/pts/ptmx", c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC | c.O_NOFOLLOW);
         if (pair.master < 0) return failed("open(/dev/pts/ptmx)", error.OpenPtyFailed);
         var fs: c.struct_statfs = undefined;
         if (c.fstatfs(pair.master, &fs) != 0)
@@ -195,8 +194,7 @@ pub const PtyPair = struct {
 
         var unlocked: c_int = 0;
         _ = try ioctl(pair.master, c.TIOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
-        pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer,
-            @intCast(c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC), error.PtyPeerFailed));
+        pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer, @intCast(c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC), error.PtyPeerFailed));
         if (c.fchown(pair.slave, owner.uid, owner.gid) != 0)
             return failed("fchown(pty slave)", error.OwnerFailed);
         if (c.fchmod(pair.slave, 0o620) != 0)
@@ -283,7 +281,7 @@ pub fn receivePtyMaster(socket_fd: c_int) TerminalError!?c_int {
     {
         for (0..count) |i| {
             var descriptor: c_int = undefined;
-            @memcpy(std.mem.asBytes(&descriptor), control[offset + i * @sizeOf(c_int)..][0..@sizeOf(c_int)]);
+            @memcpy(std.mem.asBytes(&descriptor), control[offset + i * @sizeOf(c_int) ..][0..@sizeOf(c_int)]);
             _ = c.close(descriptor);
         }
         return error.ReceiveFailed;
@@ -362,9 +360,7 @@ fn bindConsole(slave: c_int) TerminalError!void {
 
     var target = c.open("/dev/console", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
     if (target < 0 and std.c._errno().* == c.ENOENT) {
-        const created = c.open("/dev/console",
-            c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC,
-            @as(c.mode_t, 0o600));
+        const created = c.open("/dev/console", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
         if (created < 0) return failed("create /dev/console", error.InvalidConsoleTarget);
         _ = c.close(created);
         target = c.open("/dev/console", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);

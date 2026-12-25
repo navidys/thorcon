@@ -162,7 +162,7 @@ fn usage(io: std.Io) !void {
     const stdout = &stdout_writer.interface;
 
     try stdout.print("Usage: thorcon [OPTION...] list\n\n", .{});
-    try stdout.print("  -f, --format=FORMAT      {s}\n\n", .{"select one of: table or json (default: \"table\""});
+    try stdout.print("  -f, --format=FORMAT      {s}\n", .{"select one of: table or json (default: \"table\""});
     try stdout.print("  -h, --help               {s}\n\n", .{"display help and exit"});
     try stdout.flush();
 }
