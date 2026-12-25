@@ -6,6 +6,7 @@ const start = @import("cli/start.zig");
 const state = @import("cli/state.zig");
 const delete = @import("cli/delete.zig");
 const kill = @import("cli/kill.zig");
+const list = @import("cli/list.zig");
 
 const VERSION: []const u8 = "0.1.0-dev";
 
@@ -16,6 +17,7 @@ const SubCommands = enum {
     state,
     delete,
     kill,
+    list,
 };
 
 const main_parsers = .{
@@ -71,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
         .state => try state.exec(init, &iter, res),
         .delete => try delete.exec(init, &iter, res),
         .kill => try kill.exec(init, &iter, res),
+        .list => try list.exec(init, &iter, res),
     }
 }
 
@@ -82,9 +85,12 @@ fn usage(io: std.Io) !void {
     try stdout.print("Usage: thorcon [OPTION...] COMMAND [OPTION...]\n\n", .{});
     try stdout.print("COMMANDS:\n", .{});
     try stdout.print("        create   - {s}\n", .{"create a container"});
+    try stdout.print("        delete   - {s}\n", .{"remove definition for a container"});
+    try stdout.print("        kill     - {s}\n", .{"send a signal to the container init process"});
+    try stdout.print("        list     - {s}\n", .{"list known containers"});
     try stdout.print("        start    - {s}\n", .{"start a container"});
     try stdout.print("        state    - {s}\n", .{"output the state of a container"});
-    try stdout.print("        delete   - {s}\n", .{"remove definition for a container"});
+    try stdout.print("\n", .{});
     try stdout.print("      --root=DIR\n", .{});
     try stdout.print("  -d, --debug\n", .{});
     try stdout.print("  -h, --help\n", .{});

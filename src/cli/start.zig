@@ -27,12 +27,12 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         return usage(init.io);
 
     // validate argument
-    const rootdir = main_args.args.root orelse libcontainer.state.default_root;
+    const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
 
     try libcontainer.runtime.start(
         allocator,
-        rootdir,
+        root_dir,
         container_name,
     );
 }

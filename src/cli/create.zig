@@ -37,13 +37,13 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const c_container_id = try allocator.dupeZ(u8, container_name);
     defer allocator.free(c_container_id);
 
-    const rootdir = main_args.args.root orelse libcontainer.state.default_root;
+    const root_dir = main_args.args.root orelse libcontainer.state.default_root;
 
     const runconfig = libcontainer.runtime.RuntimeConfig{
         .container_id = c_container_id,
         .cgroup_parent = "/sys/fs/cgroup/thorcon/",
         .spec = runtimeConfig,
-        .state_root = rootdir,
+        .state_root = root_dir,
     };
 
     try libcontainer.runtime.create(
