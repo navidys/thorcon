@@ -127,3 +127,12 @@ fn logErrno(operation: []const u8) void {
         .{ operation, std.c._errno().* },
     );
 }
+
+test "credential validation rejects reserved IDs and out-of-range umasks" {
+    const reserved = std.math.maxInt(u32);
+    try validate(.{ .uid = 0, .gid = 0, .additional_gids = &.{ 10, 20 }, .umask = 0o777 });
+    try std.testing.expectError(error.InvalidUID, validate(.{ .uid = reserved }));
+    try std.testing.expectError(error.InvalidGID, validate(.{ .gid = reserved }));
+    try std.testing.expectError(error.InvalidGID, validate(.{ .additional_gids = &.{ 10, reserved } }));
+    try std.testing.expectError(error.InvalidUmask, validate(.{ .umask = 0o1000 }));
+}

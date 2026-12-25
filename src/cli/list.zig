@@ -165,3 +165,9 @@ fn usage(io: std.Io) !void {
         \\
     );
 }
+
+test "list format defaults to table and rejects unknown formats" {
+    try std.testing.expectEqual(Format.table, try parseFormat(null));
+    try std.testing.expectEqual(Format.json, try parseFormat("json"));
+    try std.testing.expectError(error.InvalidFormat, parseFormat("yaml"));
+}

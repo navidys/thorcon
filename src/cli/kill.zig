@@ -155,3 +155,15 @@ pub fn parseSignal(value: []const u8) !c_int {
 
     return error.InvalidSignal;
 }
+
+test "signals accept defaults, aliases and numbers" {
+    try std.testing.expectEqual(c.SIGTERM, try resolveSignal(null));
+    try std.testing.expectEqual(c.SIGINT, try parseSignal("sigInt"));
+    try std.testing.expectEqual(c.SIGKILL, try parseSignal("9"));
+    try std.testing.expectEqual(c.SIGABRT, try parseSignal("iot"));
+}
+
+test "reject malformed or out-of-range signals" {
+    for ([_][]const u8{ "", "0", "-1", "9x", "999999999999", "65", "SIGUNKNOWN" }) |value|
+        try std.testing.expectError(error.InvalidSignal, parseSignal(value));
+}

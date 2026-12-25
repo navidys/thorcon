@@ -64,12 +64,13 @@ jobs:
           sudo make install
       - run: |
           make test
-      #    make coverage
+          make coverage
 
-      #- name: Upload coverage reports to Codecov
-      #  uses: codecov/codecov-action@v3
-      #  with:
-      #    file: .coverage/test/cov.xml
-      #    token: ${{ secrets.CODECOV_TOKEN }}
-      #    name: codecov-umbrella
-      #    fail_ci_if_error: true
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: .coverage/test/cov.xml
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          name: codecov-umbrella
+          fail_ci_if_error: true

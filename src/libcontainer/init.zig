@@ -21,6 +21,10 @@ pub const InitConfig = struct {
     console: ?*terminal.ChildConsole = null,
 };
 
+fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
+    return .{ .uid = @intCast(creds.uid), .gid = @intCast(creds.gid) };
+}
+
 /// Runs during OCI create, in the isolated child, before the start gate.
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
@@ -32,10 +36,7 @@ pub fn prepare(config: InitConfig) !void {
     //    the controlling terminal and pass the master to the host.
     //    Must occur before changing UID/GID or dropping capabilities.
     if (config.console) |console| {
-        try console.prepareInChild(.{
-            .uid = @intCast(config.credentials.uid),
-            .gid = @intCast(config.credentials.gid),
-        });
+        try console.prepareInChild(consoleOwner(config.credentials));
     }
 
     // TODO: apply rlimits and prepare capabilities.
@@ -57,4 +58,10 @@ pub fn prepare(config: InitConfig) !void {
 pub fn run(config: InitConfig) noreturn {
     std.log.debug("container execution: pid={d}", .{c.getpid()});
     process.run(config.process);
+}
+
+test "console ownership uses the process UID and primary GID" {
+    const owner = consoleOwner(.{ .uid = 1001, .gid = 2002, .additional_gids = &.{3003} });
+    try std.testing.expectEqual(1001, owner.uid);
+    try std.testing.expectEqual(2002, owner.gid);
 }

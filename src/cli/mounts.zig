@@ -52,7 +52,7 @@ fn usage(io: std.Io) !void {
         \\  remove    unmount destinations in reverse order
         \\
         \\  FILE contains an OCI mount, an array of mounts, or {"mounts": [...]}.
-        \\  
+        \\
         \\  example: {"type":"bind","source":"/srv/data","destination":"/data","options":["ro"]}
         \\  removal only needs {"destination":"/data"}.
         \\

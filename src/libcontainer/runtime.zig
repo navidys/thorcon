@@ -1065,3 +1065,75 @@ fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) Runtim
     std.log.err("{s} failed: errno={d}", .{ operation, err });
     return result;
 }
+
+test "isolation check rejects a process in the runtime mount namespace" {
+    const host = try namespaceIdentity("/proc/self/ns/mnt");
+    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host));
+    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host));
+}
+
+test "runtime validation requires isolation, timeouts and a detached console" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "demo",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    defer cfg.spec.parsed.deinit();
+    const ns = try validateConfig(cfg, .foreground);
+    try std.testing.expect(ns.new_pid and ns.new_mount and ns.new_ipc);
+    try std.testing.expectError(error.ConsoleSocketRequired, validateConfig(cfg, .detached));
+    cfg.console_socket = "/tmp/console.sock";
+    _ = try validateConfig(cfg, .detached);
+    cfg.start_timeout_ms = 0;
+    try std.testing.expectError(error.InvalidConfiguration, validateConfig(cfg, .foreground));
+    cfg.start_timeout_ms = 1000;
+    cfg.spec.parsed.value.linux.?.namespaces = null;
+    try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .foreground));
+}
+
+test "state queries and sorted container listing reflect only saved records" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    const root = try std.fs.path.join(a, &.{ path[0..len], "state" });
+    defer a.free(root);
+
+    const empty = try collect(a, root);
+    defer freeRows(a, empty);
+    try std.testing.expectEqual(0, empty.len);
+    for ([_][]const u8{ "zulu", "alpha", "pending" }) |id| {
+        var dir = try state.StateDir.reserve(a, root, id);
+        defer dir.deinit();
+        if (std.mem.eql(u8, id, "pending")) continue;
+        var rec = try state.Record.init(id, "/bundle");
+        rec.markStopped(0);
+        try dir.save(&rec);
+    }
+    const rows = try collect(a, root);
+    defer freeRows(a, rows);
+    try std.testing.expectEqual(2, rows.len);
+    try std.testing.expectEqualStrings("alpha", rows[0].id);
+    try std.testing.expectEqualStrings("zulu", rows[1].id);
+    try std.testing.expectEqual(state.Status.stopped, rows[0].status);
+
+    const json = try queryState(a, root, "alpha");
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(state.OciState, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("alpha", parsed.value.id);
+    try std.testing.expectError(error.ContainerNotRunning, pause(a, root, "alpha"));
+    try std.testing.expectError(error.InvalidContainerState, killAt(a, root, "alpha", c.SIGTERM));
+    try delete(a, root, "alpha");
+    try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "alpha"));
+}
+
+test "invalid state roots and signals fail before lookup" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "relative", "///", "/bad\x00root" }) |path|
+        try std.testing.expectError(error.InvalidStateRoot, collect(a, path));
+    for ([_]c_int{ -1, 0, c.NSIG }) |sig|
+        try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
+}

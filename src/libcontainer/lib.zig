@@ -14,11 +14,8 @@ pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");
 pub const terminal = @import("terminal.zig");
 
-test {
-    _ = exec;
-    _ = ps;
-    _ = state;
-    _ = cgroup;
-    _ = rootfs;
-    _ = mounts;
+test "library modules and runtime exec configuration" {
+    const testing = @import("std").testing;
+    testing.refAllDecls(@This());
+    try testing.expect(runtime.ExecConfig == exec.ExecConfig);
 }
