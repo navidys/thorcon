@@ -9,6 +9,11 @@ Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig
 `NOTE:` we are in early phase of development and feel free to contribute.
 check available [commands](#commands) and [features](#features) (feel free to contribute)
 
+## Design and implementation
+<p align="center">
+  <img src="docs/thorcon.svg" width="450">
+</p>
+
 ## Development Environment
 
 * Fedora latest
