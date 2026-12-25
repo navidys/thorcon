@@ -1,5 +1,7 @@
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Build](https://github.com/navidys/thorcon/workflows/build/badge.svg)
+[![codecov](https://codecov.io/gh/navidys/thorcon/branch/main/graph/badge.svg)](https://codecov.io/gh/navidys/thorcon)
+![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/navidys/thorcon)
 
 # thorcon
 Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig
