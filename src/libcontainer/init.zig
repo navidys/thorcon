@@ -3,6 +3,7 @@ const std = @import("std");
 const rootfs = @import("rootfs.zig");
 const process = @import("process.zig");
 const credentials = @import("credentials.zig");
+const terminal = @import("terminal.zig");
 
 const c = @cImport({
     @cInclude("unistd.h");
@@ -12,60 +13,46 @@ pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
+
+    // Optional host console connection inherited from runtime.zig.
+    // Null preserves the existing non-terminal stdio path.
+    console: ?*terminal.ChildConsole = null,
 };
 
+/// Runs during OCI create, in the isolated child, before the start gate.
 pub fn prepare(config: InitConfig) !void {
+    std.log.debug("container initialization: pid={d}", .{c.getpid()});
+
+    // 1. Pivot to rootfs and mount proc, private /dev and devpts.
     try rootfs.setup(config.rootfs_path);
-    try process.prepare(config.process);
+
+    // 2. Allocate PTY, bind its slave to /dev/console, establish
+    //    the controlling terminal and pass the master to the host.
+    //    Must occur before changing UID/GID or dropping capabilities.
+    if (config.console) |console| {
+        try console.prepareInChild(.{
+            .uid = @intCast(config.credentials.uid),
+            .gid = @intCast(config.credentials.gid),
+        });
+    }
+
+    // TODO: apply rlimits and prepare capabilities.
+
+    // 3. Switch to the OCI process credentials.
     try credentials.apply(config.credentials);
+
+    // 4. Set cwd under the requested credentials, reset signals,
+    //    and protect all internal descriptors with CLOEXEC.
+    try process.prepare(config.process);
+
+    // TODO: finalize capabilities, no_new_privs and seccomp.
+    // The runtime now reports created and waits for thorcon start.
 }
 
+/// Legacy direct-exec entry point retained for older callers.
+/// The create/start lifecycle instead calls prepare() and
+/// process.execAfterStart() in runtime.zig.
 pub fn run(config: InitConfig) noreturn {
-    std.log.debug(
-        "container initialization: pid={d}",
-        .{c.getpid()},
-    );
-
-    // Stage 1: filesystem initialization.
-    // TODO: all the mounts properly from config
-    //rootfs.setup(config.rootfs_path) catch |err| {
-    //    std.log.err(
-    //        "rootfs setup failed: {s}",
-    //       .{@errorName(err)},
-    //    );
-
-    //    c._exit(125);
-    //};
-
-    // Stage 2: console initialization.
-    // TODO: console.setup();
-
-    // Stage 3: resource limits.
-    // TODO: rlimit.apply();
-
-    // Stage 4: prepare capabilities for UID change.
-    // TODO: capabilities.prepare();
-
-    // Stage 5: configure UID, GID and groups.
-    //credentials.apply(config.credentials) catch |err| {
-    //    std.log.err(
-    //        "credentials setup failed: {s}",
-    //        .{@errorName(err)},
-    //    );
-    //
-    //    c._exit(125);
-    //};
-
-    // Stage 6: finalize capabilities.
-    // TODO: capabilities.apply();
-
-    // Stage 7: security restrictions.
-    // TODO: security.applyNoNewPrivileges();
-    // TODO: security.applySeccomp();
-
-    // Stage 8: inherited descriptor cleanup.
-    // TODO: close unwanted file descriptors.
-
-    // Stage 8: execute workload as PID 1.
+    std.log.debug("container execution: pid={d}", .{c.getpid()});
     process.run(config.process);
 }

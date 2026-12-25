@@ -14,6 +14,7 @@ const process = @import("process.zig");
 const runconfig = @import("config.zig");
 const state = @import("state.zig");
 const sync = @import("sync.zig");
+const terminal = @import("terminal.zig");
 
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
@@ -37,6 +38,11 @@ pub const RuntimeConfig = struct {
 
     // Borrowed: the caller retains ownership and deinitializes it.
     spec: runconfig.Config,
+
+    // Optional OCI PTY master recipient. The caller must start a
+    // console manager listening at this host AF_UNIX socket first.
+    console_socket: ?[]const u8 = null,
+    console_size: ?terminal.WindowSize = null,
 
     state_root: []const u8 = state.default_root,
     create_timeout_ms: u32 = sync.default_create_timeout_ms,
@@ -71,7 +77,7 @@ pub const RuntimeError = error{
     MountNamespaceNotIsolated,
     PidNamespaceNotIsolated,
     HostNamespaceChanged,
-    TerminalNotSupported,
+    ConsoleSocketRequired,
     LogSetupFailed,
     ContainerInitializationFailed,
     ContainerExecutionFailed,
@@ -466,9 +472,8 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         .hostname = config.spec.hostname() orelse "thorcon",
     };
 
-    ns.new_mount = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Mount);
-    if (comptime @hasField(namespace.NamespaceConfig, "new_cgroup"))
-        ns.new_cgroup = false; // Only enable if requested below.
+    // new_mount and new_cgroup were already initialized from the OCI
+    // spec above. In particular, do not clear a requested cgroup namespace.
     if (comptime @hasField(namespace.NamespaceConfig, "domainname") and
         @hasDecl(runconfig.Config, "domainname"))
     {
@@ -483,8 +488,18 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         return error.UnsupportedNamespace;
     if (!ns.new_uts and config.spec.hostname() != null)
         return error.UnsupportedNamespace;
-    if (mode == .detached and config.spec.terminal())
-        return error.TerminalNotSupported;
+    // Detached terminal mode needs an independent receiver to retain
+    // the PTY master after the create CLI exits.
+    if (config.console_socket) |path| {
+        if (!config.spec.terminal())
+            return error.InvalidConfiguration;
+        try terminal.validateSocketPath(path);
+    } else if (mode == .detached and config.spec.terminal()) {
+        return error.ConsoleSocketRequired;
+    }
+
+    if (config.console_size != null and config.console_socket == null)
+        return error.InvalidConfiguration;
 
     // Configurations that require joining a namespace are not supported
     // by the boolean namespace API. Reject them, rather than silently
@@ -631,6 +646,20 @@ fn launchLocked(
             return errnoReported("open /dev/null", std.c._errno().*, error.LogSetupFailed);
     }
 
+    // Connect to the console manager in the host mount namespace.
+    // The child inherits the connected socket, allocates its private
+    // PTY after rootfs setup, and sends the master using SCM_RIGHTS.
+    var console: ?terminal.ChildConsole = null;
+    defer if (console) |*con| con.deinit();
+
+    if (config.console_socket) |path| {
+        console = try terminal.ChildConsole.connect(
+            path,
+            config.console_size orelse .{},
+            config.create_timeout_ms,
+        );
+    }
+
     // Save the original host mount namespace identity. Check after clone,
     // before release: pivot_root must never run in the runtime namespace.
     const host_mount = try namespaceIdentity("/proc/self/ns/mnt");
@@ -649,6 +678,9 @@ fn launchLocked(
             if (comptime @hasField(cgroup.Cgroup, "parent_fd"))
                 _ = c.close(cg.parent_fd);
 
+            // Preserve detached setup diagnostics in container.log.
+            // init.prepare() will replace these descriptors with the PTY
+            // slave if a console was requested.
             if (mode == .detached) {
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
@@ -668,6 +700,7 @@ fn launchLocked(
                     .cwd = config.spec.cwd,
                 },
                 .credentials = config.spec.credentials(),
+                .console = if (console) |*con| con else null,
             };
 
             init.prepare(init_config) catch |err| {
@@ -697,6 +730,11 @@ fn launchLocked(
             release[0] = -1;
             child_pid = pid;
             ready.parentCloseChild();
+
+            // The child has its own copy of the connected socket.
+            // Never retain the console connection in the host runtime.
+            if (console) |*con| con.deinit();
+
             gate.deinit();
             closeFd(&null_fd);
             closeFd(&log_fd);
