@@ -14,7 +14,7 @@ check available [commands](#commands) and [features](#features) (feel free to co
 
 ## Design and implementation
 <p align="center">
-  <img src="docs/thorcon.svg" width="450">
+  <img src="docs/thorcon.svg">
 </p>
 
 ## Development Environment
