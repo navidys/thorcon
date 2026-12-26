@@ -9,6 +9,8 @@ const linux = std.os.linux;
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("sched.h");
+    @cInclude("sys/mman.h");
+    @cInclude("sys/wait.h");
     @cInclude("unistd.h");
     @cInclude("signal.h");
     @cInclude("sys/types.h");
@@ -36,6 +38,8 @@ pub const SpawnResult = union(enum) {
 
 pub const NamespaceError = error{
     CloneFailed,
+    IntermediateSetupFailed,
+    IntermediateWaitFailed,
     InvalidUTSConfiguration,
     InvalidSynchronizationDescriptors,
     HostnameFailed,
@@ -75,7 +79,7 @@ const release_token: u8 = 1;
 /// ready_read_fd, creates the cgroup namespace (if requested), sets UTS
 /// names and returns .child.
 ///
-/// On a pre-clone error both descriptors remain owned by the caller.
+/// On a returned error both descriptors remain owned by the caller.
 /// A child-side error terminates the child; it does not return into the
 /// runtime's parent-side cleanup code.
 pub fn createPaused(
@@ -91,7 +95,7 @@ pub fn createPaused(
         return error.InvalidSynchronizationDescriptors;
     }
 
-    const pid = try spawn(namespaceFlags(config));
+    const pid = try spawnViaIntermediate(namespaceFlags(config));
 
     if (pid != 0) {
         _ = c.close(ready_read_fd);
@@ -160,10 +164,43 @@ fn namespaceFlags(config: NamespaceConfig) usize {
     return flags;
 }
 
-fn spawn(flags: usize) NamespaceError!c.pid_t {
+// Keep the runtime in its host namespaces. The intermediate can enter a
+// user namespace and synchronize ID mappings here in a future rootless
+// launch. It must stay in the host PID namespace to report a host PID.
+fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
+    // Have the kernel publish init's PID directly into shared memory.
+    // Even if the intermediate dies immediately after clone, the runtime
+    // still owns and can reap the paused init.
+    const size = @sizeOf(c.pid_t);
+    const mapping = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED | c.MAP_ANONYMOUS, -1, 0);
+    if (mapping == c.MAP_FAILED) return error.IntermediateSetupFailed;
+    defer _ = c.munmap(mapping, size);
+    const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
+
+    const intermediate = c.fork();
+    if (intermediate < 0) return error.IntermediateSetupFailed;
+    if (intermediate == 0) {
+        const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
+        if (pid != 0) c._exit(0);
+        return 0;
+    }
+
+    while (c.waitpid(intermediate, null, 0) < 0) {
+        if (std.c._errno().* == c.EINTR) continue;
+        if (init_pid.* > 0) return init_pid.*;
+        return error.IntermediateWaitFailed;
+    }
+    if (init_pid.* <= 0) return error.CloneFailed;
+    return init_pid.*;
+}
+
+fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError!c.pid_t {
+    // CLONE_PARENT makes init a direct child of the runtime and inherits
+    // the intermediate's SIGCHLD exit signal. clone3 requires zero here.
+    const flags = namespace_flags | c.CLONE_PARENT | c.CLONE_PARENT_SETTID;
     const args = CloneArgs{
         .flags = @intCast(flags),
-        .exit_signal = @intCast(c.SIGCHLD),
+        .parent_tid = @intFromPtr(init_pid),
     };
 
     // clone3 creates the namespaces in the child, atomically at birth.
@@ -182,9 +219,9 @@ fn spawn(flags: usize) NamespaceError!c.pid_t {
         if (syscallErrno(result) == c.ENOSYS) {
             result = linux.syscall5(
                 .clone,
-                flags | @as(usize, c.SIGCHLD),
+                flags,
                 0, // child stack: retain the copied parent stack
-                0, // parent_tid
+                @intFromPtr(init_pid), // parent_tid
                 0, // child_tid
                 0, // TLS
             );
@@ -310,4 +347,27 @@ test "raw syscall errno decoding" {
     try std.testing.expectEqual(@as(c_int, c.ENOSYS), syscallErrno(
         @bitCast(-@as(isize, c.ENOSYS)),
     ));
+}
+
+test "intermediate leaves paused init directly waitable by runtime" {
+    var release: [2]c_int = undefined;
+    try std.testing.expectEqual(0, c.pipe(&release));
+    const runtime_pid = c.getpid();
+    const result = try createPaused(.{
+        .new_pid = false,
+        .new_mount = false,
+        .new_ipc = false,
+        .new_uts = false,
+    }, release[0], release[1]);
+    switch (result) {
+        .child => c._exit(if (c.getppid() == runtime_pid) 42 else 1),
+        .parent => |pid| {
+            defer _ = c.close(release[1]);
+            var status: c_int = undefined;
+            try std.testing.expectEqual(0, c.waitpid(pid, &status, c.WNOHANG));
+            try std.testing.expectEqual(1, c.write(release[1], &release_token, 1));
+            try std.testing.expectEqual(pid, c.waitpid(pid, &status, 0));
+            try std.testing.expectEqual(42 << 8, status);
+        },
+    }
 }
