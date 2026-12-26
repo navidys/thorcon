@@ -12,8 +12,20 @@ probe = r"""
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <time.h>
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        struct stat ns;
+        struct timespec mono, boot;
+        if (stat("/proc/self/ns/time", &ns) ||
+            clock_gettime(CLOCK_MONOTONIC, &mono) ||
+            clock_gettime(CLOCK_BOOTTIME, &boot))
+            return 3;
+        printf("%lu %ld %ld\n", ns.st_ino, mono.tv_sec, boot.tv_sec);
+        return 0;
+    }
     if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
         return 1;
     if (access("/.oldroot", F_OK) == 0 || access("/dev/null", W_OK))
@@ -27,7 +39,7 @@ int main(void) {
 """
 
 
-def test_rootless(bundle, subids, manager, no_bus):
+def test_rootless(bundle, subids, manager, no_bus, time_ns):
     env = {**os.environ, "XDG_RUNTIME_DIR": str(bundle)}
     if no_bus:
         env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bundle / "missing-bus")
@@ -47,6 +59,14 @@ def test_rootless(bundle, subids, manager, no_bus):
     run("spec", "--rootless", *(["--subids"] if subids else []))
     path = bundle / "config.json"
     spec = json.loads(path.read_text())
+    assert "timeOffsets" not in spec["linux"]
+    assert all(ns["type"] != "time" for ns in spec["linux"]["namespaces"])
+    if time_ns:
+        spec["linux"]["namespaces"].append({"type": "time"})
+        spec["linux"]["timeOffsets"] = {
+            "monotonic": {"secs": 120, "nanosecs": 250000000},
+            "boottime": {"secs": 240},
+        }
     spec["process"].update(terminal=False, args=["/probe"])
     if subids:
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
@@ -107,6 +127,20 @@ def test_rootless(bundle, subids, manager, no_bus):
         assert json.loads(run("state", "demo"))["status"] == "running"
         pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
         assert pid > 1
+        host_time = Path("/proc/self/ns/time")
+        if time_ns:
+            inode = (proc / "ns/time").stat().st_ino
+            assert inode != host_time.stat().st_ino
+            lines = (proc / "timens_offsets").read_text().splitlines()
+            assert [line.split() for line in lines] == [
+                ["monotonic", "120", "250000000"], ["boottime", "240", "0"]]
+            before = time.monotonic()
+            exec_inode, mono, boot = map(int, run("exec", "demo", "/probe", "time").split())
+            assert inode == exec_inode
+            assert before + 119 <= mono <= time.monotonic() + 121
+            assert abs(boot - time.clock_gettime(time.CLOCK_BOOTTIME) - 240) < 3
+        elif host_time.exists():
+            assert host_time.samefile(proc / "ns/time")
         if subids:
             assert (uid, gid, groups) == (10, 11, 2)
             override = run("exec", "--user", "42:43", "demo", "/probe")
@@ -138,9 +172,11 @@ if __name__ == "__main__":
     parser.add_argument("--manager", choices=["auto", "systemd", "none"], default="auto")
     parser.add_argument("--no-bus", action="store_true",
                         help="test automatic fallback and rejected limits without a user bus")
+    parser.add_argument("--time", action="store_true",
+                        help="exercise OCI time namespaces and clock offsets")
     args = parser.parse_args()
     if args.no_bus and args.manager != "auto":
         parser.error("--no-bus requires --manager auto")
     for subids in ([False, True] if args.subids else [False]):
         with tempfile.TemporaryDirectory() as directory:
-            test_rootless(Path(directory), subids, args.manager, args.no_bus)
+            test_rootless(Path(directory), subids, args.manager, args.no_bus, args.time)

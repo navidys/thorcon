@@ -95,27 +95,25 @@ COMMANDS:
 
 ## Features and roadmap
 
-| Feature               | Description                                     | State |
-| --------------------- | ----------------------------------------------  | ----- |
-| chroot                | Run with special root directory                 |       |
-| pivot_root            | Change the root directory                       | ✅    |
-| Mounts                | Mount files and directory to container          | ✅    |
-| Namespaces            | Isolation of various resources                  | ✅    |
-| Cgroups v2            | Improved version of v1                          | ✅    |
-| Systemd cgroup driver | Setting up a cgroup using systemd               | ✅    |
-| User namespaces       |                                                 | ✅    |
-| UID/GID mapping       |                                                 | ✅    |
-| Namespace join        | Joining existing namespaces during creatio      |       |
-| Time namespaces       |                                                 | 🔶    |
-| Resource limits       |                                                 | 🔶    |
-| Capabilities          | Configure Linux capabilities                    |       |
-| Seccomp               | Filtering system calls                          |       |
-| Hooks                 | Add custom processing during container creation |       |
-| Rootless              | Running a container without root privileges     | ✅    |
-| Compliance            | Compliance with OCI Runtime Spec	              |       |
-| CRIU Integration      | Functionality to checkpoint/restore containers  |       |
-| Podman                | Running via Podman                              |       |
-| Docker                | Running via Docker                              |       |
+| Feature               | Description                                           | State |
+| --------------------- | ----------------------------------------------------- | ----- |
+| chroot                | Run with special root directory                       |       |
+| pivot_root            | Change the root directory                             | ✅    |
+| Mounts                | Mount files and directory to container                | ✅    |
+| Namespaces            | Isolation of various resources                        | ✅    |
+| Cgroups v2            | Improved version of v1                                | ✅    |
+| Systemd cgroup driver | Setting up a cgroup using systemd                     | ✅    |
+| UID/GID mapping       | UIDs and GIDs are mapped to the host in rootless mode | ✅    |
+| Rootless              | Running a container without root privileges           | ✅    |
+| Resource limits       | Process resource limit (rlimit)                       |       |
+| Namespace join        | Joining existing namespaces during creation           |       |
+| Capabilities          | Configure Linux capabilities                          |       |
+| Seccomp               | Filtering system calls                                |       |
+| Hooks                 | Add custom processing during container creation       |       |
+| Compliance            | Compliance with OCI Runtime Spec	                    |       |
+| CRIU Integration      | Functionality to checkpoint/restore containers        |       |
+| Podman                | Running via Podman                                    |       |
+| Docker                | Running via Docker                                    |       |
 
 
 ## License

@@ -20,7 +20,53 @@ const c = @cImport({
     @cInclude("errno.h");
 });
 
+pub const TimeNamespace = struct {
+    const Offset = struct {
+        secs: i64,
+        nanosecs: u32,
+    };
+
+    monotonic: ?Offset = null,
+    boottime: ?Offset = null,
+
+    pub fn parse(offsets: ?std.json.ArrayHashMap(@import("ocispec").runtime.LinuxTimeOffsets)) !TimeNamespace {
+        var result = TimeNamespace{};
+        const values = offsets orelse return result;
+        var it = values.map.iterator();
+
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const value = entry.value_ptr.*;
+            const nanos = value.nanosecs orelse 0;
+            if (nanos < 0 or nanos >= std.time.ns_per_s) return error.InvalidTimeOffset;
+
+            const offset = Offset{ .secs = value.secs orelse 0, .nanosecs = @intCast(nanos) };
+            if (std.mem.eql(u8, name, "monotonic")) {
+                result.monotonic = offset;
+            } else if (std.mem.eql(u8, name, "boottime")) {
+                result.boottime = offset;
+            } else return error.UnsupportedTimeClock;
+        }
+        return result;
+    }
+
+    // unshare changes time_for_children only. Offsets become immutable
+    // when the first child enters the namespace.
+    fn prepare(self: TimeNamespace) !void {
+        if (c.unshare(c.CLONE_NEWTIME) != 0) return error.TimeNamespaceFailed;
+
+        var buf: [80]u8 = undefined;
+        inline for (.{ "monotonic", "boottime" }) |clock| {
+            if (@field(self, clock)) |offset| {
+                const line = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ clock, offset.secs, offset.nanosecs });
+                try writeProcFile("/proc/self/timens_offsets", line);
+            }
+        }
+    }
+};
+
 pub const NamespaceConfig = struct {
+    time: ?TimeNamespace = null,
     new_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
     gid_map: []const idmap.Entry = &.{},
@@ -45,6 +91,7 @@ pub const SpawnResult = union(enum) {
 pub const NamespaceError = error{
     CloneFailed,
     IntermediateSetupFailed,
+    TimeNamespaceSetupFailed,
     IntermediateWaitFailed,
     InvalidUTSConfiguration,
     InvalidSynchronizationDescriptors,
@@ -174,12 +221,12 @@ fn namespaceFlags(config: NamespaceConfig) usize {
     return flags;
 }
 
-fn writeMapping(path: [*:0]const u8, value: []const u8) !void {
+fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
     const fd = c.open(path, c.O_WRONLY | c.O_CLOEXEC);
-    if (fd < 0) return error.OpenMappingFailed;
+    if (fd < 0) return error.OpenProcFileFailed;
     defer _ = c.close(fd);
 
-    if (c.write(fd, value.ptr, value.len) != value.len) return error.WriteMappingFailed;
+    if (c.write(fd, value.ptr, value.len) != value.len) return error.WriteProcFileFailed;
 }
 
 fn signalMapping(fd: c_int) !void {
@@ -195,10 +242,10 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
 
     var buf: [64]u8 = undefined;
     if (config.uid_map.len <= 1)
-        try writeMapping("/proc/self/uid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{uid}));
+        try writeProcFile("/proc/self/uid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{uid}));
     if (config.gid_map.len <= 1) {
-        try writeMapping("/proc/self/setgroups", "deny");
-        try writeMapping("/proc/self/gid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{gid}));
+        try writeProcFile("/proc/self/setgroups", "deny");
+        try writeProcFile("/proc/self/gid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{gid}));
     }
 
     if (fd >= 0) {
@@ -250,6 +297,11 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
             init_pid.* = -1;
             c._exit(setup_failure_exit);
         };
+        if (config.time) |time| time.prepare() catch |err| {
+            std.log.err("time namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
+            init_pid.* = -2;
+            c._exit(setup_failure_exit);
+        };
         const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
 
         if (pid != 0) c._exit(0);
@@ -270,6 +322,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
         return error.IntermediateWaitFailed;
     }
 
+    if (init_pid.* == -2) return error.TimeNamespaceSetupFailed;
     if (init_pid.* == -1) return error.IntermediateSetupFailed;
     if (init_pid.* <= 0) return error.CloneFailed;
     return init_pid.*;

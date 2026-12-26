@@ -618,10 +618,15 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                 if (entry.path != null) return error.UnsupportedNamespace;
                 switch (entry.type) {
                     .Uts, .Ipc, .Mount, .Pid, .Network, .Cgroup, .User => {},
-                    else => return error.UnsupportedNamespace,
+                    .Time => {
+                        if (ns.time != null) return error.DuplicateTimeNamespace;
+                        ns.time = try namespace.TimeNamespace.parse(linux.timeOffsets);
+                    },
                 }
             }
         }
+        if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
+
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
                 try idmap.validate(entries, c.geteuid());
@@ -1315,4 +1320,47 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
     try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfig(cfg, .foreground));
+}
+
+test "OCI time isolation is opt-in and offsets require a new time namespace" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = RuntimeConfig{
+        .container_id = "clock",
+        .spec = try runconfig.Config.load(a, "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    defer cfg.spec.parsed.deinit();
+    const linux = &cfg.spec.parsed.value.linux.?;
+    try std.testing.expect((try validateConfig(cfg, .foreground)).time == null);
+
+    linux.timeOffsets = .{};
+    const offsets = &linux.timeOffsets.?.map;
+    try offsets.put(a, "monotonic", .{ .secs = -1, .nanosecs = 999_999_999 });
+    try std.testing.expectError(error.TimeNamespaceRequired, validateConfig(cfg, .foreground));
+
+    const original = linux.namespaces.?;
+    const entries = try a.alloc(ocispec.runtime.LinuxNamespace, original.len + 2);
+    @memcpy(entries[0..original.len], original);
+    entries[original.len] = .{ .type = .Time };
+    linux.namespaces = entries[0 .. original.len + 1];
+    try offsets.put(a, "boottime", .{ .secs = 30 });
+    const time = (try validateConfig(cfg, .foreground)).time.?;
+    try std.testing.expectEqual(-1, time.monotonic.?.secs);
+    try std.testing.expectEqual(999_999_999, time.monotonic.?.nanosecs);
+    try std.testing.expectEqual(0, time.boottime.?.nanosecs);
+
+    for ([_]i64{ -1, 1_000_000_000 }) |bad| {
+        try offsets.put(a, "boottime", .{ .nanosecs = bad });
+        try std.testing.expectError(error.InvalidTimeOffset, validateConfig(cfg, .foreground));
+    }
+    offsets.clearRetainingCapacity();
+    try offsets.put(a, "realtime", .{ .secs = 1 });
+    try std.testing.expectError(error.UnsupportedTimeClock, validateConfig(cfg, .foreground));
+
+    linux.timeOffsets = null;
+    try std.testing.expect((try validateConfig(cfg, .foreground)).time != null);
+    entries[original.len + 1] = .{ .type = .Time };
+    linux.namespaces = entries;
+    try std.testing.expectError(error.DuplicateTimeNamespace, validateConfig(cfg, .foreground));
 }

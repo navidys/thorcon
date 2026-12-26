@@ -286,6 +286,11 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (!try sameNamespace(t.procfd, "ns/net", "/proc/self/ns/net")) t.ns_flags |= c.CLONE_NEWNET;
     if (!try sameNamespace(t.procfd, "ns/cgroup", "/proc/self/ns/cgroup")) t.ns_flags |= c.CLONE_NEWCGROUP;
 
+    // Hosts without CONFIG_TIME_NS expose no time namespace link.
+    if (c.access("/proc/self/ns/time", c.F_OK) == 0) {
+        if (!try sameNamespace(t.procfd, "ns/time", "/proc/self/ns/time")) t.ns_flags |= c.CLONE_NEWTIME;
+    } else if (std.c._errno().* != c.ENOENT) return error.ReadTargetFailed;
+
     if (try sameNamespace(t.procfd, "ns/mnt", "/proc/self/ns/mnt") or
         try sameNamespace(t.procfd, "ns/pid", "/proc/self/ns/pid"))
         return error.NamespaceNotIsolated;
