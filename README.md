@@ -114,10 +114,10 @@ COMMANDS:
 | UID/GID mapping       | UIDs and GIDs are mapped to the host in rootless mode | ✅    |
 | Rootless              | Running a container without root privileges           | ✅    |
 | Resource limits       | Process resource limit (rlimit)                       | ✅    |
-| Namespace join        | Joining existing namespaces during creation           |       |
-| Capabilities          | Configure Linux capabilities                          |       |
-| Seccomp               | Filtering system calls                                |       |
+| Namespace join        | Joining existing namespaces during creation           | ✅    |
+| Capabilities          | Configure Linux capabilities                          | ✅    |
 | Hooks                 | Add custom processing during container creation       |       |
+| Seccomp               | Filtering system calls                                |       |
 | Compliance            | Compliance with OCI Runtime Spec	                    |       |
 | CRIU Integration      | Functionality to checkpoint/restore containers        |       |
 | Podman                | Running via Podman                                    |       |

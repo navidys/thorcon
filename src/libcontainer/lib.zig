@@ -1,3 +1,4 @@
+pub const capabilities = @import("capabilities.zig");
 pub const cgroup = @import("cgroup.zig");
 pub const config = @import("config.zig");
 pub const credentials = @import("credentials.zig");

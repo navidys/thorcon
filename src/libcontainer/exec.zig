@@ -1,6 +1,6 @@
 // src/libcontainer/exec.zig — Linux exec, Zig 0.16.x, libc.
 // Foreground commands with optional input or PTY, and detached commands.
-// Inherit PID-1 environment and effective credentials.
+// Inherit the container process environment and effective credentials.
 const std = @import("std");
 const idmap = @import("idmap.zig");
 const linux = std.os.linux;
@@ -102,12 +102,13 @@ const Target = struct {
     procfd: c_int = -1,
     rootfd: c_int = -1,
     cgfd: c_int = -1,
-    rootless: bool = false,
+    mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
     gid_map: []const idmap.Entry = &.{},
     groups_locked: bool = false,
     ns_flags: c_int = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWIPC,
     identity: Identity = undefined,
+    capabilities: @import("capabilities.zig").Sets = .{},
     rlimits: []const rlimit.Limit = &.{},
     envp: [*:null]?[*:0]u8 = undefined,
 
@@ -203,10 +204,11 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         defer target.deinit();
 
         if (user) |override| {
-            if (target.rootless and (!idmap.contains(target.uid_map, override.uid) or
+            if (target.mapped_user and (!idmap.contains(target.uid_map, override.uid) or
                 !idmap.contains(target.gid_map, override.gid orelse target.identity.gid)))
                 return error.UnsupportedRootlessCredentials;
             override.apply(&target.identity);
+            target.capabilities = .{};
         }
 
         const pid = c.fork();
@@ -273,15 +275,16 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (t.procfd < 0) return failed("open container proc directory", error.ProcessNotFound);
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
-    t.rootless = c.geteuid() != 0;
+    const unprivileged = c.geteuid() != 0;
+    t.mapped_user = unprivileged or rec.joined_user;
     const same_user = try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user");
 
-    if (t.rootless == same_user) return error.UnsupportedUserNamespace;
+    if (t.mapped_user == same_user) return error.UnsupportedUserNamespace;
 
-    if (t.rootless) {
-        if (rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
-        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), c.geteuid());
-        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), c.getegid());
+    if (t.mapped_user) {
+        if (unprivileged and rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
+        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), if (rec.joined_user) null else c.geteuid());
+        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), if (rec.joined_user) null else c.getegid());
         const groups = try readProc(a, t.procfd, "setgroups");
         t.groups_locked = std.mem.eql(u8, std.mem.trim(u8, groups, "\n"), "deny");
         t.ns_flags |= c.CLONE_NEWUSER;
@@ -306,6 +309,11 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     const status = try readProc(a, t.procfd, "status");
     t.identity = try parseIdentity(a, status);
+    // Never restore privileges that init dropped after startup.
+    inline for (.{ "bounding", "permitted", "effective", "inheritable", "ambient" }, .{ "CapBnd:", "CapPrm:", "CapEff:", "CapInh:", "CapAmb:" }) |name, label| {
+        const current = try std.fmt.parseInt(u64, try field(status, label), 16);
+        @field(t.capabilities, name) = @field(rec.capabilities, name) & current;
+    }
     // Joining namespaces does not copy a target's seccomp filter.
     // Refuse already-filtered workloads rather than silently bypassing it.
     if (!std.mem.eql(u8, try field(status, "Seccomp:"), "0"))
@@ -332,12 +340,12 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     while (numbers.next()) |number| last = number;
 
-    if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
+    if (!rec.joined_pid and !std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
-    if (!t.rootless) t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
+    if (!t.mapped_user) t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
 
-    if (t.rootless) {
+    if (t.mapped_user) {
         t.identity.uid = try idmap.containerId(t.uid_map, t.identity.uid);
         t.identity.gid = try idmap.containerId(t.gid_map, t.identity.gid);
 
@@ -346,7 +354,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         }
     }
 
-    if (!t.rootless or rec.cgroup_manager == .systemd) {
+    if (!unprivileged or rec.cgroup_manager == .systemd) {
         const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
         t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
 
@@ -400,14 +408,14 @@ fn stage(
     closeFd(&target.cgfd);
 
     // Join the verified namespaces atomically, including the user
-    // namespace that owns the rootless container's other namespaces.
+    // namespace that owns the container's other namespaces.
     if (c.setns(target.pidfd, target.ns_flags) != 0)
         childFail("setns(container pidfd)", 125);
     closeFd(&target.pidfd);
 
     // A mapped nonzero UID owns init's environ. Read through the pinned
     // proc directory once we have privileges in its user namespace.
-    if (target.rootless) {
+    if (target.mapped_user) {
         // The stage exits via _exit after supervising the command.
         var env_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const a = env_arena.allocator();
@@ -484,17 +492,14 @@ fn stage(
 fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: c_int) noreturn {
     rlimit.apply(target.rlimits) catch childFail("apply exec rlimits", 125);
 
-    // Fail closed rather than add host privilege to an exec command.
-    // Drop all bounding/ambient/permitted/effective capabilities.
-    // This is intentionally stricter than normal OCI process capabilities.
-    dropBounding() catch childFail("drop exec capability bounding set", 125);
     const id = target.identity;
+    target.capabilities.prepare(id.uid) catch childFail("prepare exec capabilities", 125);
 
     if ((!target.groups_locked and c.setgroups(id.groups.len, id.groups.ptr) != 0) or
         c.setresgid(id.gid, id.gid, id.gid) != 0 or
         c.setresuid(id.uid, id.uid, id.uid) != 0)
         childFail("set exec credentials", 125);
-    clearCapabilities() catch childFail("clear exec capabilities", 125);
+    target.capabilities.apply(id.uid) catch childFail("apply exec capabilities", 125);
     prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
 
     // set*id can clear PR_SET_PDEATHSIG; set it after credential changes.
@@ -822,29 +827,6 @@ fn prctl(option: usize, arg: usize) !void {
     const raw = linux.syscall5(.prctl, option, arg, 0, 0, 0);
 
     if (sysErrno(raw) != 0) return rawFailed("prctl", raw, error.CapabilityFailed);
-}
-
-fn dropBounding() !void {
-    var cap: usize = 0;
-
-    while (cap < 64) : (cap += 1) {
-        const raw = linux.syscall5(.prctl, c.PR_CAPBSET_READ, cap, 0, 0, 0);
-        const e = sysErrno(raw);
-
-        if (e == c.EINVAL) break;
-        if (e != 0) return rawFailed("PR_CAPBSET_READ", raw, error.CapabilityFailed);
-        if (raw != 0) try prctl(c.PR_CAPBSET_DROP, cap);
-    }
-}
-
-fn clearCapabilities() !void {
-    const Header = extern struct { version: u32, pid: c_int };
-    const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
-    var header: Header = .{ .version = 0x20080522, .pid = 0 };
-    var data: [2]Data = @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 });
-    const raw = linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&data));
-
-    if (sysErrno(raw) != 0) return rawFailed("capset", raw, error.CapabilityFailed);
 }
 
 fn cancelAndReap(pid: c_int) void {

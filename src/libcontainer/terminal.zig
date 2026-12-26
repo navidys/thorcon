@@ -119,16 +119,16 @@ pub const ChildConsole = struct {
         }
     }
 
-    /// Child only, AFTER pivot_root and BEFORE dropping privileges.
-    /// Requires a private devpts instance and a private /dev mount.
-    pub fn prepareInChild(self: *ChildConsole, owner: Owner) TerminalError!void {
+    /// Child only, after selecting the root and before dropping privileges.
+    /// A joined mount tree keeps its existing console and must have private devpts.
+    pub fn prepareInChild(self: *ChildConsole, owner: Owner, host_pts: ?u64) TerminalError!void {
         defer self.deinit();
 
-        var pty = try PtyPair.open(owner, self.size, null);
+        var pty = try PtyPair.open(owner, self.size, host_pts);
         defer pty.deinit();
 
         // Only the primary console is mounted onto /dev/console.
-        try bindConsole(pty.slave);
+        if (host_pts == null) try bindConsole(pty.slave);
         try pty.attachControllingTerminal();
         try self.sendMaster(pty.master);
         try pty.redirectStdio();

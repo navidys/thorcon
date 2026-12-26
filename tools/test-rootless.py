@@ -28,6 +28,15 @@ int main(int argc, char **argv) {
     if (getrlimit(RLIMIT_NOFILE, &files) || files.rlim_cur != 128 || files.rlim_max != 256 ||
         getrlimit(RLIMIT_CORE, &core) || core.rlim_cur || core.rlim_max)
         return 6;
+    if (argc > 1 && !strcmp(argv[1], "caps")) {
+        char line[256];
+        FILE *status = fopen("/proc/self/status", "r");
+        if (!status) return 9;
+        while (fgets(line, sizeof(line), status))
+            if (!strncmp(line, "Cap", 3)) fputs(line, stdout);
+        fclose(status);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "exit")) {
         puts("finished");
         return 37;
@@ -44,6 +53,10 @@ int main(int argc, char **argv) {
             return 8;
         fprintf(stderr, "received %d %d %s", size.ws_row, size.ws_col, buf);
         return 37;
+    }
+    if (argc > 1 && !strcmp(argv[1], "hold")) {
+        sleep(30);
+        return 0;
     }
     if (argc > 1) {
         struct stat ns;
@@ -160,18 +173,45 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     if no_pivot:
         # A dangling symlink makes the pivot_root staging directory unusable.
         (rootfs / ".oldroot").symlink_to("unused")
-    def cleanup():
-        if json.loads(run("state", "demo"))["status"] != "stopped":
-            run("kill", "demo", "KILL")
+    def cleanup(name="demo"):
+        if json.loads(run("state", name))["status"] != "stopped":
+            run("kill", name, "KILL")
             for _ in range(100):
-                if json.loads(run("state", "demo"))["status"] == "stopped":
+                if json.loads(run("state", name))["status"] == "stopped":
                     break
                 time.sleep(0.02)
-        run("delete", "demo")
+        run("delete", name)
 
     options = ["--cgroup-manager", manager]
     if no_pivot:
         options.append("--no-pivot")
+    def masks(status):
+        return {name: int(value, 16) for name, value in
+                (line.split() for line in status.splitlines() if line.startswith("Cap"))}
+
+    empty = dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"), 0)
+    spec["process"]["args"] = ["/probe", "caps"]
+    path.write_text(json.dumps(spec))
+    defaults = {**empty, "CapBnd:": 0x20000420}
+    if not subids:
+        defaults.update({"CapEff:": 0x20000420, "CapPrm:": 0x20000420})
+    assert masks(run("run", *options, "demo")) == defaults
+    spec["process"].pop("capabilities", None)
+    path.write_text(json.dumps(spec))
+    assert masks(run("run", *options, "demo")) == empty
+    spec["process"]["capabilities"] = {"bounding": ["CAP_KILL"], "permitted": ["CAP_KILL"],
+                                       "effective": ["CAP_KILL"]}
+    path.write_text(json.dumps(spec))
+    kill = 1 << 5
+    partial = {**empty, "CapBnd:": kill}
+    if not subids:
+        partial.update({"CapEff:": kill, "CapPrm:": kill})
+    assert masks(run("run", *options, "demo")) == partial
+    # Include a capability in the upper word and a nonzero ambient set.
+    names = ["CAP_KILL", "CAP_AUDIT_READ"]
+    expected_caps = dict.fromkeys(empty, kill | (1 << 37))
+    spec["process"]["capabilities"] = dict.fromkeys(
+        ("bounding", "effective", "permitted", "ambient", "inheritable"), names)
     spec["process"].update(terminal=True, args=["/probe", "tty"])
     path.write_text(json.dumps(spec))
     command = [thorcon, "run", *options, "demo"]
@@ -240,8 +280,44 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
         proc = Path("/proc") / str(state["pid"])
+        assert masks((proc / "status").read_text()) == expected_caps
+        if manager == "none" and not subids:
+            # Reuse the donor's user namespace and its owned namespaces.
+            joined = json.loads(path.read_text())
+            for key in ("uidMappings", "gidMappings", "timeOffsets"):
+                joined["linux"].pop(key, None)
+            joined.pop("hostname", None)
+            joined["mounts"] = []
+            joined["process"]["args"] = ["/probe", "hold"]
+            names = {"network": "net", "mount": "mnt"}
+            for ns in joined["linux"]["namespaces"]:
+                ns["path"] = str(proc / "ns" / names.get(ns["type"], ns["type"]))
+            join_path = bundle / "join.json"
+            join_path.write_text(json.dumps(joined))
+            bad = json.loads(join_path.read_text())
+            network = next(ns for ns in bad["linux"]["namespaces"] if ns["type"] == "network")
+            network["path"] = str(proc / "ns/ipc")
+            join_path.write_text(json.dumps(bad))
+            result = subprocess.run([thorcon, "create", *options, "-f", str(join_path), "joined"],
+                                    cwd=bundle, env=env, text=True, capture_output=True, timeout=10)
+            assert result.returncode and "WrongNamespaceType" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/joined").exists()
+            join_path.write_text(json.dumps(joined))
+            run("create", *options, "-f", str(join_path), "joined")
+            try:
+                other = json.loads(run("state", "joined"))
+                assert other["pid"] != state["pid"]
+                for ns in joined["linux"]["namespaces"]:
+                    target = Path(ns["path"])
+                    assert target.samefile(Path("/proc") / str(other["pid"]) / "ns" / target.name)
+                run("start", "joined")
+                assert int(run("exec", "joined", "/probe").split()[0]) > 1
+            finally:
+                cleanup("joined")
+            assert json.loads(run("state", "demo"))["status"] == "created"
         # Exec must use the saved limits even after the bundle is edited.
         del spec["process"]["rlimits"]
+        del spec["process"]["capabilities"]
         path.write_text(json.dumps(spec))
         if no_pivot:
             assert (rootfs / ".oldroot").is_symlink()
@@ -291,6 +367,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             run("resume", "demo")
             assert (leaf / "cgroup.freeze").read_text().strip() == "0"
         assert json.loads(run("state", "demo"))["status"] == "running"
+        assert masks(run("exec", "demo", "/probe", "caps")) == expected_caps
+        assert masks(run("exec", "--user", "0:0", "demo", "/probe", "caps")) == empty
         pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
         assert pid > 1
         tty_output = run("exec", "-t", "demo", "/probe")

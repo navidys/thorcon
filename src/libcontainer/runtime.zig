@@ -530,12 +530,13 @@ const Launch = struct {
     ns: namespace.NamespaceConfig,
     manager: cgroup.Manager,
     limits: cgroup.ResourceConfig,
+    capabilities: @import("capabilities.zig").Sets,
 };
 
 fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     const launch = try validateConfig(config, mode);
 
-    if (!launch.ns.new_user and c.geteuid() != 0) return error.UserNamespaceRequired;
+    if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
     if (launch.ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
     return launch;
 }
@@ -559,35 +560,54 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         root.len + config.container_id.len + sync.socket_name.len + 2 >= 108)
         return error.InvalidConfiguration;
 
+    const oci = config.spec.spec();
     var ns = namespace.NamespaceConfig{
-        .new_user = config.spec.namespaceIsEnabled(.User),
-        .new_uts = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Uts),
-        .new_ipc = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Ipc),
-        .new_mount = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Mount),
-        .new_pid = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Pid),
-        .new_network = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Network),
-        .new_cgroup = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Cgroup),
-        .hostname = config.spec.hostname() orelse "thorcon",
+        .new_uts = false,
+        .new_ipc = false,
+        .new_mount = false,
+        .new_pid = false,
     };
+    var seen = std.enums.EnumSet(ocispec.runtime.LinuxNamespaceType).initEmpty();
 
-    // new_mount and new_cgroup were already initialized from the OCI
-    // spec above. In particular, do not clear a requested cgroup namespace.
-    if (comptime @hasField(namespace.NamespaceConfig, "domainname") and
-        @hasDecl(runconfig.Config, "domainname"))
-    {
-        ns.domainname = config.spec.domainname();
+    if (oci.linux) |linux| {
+        for (linux.namespaces orelse &.{}) |entry| {
+            if (seen.contains(entry.type)) {
+                if (entry.type == .Time) return error.DuplicateTimeNamespace;
+                return error.DuplicateNamespace;
+            }
+            seen.insert(entry.type);
 
-        if (!ns.new_uts and config.spec.domainname() != null)
-            return error.UnsupportedNamespace;
+            if (entry.path) |path| {
+                try namespace.validatePath(path);
+                ns.join.set(entry.type, path);
+                continue;
+            }
+
+            switch (entry.type) {
+                .Mount => ns.new_mount = true,
+                .Pid => ns.new_pid = true,
+                .Network => ns.new_network = true,
+                .Ipc => ns.new_ipc = true,
+                .Cgroup => ns.new_cgroup = true,
+                .User => ns.new_user = true,
+                .Uts => ns.new_uts = true,
+                .Time => ns.time = try namespace.TimeNamespace.parse(linux.timeOffsets),
+            }
+        }
+
+        if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
     }
 
-    // The rootfs setup switches roots, mounts proc and
-    // creates an isolated /dev/mqueue. Require dedicated namespaces.
-    if (!ns.new_mount or !ns.new_pid or !ns.new_ipc)
+    if (!seen.contains(.Mount) or !seen.contains(.Pid) or !seen.contains(.Ipc))
         return error.UnsupportedNamespace;
 
-    if (!ns.new_uts and config.spec.hostname() != null)
+    if (ns.new_uts) {
+        ns.hostname = config.spec.hostname() orelse "thorcon";
+        ns.domainname = config.spec.domainname();
+    } else if (config.spec.hostname() != null or config.spec.domainname() != null) {
         return error.UnsupportedNamespace;
+    }
+
     // Detached terminal mode needs an independent receiver to retain
     // the PTY master after the create CLI exits.
     if (config.console_socket) |path| {
@@ -601,28 +621,10 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     if (config.console_size != null and config.console_socket == null)
         return error.InvalidConfiguration;
 
-    // Configurations that require joining a namespace are not supported
-    // by the boolean namespace API. Reject them, rather than silently
-    // creating a different namespace.
-    const manager = try config.cgroup_manager.select(ns.new_user);
-    const oci = config.spec.spec();
+    const rootless = ns.new_user or (ns.join.get(.User) != null and c.geteuid() != 0);
+    const manager = try config.cgroup_manager.select(rootless);
 
     if (oci.linux) |linux| {
-        if (linux.namespaces) |entries| {
-            for (entries) |entry| {
-                if (entry.path != null) return error.UnsupportedNamespace;
-                switch (entry.type) {
-                    .Uts, .Ipc, .Mount, .Pid, .Network, .Cgroup, .User => {},
-                    .Time => {
-                        if (ns.time != null) return error.DuplicateTimeNamespace;
-                        ns.time = try namespace.TimeNamespace.parse(linux.timeOffsets);
-                    },
-                }
-            }
-        }
-
-        if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
-
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
                 try idmap.validate(entries, c.geteuid());
@@ -643,14 +645,11 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
                 if (ns.gid_map.len <= 1 or !idmap.contains(ns.gid_map, gid))
                     return error.UnsupportedRootlessCredentials;
             }
-
-            if (linux.cgroupsPath != null) {
-                std.log.warn("rootless mode cannot use linux.cgroupsPath in {s}", .{config.spec.config_path});
-                return error.RootlessCgroupUnsupported;
-            }
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
             return error.UnsupportedNamespace;
         }
+
+        if (rootless and linux.cgroupsPath != null) return error.RootlessCgroupUnsupported;
 
         if (manager == .none) {
             if (linux.resources) |resources| {
@@ -692,7 +691,12 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         if (c.fcntl(fd, c.F_GETFD) < 0)
             return error.LogSetupFailed;
     }
-    return .{ .ns = ns, .manager = manager, .limits = try config.spec.cgroupLimits() };
+    return .{
+        .ns = ns,
+        .manager = manager,
+        .limits = try config.spec.cgroupLimits(),
+        .capabilities = try @import("capabilities.zig").Sets.fromSpec(oci.process.?.capabilities),
+    };
 }
 
 fn launchLocked(
@@ -704,9 +708,14 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    rec.capabilities = launch.capabilities;
     rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
     const manager = launch.manager;
     const ns_config = launch.ns;
+    const joined_user = ns_config.join.get(.User) != null;
+    const rootless = c.geteuid() != 0;
+    rec.joined_pid = ns_config.join.get(.Pid) != null;
+    rec.joined_user = joined_user;
     const limits = launch.limits;
     rec.cgroup_manager = manager;
 
@@ -826,12 +835,15 @@ fn launchLocked(
     // Save the original host mount namespace identity. Check after clone,
     // before release: rootfs setup must never run in the runtime namespace.
     const host_mount = try namespaceIdentity("/proc/self/ns/mnt");
+    const shared_mount = ns_config.join.get(.Mount) != null;
+    const expected_root = if (shared_mount) try namespaceIdentity(config.spec.rootfs_path) else null;
+    const host_pts = if (shared_mount and console != null) try terminal.hostDevptsDevice() else null;
 
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
         return reported("namespace creation", err, error.NamespaceCreationFailed);
 
     switch (result) {
-        .child => {
+        .child => |child| {
             // createPaused already owns/closes both release descriptors.
             if (mon) |m| m.closeInChild();
             dir.closeInChild();
@@ -853,6 +865,12 @@ fn launchLocked(
                 closeFd(&log_fd);
             }
 
+            if (expected_root) |root| {
+                const actual = namespaceIdentity("/") catch childError(&ready, "joined root", 105);
+
+                if (!sameNamespace(root, actual)) childError(&ready, "joined root does not match OCI root", 105);
+            }
+
             const init_config = init.InitConfig{
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
@@ -866,8 +884,12 @@ fn launchLocked(
                 },
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
-                .rootless = ns_config.new_user,
-                .groups_locked = ns_config.new_user and ns_config.gid_map.len <= 1,
+                .capabilities = launch.capabilities,
+                .no_new_privileges = config.spec.noNewPrivileges(),
+                .rootless = rootless or joined_user,
+                .groups_locked = child.groups_locked,
+                .shared_mount = shared_mount,
+                .host_pts = host_pts,
                 .console = if (console) |*con| con else null,
             };
 
@@ -911,7 +933,7 @@ fn launchLocked(
 
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
-                const bus: systemd.Bus = if (ns_config.new_user) .user else .system;
+                const bus: systemd.Bus = if (rootless) .user else .system;
                 const scope = systemd.delegate(bus, pid, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
@@ -1439,4 +1461,28 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     entries[original.len + 1] = .{ .type = .Time };
     linux.namespaces = entries;
     try std.testing.expectError(error.DuplicateTimeNamespace, validateConfig(cfg, .foreground));
+}
+
+test "network namespace paths replace creation and duplicate entries are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = RuntimeConfig{
+        .container_id = "join",
+        .spec = try runconfig.Config.load(a, "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    defer cfg.spec.parsed.deinit();
+    const linux = &cfg.spec.parsed.value.linux.?;
+    var entries = [_]ocispec.runtime.LinuxNamespace{
+        .{ .type = .Pid },     .{ .type = .Mount },   .{ .type = .Ipc }, .{ .type = .Uts },
+        .{ .type = .Network }, .{ .type = .Network },
+    };
+    linux.namespaces = entries[0..5];
+    try std.testing.expect((try validateConfig(cfg, .foreground)).ns.new_network);
+    entries[4].path = "/run/netns/demo";
+    const ns = (try validateConfig(cfg, .foreground)).ns;
+    try std.testing.expect(!ns.new_network);
+    try std.testing.expectEqualStrings("/run/netns/demo", ns.join.get(.Network).?);
+    linux.namespaces = &entries;
+    try std.testing.expectError(error.DuplicateNamespace, validateConfig(cfg, .foreground));
 }

@@ -59,6 +59,9 @@ pub const Record = struct {
 
     // /proc/PID/stat field 22, in clock ticks since boot.
     pid_start_time: ?u64 = null,
+    capabilities: @import("capabilities.zig").Sets = .{},
+    joined_pid: bool = false,
+    joined_user: bool = false,
     cgroup_path: ?[]const u8 = null,
     cgroup_manager: ?@import("cgroup.zig").Manager = null,
     // Preserve create-time limits for exec, including custom config paths.

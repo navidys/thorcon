@@ -10,6 +10,10 @@ const linux = std.os.linux;
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("sched.h");
+    @cInclude("sys/stat.h");
+    @cInclude("sys/vfs.h");
+    @cInclude("sys/ioctl.h");
+    @cInclude("linux/nsfs.h");
     @cInclude("fcntl.h");
     @cInclude("sys/socket.h");
     @cInclude("sys/mman.h");
@@ -68,7 +72,94 @@ pub const TimeNamespace = struct {
     }
 };
 
+const Kind = @import("ocispec").runtime.LinuxNamespaceType;
+const Paths = std.enums.EnumArray(Kind, ?[]const u8);
+const Handles = std.enums.EnumArray(Kind, c_int);
+const order = [_]Kind{ .User, .Network, .Ipc, .Uts, .Cgroup, .Time, .Pid, .Mount };
+
+fn flag(kind: Kind) c_int {
+    return switch (kind) {
+        .User => c.CLONE_NEWUSER,
+        .Network => c.CLONE_NEWNET,
+        .Ipc => c.CLONE_NEWIPC,
+        .Uts => c.CLONE_NEWUTS,
+        .Cgroup => c.CLONE_NEWCGROUP,
+        .Time => c.CLONE_NEWTIME,
+        .Pid => c.CLONE_NEWPID,
+        .Mount => c.CLONE_NEWNS,
+    };
+}
+
+pub fn validatePath(path: []const u8) !void {
+    if (path.len == 0 or path[0] != '/' or path.len >= 4096 or
+        std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNamespacePath;
+}
+
+// Open all targets in the original mount namespace. A named namespace
+// bind mount and a /proc/PID/ns link both resolve to an nsfs descriptor.
+fn openTargets(paths: Paths) !Handles {
+    var handles = Handles.initFill(-1);
+    errdefer closeTargets(handles);
+
+    for (order) |kind| {
+        const path = paths.get(kind) orelse continue;
+        try validatePath(path);
+        var buf: [4096]u8 = undefined;
+        const name = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+        const fd = c.open(name.ptr, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOCTTY);
+
+        if (fd < 0) {
+            std.log.err("open {s} namespace {s}: errno={d}", .{ @tagName(kind), path, std.c._errno().* });
+            return error.OpenNamespaceFailed;
+        }
+        handles.set(kind, fd);
+
+        var fs: c.struct_statfs = undefined;
+
+        if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x6e736673 or c.ioctl(fd, c.NS_GET_NSTYPE) != flag(kind))
+            return error.WrongNamespaceType;
+    }
+    return handles;
+}
+
+fn closeTargets(handles: Handles) void {
+    for (order) |kind| {
+        const fd = handles.get(kind);
+
+        if (fd >= 0) _ = c.close(fd);
+    }
+}
+
+fn joinTargets(handles: Handles, mount_only: bool) !void {
+    for (order) |kind| {
+        const fd = handles.get(kind);
+
+        if (fd < 0 or (kind == .Mount) != mount_only) continue;
+        if (c.setns(fd, flag(kind)) != 0) {
+            std.log.err("setns({s}): errno={d}", .{ @tagName(kind), std.c._errno().* });
+            return error.JoinNamespaceFailed;
+        }
+    }
+}
+
+fn groupsLocked() !bool {
+    const fd = c.open("/proc/self/setgroups", c.O_RDONLY | c.O_CLOEXEC);
+
+    if (fd < 0) return error.ReadSetgroupsFailed;
+    defer _ = c.close(fd);
+    var buf: [16]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+
+    if (n <= 0) return error.ReadSetgroupsFailed;
+    const mode = std.mem.trim(u8, buf[0..@intCast(n)], "\n");
+
+    if (std.mem.eql(u8, mode, "deny")) return true;
+    if (std.mem.eql(u8, mode, "allow")) return false;
+    return error.ReadSetgroupsFailed;
+}
+
 pub const NamespaceConfig = struct {
+    join: Paths = Paths.initFill(null),
     time: ?TimeNamespace = null,
     new_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
@@ -88,11 +179,13 @@ pub const NamespaceConfig = struct {
 
 pub const SpawnResult = union(enum) {
     parent: c.pid_t,
-    child: void,
+    child: struct { groups_locked: bool },
 };
 
 pub const NamespaceError = error{
     CloneFailed,
+    NamespaceJoinFailed,
+    ConflictingNamespace,
     IntermediateSetupFailed,
     TimeNamespaceSetupFailed,
     IntermediateWaitFailed,
@@ -151,7 +244,8 @@ pub fn createPaused(
         return error.InvalidSynchronizationDescriptors;
     }
 
-    const pid = try spawnViaIntermediate(namespaceFlags(config), config);
+    var locked = config.new_user and config.gid_map.len <= 1;
+    const pid = try spawnViaIntermediate(namespaceFlags(config), config, &locked);
 
     if (pid != 0) {
         _ = c.close(ready_read_fd);
@@ -172,10 +266,22 @@ pub fn createPaused(
         setupUTS(config) catch |err| childFailure(err);
     }
 
-    return .{ .child = {} };
+    return .{ .child = .{ .groups_locked = locked } };
 }
 
 fn validateConfig(config: NamespaceConfig) NamespaceError!void {
+    for (order) |kind| {
+        if (config.join.get(kind) == null) continue;
+        const create = switch (kind) {
+            .User => config.new_user or config.uid_map.len != 0 or config.gid_map.len != 0,
+            .Time => config.time != null,
+            .Cgroup => config.new_cgroup,
+            else => namespaceFlags(config) & @as(usize, @intCast(flag(kind))) != 0,
+        };
+
+        if (create) return error.ConflictingNamespace;
+    }
+
     if (!config.new_uts) {
         // Do not alter the inherited UTS namespace. The default hostname
         // is a runtime fallback, not an explicit OCI hostname.
@@ -273,7 +379,7 @@ fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
 }
 
 // Keep the intermediate in the host PID namespace to publish a host PID.
-fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.pid_t {
+fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) NamespaceError!c.pid_t {
     // Have the kernel publish init's PID directly into shared memory.
     // Even if the intermediate dies immediately after clone, the runtime
     // still owns and can reap the paused init.
@@ -302,6 +408,24 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
 
     if (intermediate == 0) {
         if (channel[0] >= 0) _ = c.close(channel[0]);
+        // Only the intermediate changes namespaces. PID setns selects
+        // the namespace of its next child, preserving the host PID handoff.
+        const targets = openTargets(config.join) catch |err| {
+            std.log.err("open namespace targets: {s}", .{@errorName(err)});
+            init_pid.* = -3;
+            c._exit(setup_failure_exit);
+        };
+        joinTargets(targets, false) catch {
+            init_pid.* = -3;
+            c._exit(setup_failure_exit);
+        };
+        if (config.join.get(.User) != null) {
+            locked.* = groupsLocked() catch {
+                init_pid.* = -3;
+                c._exit(setup_failure_exit);
+            };
+        }
+
         if (config.new_user) enterUserNamespace(config, channel[1]) catch |err| {
             std.log.err("user namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
             init_pid.* = -1;
@@ -313,6 +437,13 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
             init_pid.* = -2;
             c._exit(setup_failure_exit);
         };
+
+        // All procfs writes must finish before switching the mount view.
+        joinTargets(targets, true) catch {
+            init_pid.* = -3;
+            c._exit(setup_failure_exit);
+        };
+        closeTargets(targets);
         const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
 
         if (pid != 0) c._exit(0);
@@ -333,6 +464,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
         return error.IntermediateWaitFailed;
     }
 
+    if (init_pid.* == -3) return error.NamespaceJoinFailed;
     if (init_pid.* == -2) return error.TimeNamespaceSetupFailed;
     if (init_pid.* == -1) return error.IntermediateSetupFailed;
     if (init_pid.* <= 0) return error.CloneFailed;
@@ -518,4 +650,20 @@ test "intermediate leaves paused init directly waitable by runtime" {
             try std.testing.expectEqual(42 << 8, status);
         },
     }
+}
+
+test "namespace targets must be absolute, typed namespace handles" {
+    for ([_][]const u8{ "", "netns/demo", "/tmp/net\x00ns", "/" ** 4096 }) |bad| {
+        try std.testing.expectError(error.InvalidNamespacePath, validatePath(bad));
+    }
+
+    var paths = Paths.initFill(null);
+    paths.set(.Network, "/proc/self/ns/net");
+    const handles = try openTargets(paths);
+    defer closeTargets(handles);
+    try std.testing.expect(handles.get(.Network) >= 0);
+    paths.set(.Network, "/proc/self/ns/ipc");
+    try std.testing.expectError(error.WrongNamespaceType, openTargets(paths));
+    paths.set(.Network, "/dev/null");
+    try std.testing.expectError(error.WrongNamespaceType, openTargets(paths));
 }
