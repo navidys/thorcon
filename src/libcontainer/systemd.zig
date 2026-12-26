@@ -1,5 +1,5 @@
 // A transient scope owns the paused init. Its delegated child holds the
-// workload. The user manager removes the scope when its last process exits.
+// workload. The manager removes the scope when its last process exits.
 const std = @import("std");
 const c = @cImport({
     @cInclude("unistd.h");
@@ -9,12 +9,14 @@ const c = @cImport({
     @cInclude("sys/vfs.h");
 });
 
-fn startScope(unit: [*:0]const u8, pid: c.pid_t) !void {
+pub const Bus = enum { system, user };
+
+fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
     var buf: [24]u8 = undefined;
     const number = try std.fmt.bufPrintZ(&buf, "{d}", .{pid});
     const argv = [_:null]?[*:0]const u8{
         "/usr/bin/busctl",
-        "--user",
+        if (bus == .user) "--user" else "--system",
         "--quiet",
         "--timeout=5s",
         "call",
@@ -52,7 +54,10 @@ fn startScope(unit: [*:0]const u8, pid: c.pid_t) !void {
         if (std.c._errno().* != c.EINTR) return error.ScopeHelperWaitFailed;
     }
 
-    if (status != 0) return error.UserManagerUnavailable;
+    if (status != 0) return switch (bus) {
+        .user => error.UserManagerUnavailable,
+        .system => error.SystemManagerUnavailable,
+    };
 }
 
 fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
@@ -85,13 +90,13 @@ fn scopePath(path: []const u8, unit: []const u8) bool {
         std.mem.eql(u8, std.fs.path.basename(path), unit);
 }
 
-pub fn delegate(pid: c.pid_t, buffer: []u8) ![:0]const u8 {
+pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
     var unit_buf: [64]u8 = undefined;
     const unit = try std.fmt.bufPrintZ(&unit_buf, "thorcon-{d}.scope", .{pid});
     var original: [4096]u8 = undefined;
     var current: [4096]u8 = undefined;
     const before = try membership(pid, &original);
-    startScope(unit.ptr, pid) catch |err| {
+    startScope(bus, unit.ptr, pid) catch |err| {
         if (!std.mem.eql(u8, before, try membership(pid, &current))) return error.UnexpectedCgroup;
         return err;
     };

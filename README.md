@@ -60,7 +60,14 @@ edit /tmp/busybox01/config.json and modify process section to run sleep 30
   }
 ```
 
-3. run and start the container
+3. Run the container in the foreground.
+
+```
+./bin/thorcon run -b /tmp/busybox01 cnt01
+```
+
+You can also create and start the container separately.
+
 ```
 ./bin/thorcon create -b /tmp/busybox01 cnt01
 ./bin/thorcon start cnt01
@@ -81,6 +88,7 @@ COMMANDS:
         pause    - freeze all processes in a container
         ps       - show processes in a container
         resume   - resume all processes in a paused container
+        run      - run a container
         spec     - generate a configuration file
         start    - start a container
         state    - output the state of a container

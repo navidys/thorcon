@@ -1,5 +1,6 @@
 const std = @import("std");
 const ocispec = @import("ocispec");
+const resource = @import("resources.zig");
 const cgroup = @import("cgroup.zig");
 const rootfs_mounts = @import("rootfs.zig");
 const creds = @import("credentials.zig");
@@ -193,9 +194,15 @@ pub const Config = struct {
         const resources = linux.resources orelse
             return limits;
 
+        if (resources.network != null) return error.UnsupportedNetworkLimit;
+        if (resources.intelRdt != null) return error.UnsupportedIntelRdtLimit;
+
         // CPU controller
         if (resources.cpu) |cpu| {
+            if (cpu.period != null and cpu.quota == null) return error.UnsupportedCpuLimit;
+
             if (cpu.quota) |quota| {
+                if (quota == 0) return error.InvalidCpuQuota;
                 limits.cpu_quota = try parseLimit(quota);
             }
 
@@ -205,14 +212,38 @@ pub const Config = struct {
 
                 limits.cpu_period = period;
             }
-        }
 
-        // Memory controller
-        if (resources.memory) |memory| {
-            if (memory.limit) |limit| {
-                limits.memory_max = try parseLimit(limit);
+            if (cpu.realtimeRuntime != null or cpu.realtimePeriod != null)
+                return error.UnsupportedCpuLimit;
+
+            if (cpu.shares) |shares| limits.cpu_weight = try resource.cpuWeight(shares);
+
+            if (cpu.burst) |burst| {
+                if (limits.cpu_quota) |quota| {
+                    if (burst > quota) return error.InvalidCpuBurst;
+                }
+                limits.cpu_burst = burst;
+            }
+
+            if (cpu.idle) |idle| {
+                if (idle != 0 and idle != 1) return error.InvalidCpuIdle;
+                limits.cpu_idle = @intCast(idle);
+            }
+
+            if (cpu.cpus) |cpus| {
+                try resource.validateSet(cpus);
+                limits.cpus = cpus;
+            }
+
+            if (cpu.mems) |mems| {
+                try resource.validateSet(mems);
+                limits.mems = mems;
             }
         }
+
+        try resource.applyMemory(&limits, resources);
+        try resource.applyDevices(&limits, resources);
+        try resource.applyUnified(&limits, resources);
 
         // PIDs controller
         if (resources.pids) |pids| {
@@ -407,7 +438,19 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
     try std.testing.expectEqual(50000, limits.cpu_quota.?);
     try std.testing.expectEqual(1048576, limits.memory_max.?);
     try std.testing.expectEqual(32, limits.pids_max.?);
-    cfg.parsed.value.linux.?.resources.?.cpu.?.period = 999;
+    try std.testing.expectEqual(39, limits.cpu_weight.?);
+    try std.testing.expectEqual(5000, limits.cpu_burst.?);
+    try std.testing.expectEqual(0, limits.cpu_idle.?);
+    try std.testing.expectEqualStrings("0-2,4", limits.cpus.?);
+    try std.testing.expectEqualStrings("0", limits.mems.?);
+    const cpu = &cfg.parsed.value.linux.?.resources.?.cpu.?;
+    cpu.burst = 50001;
+    try std.testing.expectError(error.InvalidCpuBurst, cfg.cgroupLimits());
+    cpu.burst = null;
+    cpu.idle = -1;
+    try std.testing.expectError(error.InvalidCpuIdle, cfg.cgroupLimits());
+    cpu.idle = 1;
+    cpu.period = 999;
     try std.testing.expectError(error.InvalidCpuPeriod, cfg.cgroupLimits());
 }
 
@@ -431,4 +474,65 @@ test "invalid bundle paths, process settings and resource limits" {
     try std.testing.expectError(error.MissingProcessArgs, validate(&spec));
     spec.process = null;
     try std.testing.expectError(error.MissingProcess, validate(&spec));
+}
+
+test "memory reservation, combined swap budgets and cgroup v2 validation" {
+    var cfg: cgroup.ResourceConfig = .{};
+    try resource.applyMemory(&cfg, .{ .memory = .{ .reservation = 4096 } });
+    try std.testing.expect(cfg.hasLimits());
+    try std.testing.expectEqual(4096, cfg.memory_low.?);
+
+    cfg = .{};
+    try resource.applyMemory(&cfg, .{ .memory = .{ .limit = 8192, .swap = 8192 } });
+    try std.testing.expectEqual(0, cfg.memory_swap_max.?);
+
+    cfg = .{};
+    try resource.applyMemory(&cfg, .{ .memory = .{ .limit = 8192, .swap = 12288 } });
+    try std.testing.expectEqual(4096, cfg.memory_swap_max.?);
+
+    cfg = .{};
+    try resource.applyMemory(&cfg, .{ .memory = .{ .swap = -1 } });
+    try std.testing.expect(cfg.memory_swap_unlimited);
+
+    const Memory = ocispec.runtime.LinuxMemory;
+
+    for ([_]Memory{
+        .{ .kernel = 4096 },           .{ .kernelTCP = 4096 },     .{ .swappiness = 50 },
+        .{ .disableOOMKiller = true }, .{ .useHierarchy = false },
+    }) |memory| {
+        cfg = .{};
+        try std.testing.expectError(error.UnsupportedMemoryLimit, resource.applyMemory(&cfg, .{ .memory = memory }));
+    }
+
+    cfg = .{};
+    try std.testing.expectError(error.SwapRequiresMemoryLimit, resource.applyMemory(&cfg, .{ .memory = .{ .swap = 100 } }));
+    try std.testing.expectError(error.InvalidResourceLimit, resource.applyMemory(&cfg, .{ .memory = .{ .swap = -2 } }));
+    try std.testing.expectError(error.InvalidResourceLimit, resource.applyMemory(&cfg, .{ .memory = .{ .reservation = -1 } }));
+    try std.testing.expectError(error.InvalidMemorySwap, resource.applyMemory(&cfg, .{ .memory = .{ .limit = 100, .swap = 90 } }));
+    try std.testing.expectError(error.InvalidMemoryReservation, resource.applyMemory(&cfg, .{ .memory = .{ .limit = 100, .reservation = 110 } }));
+}
+
+test "unified memory settings reject conflicts and invalid keys" {
+    var unified: std.json.ArrayHashMap([]const u8) = .{};
+    const a = std.testing.allocator;
+    defer unified.map.deinit(a);
+    var limits: cgroup.ResourceConfig = .{};
+    try unified.map.put(a, "memory.high", "max");
+    try resource.applyMemory(&limits, .{ .unified = unified });
+    try std.testing.expect(limits.memory_high_unlimited and limits.hasLimits());
+
+    unified.map.clearRetainingCapacity();
+    try unified.map.put(a, "memory.low", "4096");
+    try std.testing.expectError(error.ConflictingMemoryLimit, resource.applyMemory(&limits, .{
+        .unified = unified,
+        .memory = .{ .reservation = 8192 },
+    }));
+
+    unified.map.clearRetainingCapacity();
+    try unified.map.put(a, "memory.oom.group", "2");
+    try std.testing.expectError(error.InvalidOomGroup, resource.applyMemory(&limits, .{ .unified = unified }));
+
+    unified.map.clearRetainingCapacity();
+    try unified.map.put(a, "../memory.max", "0");
+    try std.testing.expectError(error.UnsupportedUnifiedControl, resource.applyMemory(&limits, .{ .unified = unified }));
 }

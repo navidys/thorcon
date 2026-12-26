@@ -1,3 +1,5 @@
+const oci = @import("ocispec").runtime;
+const resource = @import("resources.zig");
 const std = @import("std");
 
 const c = @cImport({
@@ -16,6 +18,7 @@ const max_path = 4096;
 pub const CgroupError = error{
     InvalidContainerId,
     InvalidConfiguration,
+    MemoryLimitBelowUsage,
     PathTooLong,
     OutOfMemory,
     CreateFailed,
@@ -23,8 +26,11 @@ pub const CgroupError = error{
     OpenFailed,
     ReadFailed,
     WriteFailed,
+    IoWeightUnsupported,
     AttachFailed,
     ControllerUnavailable,
+    DeviceFilterFailed,
+    DeviceFilterPermissionDenied,
     CgroupBusy,
     DestroyFailed,
     InvalidEvents,
@@ -40,19 +46,60 @@ pub const Manager = enum {
         return switch (self) {
             .auto => if (rootless) .systemd else .cgroupfs,
             .cgroupfs => if (rootless) error.InvalidCgroupManager else .cgroupfs,
-            .systemd, .none => if (rootless) self else error.InvalidCgroupManager,
+            .systemd => .systemd,
+            .none => if (rootless) .none else error.InvalidCgroupManager,
         };
     }
 };
 
 pub const ResourceConfig = struct {
+    device_rules: []const oci.LinuxDeviceCgroup = &.{},
+    unified: ?std.json.ArrayHashMap([]const u8) = null,
+    cpu_weight: ?u64 = null,
+    cpu_burst: ?u64 = null,
+    cpu_idle: ?u1 = null,
+    cpus: ?[]const u8 = null,
+    mems: ?[]const u8 = null,
     cpu_quota: ?u64 = null,
     cpu_period: u64 = 100_000,
     memory_max: ?u64 = null,
+    memory_min: ?u64 = null,
+    memory_low: ?u64 = null,
     memory_high: ?u64 = null,
+    memory_oom_group: ?bool = null,
+    memory_swap_high: ?u64 = null,
+    memory_max_unlimited: bool = false,
+    memory_high_unlimited: bool = false,
+    memory_swap_high_unlimited: bool = false,
+    memory_swap_unlimited: bool = false,
+    check_before_update: bool = false,
     memory_swap_max: ?u64 = null,
     pids_max: ?u64 = null,
     io_max: ?[]const u8 = null,
+    block_io: ?oci.LinuxBlockIo = null,
+    hugepages: []const oci.LinuxHugepageLimit = &.{},
+    rdma: ?std.json.ArrayHashMap(oci.LinuxRdma) = null,
+
+    fn needsCpu(self: ResourceConfig) bool {
+        return self.cpu_quota != null or self.cpu_weight != null or self.cpu_burst != null or self.cpu_idle != null;
+    }
+
+    pub fn needsCpuset(self: ResourceConfig) bool {
+        return self.cpus != null or self.mems != null;
+    }
+
+    fn needsMemory(self: ResourceConfig) bool {
+        return self.memory_max != null or self.memory_min != null or self.memory_low != null or
+            self.memory_high != null or self.memory_oom_group != null or self.memory_swap_high != null or
+            self.memory_swap_max != null or self.memory_swap_unlimited or self.memory_max_unlimited or
+            self.memory_high_unlimited or self.memory_swap_high_unlimited;
+    }
+
+    pub fn hasLimits(self: ResourceConfig) bool {
+        return self.device_rules.len != 0 or self.unified != null or self.needsCpu() or self.needsCpuset() or self.needsMemory() or
+            self.pids_max != null or self.io_max != null or self.block_io != null or
+            self.hugepages.len != 0 or self.rdma != null;
+    }
 };
 
 pub const Cgroup = struct {
@@ -81,6 +128,15 @@ pub const Cgroup = struct {
     ) CgroupError!void {
         var buffer: [128]u8 = undefined;
 
+        if (config.memory_max) |limit| {
+            if (config.check_before_update) {
+                const current = try self.readControl("memory.current", &buffer);
+                const usage = std.fmt.parseUnsigned(u64, std.mem.trim(u8, current, " \n"), 10) catch return error.ReadFailed;
+
+                if (limit < usage) return error.MemoryLimitBelowUsage;
+            }
+        }
+
         if (config.cpu_quota) |quota| {
             if (quota == 0 or config.cpu_period == 0)
                 return error.InvalidConfiguration;
@@ -94,37 +150,44 @@ pub const Cgroup = struct {
             try self.writeControl("cpu.max", value);
         }
 
-        if (config.memory_max) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.cpu_burst) |burst| try self.writeNumber("cpu.max.burst", burst);
 
-            try self.writeControl("memory.max", value);
+        if (config.cpu_weight) |weight| try self.writeNumber("cpu.weight", weight);
+
+        if (config.cpu_idle) |idle| try self.writeNumber("cpu.idle", idle);
+
+        if (config.mems) |mems| try self.writeSet("cpuset.mems", mems);
+
+        if (config.cpus) |cpus| try self.writeSet("cpuset.cpus", cpus);
+
+        if (config.memory_min) |limit| try self.writeNumber("memory.min", limit);
+
+        if (config.memory_low) |limit| try self.writeNumber("memory.low", limit);
+
+        if (config.memory_high_unlimited) {
+            try self.writeControl("memory.high", "max");
+        } else if (config.memory_high) |limit| {
+            try self.writeNumber("memory.high", limit);
         }
 
-        if (config.memory_high) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.memory_oom_group) |group| try self.writeNumber("memory.oom.group", @intFromBool(group));
 
-            try self.writeControl("memory.high", value);
+        if (config.memory_swap_high_unlimited) {
+            try self.writeControl("memory.swap.high", "max");
+        } else if (config.memory_swap_high) |limit| {
+            try self.writeNumber("memory.swap.high", limit);
         }
 
-        if (config.memory_swap_max) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.memory_swap_unlimited) {
+            try self.writeControl("memory.swap.max", "max");
+        } else if (config.memory_swap_max) |limit| {
+            try self.writeNumber("memory.swap.max", limit);
+        }
 
-            try self.writeControl(
-                "memory.swap.max",
-                value,
-            );
+        if (config.memory_max_unlimited) {
+            try self.writeControl("memory.max", "max");
+        } else if (config.memory_max) |limit| {
+            try self.writeNumber("memory.max", limit);
         }
 
         if (config.pids_max) |limit| {
@@ -140,6 +203,128 @@ pub const Cgroup = struct {
         if (config.io_max) |limit| {
             try self.writeControl("io.max", limit);
         }
+
+        if (config.block_io) |io| try self.configureIo(io);
+
+        for (config.hugepages) |page| {
+            try self.configureHugepage(page);
+        }
+
+        if (config.rdma) |rdma| {
+            var it = rdma.map.iterator();
+
+            while (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                const limit = entry.value_ptr.*;
+                resource.validateRdma(name, limit) catch return error.InvalidConfiguration;
+                var line = std.Io.Writer.fixed(&buffer);
+                line.writeAll(name) catch return error.InvalidConfiguration;
+
+                if (limit.hcaHandles) |n| line.print(" hca_handle={d}", .{n}) catch return error.InvalidConfiguration;
+
+                if (limit.hcaObjects) |n| line.print(" hca_object={d}", .{n}) catch return error.InvalidConfiguration;
+
+                try self.writeControl("rdma.max", line.buffered());
+            }
+        }
+
+        if (config.unified) |unified| {
+            var it = unified.map.iterator();
+
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const value = entry.value_ptr.*;
+                _ = resource.controller(key) catch return error.InvalidConfiguration;
+
+                if (resource.typedMemory(key)) continue;
+                if (std.mem.eql(u8, key, "cpuset.cpus")) {
+                    try self.writeSet("cpuset.cpus", value);
+                } else if (std.mem.eql(u8, key, "cpuset.mems")) {
+                    try self.writeSet("cpuset.mems", value);
+                } else {
+                    var lines = std.mem.tokenizeScalar(u8, value, '\n');
+
+                    if (lines.peek() == null) return error.InvalidConfiguration;
+
+                    while (lines.next()) |line| try self.writeControl(key, line);
+                }
+            }
+        }
+
+        if (config.device_rules.len != 0) {
+            const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
+            if (fd < 0) return error.OpenFailed;
+            defer _ = c.close(fd);
+            @import("devices.zig").attach(fd, config.device_rules) catch |err| {
+                std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
+
+                if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
+                return error.DeviceFilterFailed;
+            };
+        }
+    }
+
+    fn configureIo(self: *Self, io: oci.LinuxBlockIo) CgroupError!void {
+        var buffer: [128]u8 = undefined;
+
+        if (io.weight) |weight| {
+            const value = resource.ioWeight(weight) catch return error.InvalidConfiguration;
+            const generic = try self.hasControl("io.weight");
+            const bfq = try self.hasControl("io.bfq.weight");
+
+            if (!generic and !bfq) return error.IoWeightUnsupported;
+            if (generic) try self.writeNumber("io.weight", value);
+            if (bfq) try self.writeNumber("io.bfq.weight", weight);
+        }
+
+        if (io.weightDevice) |devices| {
+            for (devices) |device| {
+                const value = resource.ioWeight(device.weight orelse return error.InvalidConfiguration) catch return error.InvalidConfiguration;
+                const line = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, value }) catch return error.InvalidConfiguration;
+                if (try self.hasControl("io.weight")) {
+                    if (self.writeControl("io.weight", line)) |_| {
+                        continue;
+                    } else |err| {
+                        if (err != error.IoWeightUnsupported) return err;
+                    }
+                }
+
+                // BFQ uses the original blkio scale on devices without iocost.
+                if (!try self.hasControl("io.bfq.weight")) return error.IoWeightUnsupported;
+                const bfq = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, device.weight.? }) catch return error.InvalidConfiguration;
+                try self.writeControl("io.bfq.weight", bfq);
+            }
+        }
+
+        // io.max updates only the named key, one device per write.
+        inline for (resource.throttles) |field| {
+            if (@field(io, field[0])) |devices| {
+                for (devices) |device| {
+                    const line = std.fmt.bufPrint(&buffer, "{d}:{d} " ++ field[1] ++ "={d}", .{ device.major, device.minor, device.rate }) catch return error.InvalidConfiguration;
+                    try self.writeControl("io.max", line);
+                }
+            }
+        }
+    }
+
+    fn hasControl(self: *Self, name: []const u8) CgroupError!bool {
+        var path: [max_path]u8 = undefined;
+        const target = std.fmt.bufPrintZ(&path, "{s}/{s}", .{ self.path, name }) catch return error.PathTooLong;
+
+        if (c.access(target.ptr, c.F_OK) == 0) return true;
+        if (std.c._errno().* == c.ENOENT) return false;
+        return error.OpenFailed;
+    }
+
+    fn configureHugepage(self: *Self, page: oci.LinuxHugepageLimit) CgroupError!void {
+        resource.validatePageSize(page.pageSize) catch return error.InvalidConfiguration;
+        var buf: [64]u8 = undefined;
+        const reserved = std.fmt.bufPrint(&buf, "hugetlb.{s}.rsvd.max", .{page.pageSize}) catch return error.InvalidConfiguration;
+        // Fall back to usage accounting only on kernels without reservations.
+        if (try self.hasControl(reserved)) return self.writeNumber(reserved, page.limit);
+        const usage = std.fmt.bufPrint(&buf, "hugetlb.{s}.max", .{page.pageSize}) catch return error.InvalidConfiguration;
+        try self.writeNumber(usage, page.limit);
     }
 
     // Attach a process using its host PID.
@@ -242,6 +427,20 @@ pub const Cgroup = struct {
     }
 
     // Write a cgroup control file.
+    fn writeNumber(self: *Self, name: []const u8, number: u64) CgroupError!void {
+        var buf: [20]u8 = undefined;
+        try self.writeControl(name, std.fmt.bufPrint(&buf, "{d}", .{number}) catch return error.InvalidConfiguration);
+    }
+
+    fn writeSet(self: *Self, comptime name: []const u8, value: []const u8) CgroupError!void {
+        var buf: [4096]u8 = undefined;
+        const effective = try self.readControl(name ++ ".effective", &buf);
+        const usable = resource.intersects(value, effective) catch return error.InvalidConfiguration;
+
+        if (!usable) return error.InvalidConfiguration;
+        try self.writeControl(name, value);
+    }
+
     pub fn writeControl(
         self: *Self,
         name: []const u8,
@@ -376,52 +575,60 @@ pub fn createParent(
     }
 }
 
-// Enable controllers for child cgroups.
-pub fn enableParentControllers(
-    parent: []const u8,
-) CgroupError!void {
+// A delegated scope must move init to the leaf before enabling controllers.
+pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError!void {
+    if (!limits.hasLimits()) return;
     var buffer: [4096]u8 = undefined;
-
-    const available = try readFile(
-        parent,
-        "cgroup.controllers",
-        &buffer,
-    );
-
-    const required = [_][]const u8{
-        "cpu",
-        "memory",
-        "pids",
-        "io",
+    const available = try readFile(parent, "cgroup.controllers", &buffer);
+    var command: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&command);
+    const controllers = .{
+        .{ "cpu", limits.needsCpu() },
+        .{ "cpuset", limits.needsCpuset() },
+        .{ "memory", limits.needsMemory() },
+        .{ "pids", limits.pids_max != null },
+        .{ "io", limits.block_io != null or limits.io_max != null },
+        .{ "hugetlb", limits.hugepages.len != 0 },
+        .{ "rdma", limits.rdma != null },
     };
 
-    for (required) |controller| {
-        if (!containsController(
-            available,
-            controller,
-        )) {
-            std.log.err(
-                "controller unavailable: {s}",
-                .{controller},
-            );
+    inline for (controllers) |controller| {
+        if (controller[1]) {
+            if (!containsController(available, controller[0])) {
+                std.log.err("{s} controller unavailable under {s}", .{ controller[0], parent });
+                return error.ControllerUnavailable;
+            }
 
-            return error.ControllerUnavailable;
+            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+            writer.writeAll("+" ++ controller[0]) catch return error.InvalidConfiguration;
         }
     }
 
-    try writeFile(
-        parent,
-        "cgroup.subtree_control",
-        "+cpu +memory +pids +io",
-    );
-}
+    if (limits.unified) |unified| {
+        var it = unified.map.iterator();
 
-// The caller has moved init out of the delegated scope root, so the
-// cgroup v2 no-internal-process rule now allows enabling controllers.
-pub fn enableDelegated(parent: []const u8, limits: ResourceConfig) !void {
-    if (limits.cpu_quota != null) try writeFile(parent, "cgroup.subtree_control", "+cpu");
-    if (limits.memory_max != null) try writeFile(parent, "cgroup.subtree_control", "+memory");
-    if (limits.pids_max != null) try writeFile(parent, "cgroup.subtree_control", "+pids");
+        while (it.next()) |entry| {
+            const name = resource.controller(entry.key_ptr.*) catch return error.InvalidConfiguration;
+
+            if (std.mem.eql(u8, name, "cgroup")) continue;
+            if (!containsController(available, name)) {
+                std.log.err("{s} controller unavailable under {s}", .{ name, parent });
+                return error.ControllerUnavailable;
+            }
+
+            var tokens = std.mem.tokenizeScalar(u8, writer.buffered(), ' ');
+            const enabled = while (tokens.next()) |token| {
+                if (std.mem.eql(u8, token[1..], name)) break true;
+            } else false;
+
+            if (enabled) continue;
+            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+            writer.print("+{s}", .{name}) catch return error.InvalidConfiguration;
+        }
+    }
+
+    if (writer.end == 0) return;
+    try writeFile(parent, "cgroup.subtree_control", writer.buffered());
 }
 
 test "manager selection preserves rootful ownership and rootless isolation" {
@@ -430,7 +637,7 @@ test "manager selection preserves rootful ownership and rootless isolation" {
     try std.testing.expectEqual(Manager.none, try Manager.none.select(true));
     try std.testing.expectError(error.InvalidCgroupManager, Manager.cgroupfs.select(true));
     try std.testing.expectError(error.InvalidCgroupManager, Manager.none.select(false));
-    try std.testing.expectError(error.InvalidCgroupManager, Manager.systemd.select(false));
+    try std.testing.expectEqual(Manager.systemd, try Manager.systemd.select(false));
 }
 
 // Check controller availability.
@@ -488,7 +695,7 @@ fn writeFile(
 
     const fd = c.open(
         path.ptr,
-        c.O_WRONLY | c.O_CLOEXEC,
+        c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW,
     );
 
     if (fd < 0) {
@@ -516,6 +723,9 @@ fn writeFile(
 
             if (err == c.EINTR)
                 continue;
+
+            if (err == c.EOPNOTSUPP and std.mem.eql(u8, name, "io.weight"))
+                return error.IoWeightUnsupported;
 
             std.log.err(
                 "write({s}) failed: errno={d}",
@@ -734,14 +944,125 @@ test "resource configuration writes control values and rejects invalid CPU limit
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
 
-    const names = [_][]const u8{ "cpu.max", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.cpus.effective", .data = "0-7\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.mems.effective", .data = "0\n" });
+    try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpus = "8" }));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "memory.current", .data = "4096\n" });
+    try std.testing.expectError(error.MemoryLimitBelowUsage, group.configure(.{
+        .memory_max = 4095,
+        .check_before_update = true,
+    }));
+    const names = [_][]const u8{ "cpu.max", "cpu.weight", "cpu.max.burst", "cpu.idle", "cpuset.cpus", "cpuset.mems", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
 
     for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
 
-    try group.configure(.{ .cpu_quota = 50000, .memory_max = 4096, .memory_high = 2048, .memory_swap_max = 0, .pids_max = 12 });
+    try group.configure(.{
+        .cpu_quota = 50000,
+        .cpu_weight = 39,
+        .cpu_burst = 5000,
+        .cpu_idle = 1,
+        .cpus = "1-3,5",
+        .mems = "0",
+        .memory_max = 4096,
+        .check_before_update = true,
+        .memory_high = 2048,
+        .memory_swap_max = 0,
+        .pids_max = 12,
+    });
     var buffer: [128]u8 = undefined;
 
-    for (names, [_][]const u8{ "50000 100000", "4096", "2048", "0", "12" }) |name, expected| {
+    for (names, [_][]const u8{ "50000 100000", "39", "5000", "1", "1-3,5", "0", "4096", "2048", "0", "12" }) |name, expected| {
         try std.testing.expectEqualStrings(expected, try group.readControl(name, &buffer));
+    }
+}
+
+test "I/O weights and throttles, hugepage reservation fallback, and RDMA controls" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const id = try a.dupeZ(u8, "demo");
+    defer a.free(id);
+    var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+    const names = [_][]const u8{ "io.weight", "io.max", "hugetlb.2MB.rsvd.max", "hugetlb.2MB.max", "hugetlb.1GB.max", "rdma.max", "cgroup.subtree_control" };
+
+    for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.controllers", .data = "io hugetlb rdma\n" });
+    var rdma: std.json.ArrayHashMap(oci.LinuxRdma) = .{};
+    defer rdma.map.deinit(a);
+    try rdma.map.put(a, "mlx5_0", .{ .hcaHandles = 2, .hcaObjects = 100 });
+    var pages = [_]oci.LinuxHugepageLimit{
+        .{ .pageSize = "2MB", .limit = 4194304 },
+        .{ .pageSize = "1GB", .limit = 0 },
+    };
+    var weights = [_]oci.LinuxWeightDevice{.{ .major = 8, .minor = 0, .weight = 1000 }};
+    var rates = [_]oci.LinuxThrottleDevice{.{ .major = 8, .minor = 0, .rate = 300 }};
+    var limits: ResourceConfig = .{};
+    try resource.applyDevices(&limits, .{
+        .blockIO = .{ .weightDevice = &weights, .throttleWriteIOPSDevice = &rates },
+        .hugepageLimits = &pages,
+        .rdma = rdma,
+    });
+    try enableControllers(path, limits);
+    try group.configure(limits);
+    var buf: [128]u8 = undefined;
+
+    for (names, [_][]const u8{ "8:0 10000", "8:0 wiops=300", "4194304", "", "0", "mlx5_0 hca_handle=2 hca_object=100", "+io +hugetlb +rdma" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, try group.readControl(name, &buf));
+    }
+}
+
+test "reject invalid I/O, hugepage and RDMA requests" {
+    var limits: ResourceConfig = .{};
+    try std.testing.expectEqual(1, try resource.ioWeight(10));
+    try std.testing.expectError(error.InvalidIoWeight, resource.ioWeight(1001));
+    try std.testing.expectError(error.UnsupportedLeafWeight, resource.applyDevices(&limits, .{ .blockIO = .{ .leafWeight = 10 } }));
+    var rates = [_]oci.LinuxThrottleDevice{.{ .major = -1, .minor = 0, .rate = 1 }};
+    try std.testing.expectError(error.InvalidBlockDevice, resource.applyDevices(&limits, .{ .blockIO = .{ .throttleReadBpsDevice = &rates } }));
+    rates[0].major = 8;
+    rates[0].rate = 0;
+    try std.testing.expectError(error.InvalidIoRate, resource.applyDevices(&limits, .{ .blockIO = .{ .throttleReadBpsDevice = &rates } }));
+    try std.testing.expectError(error.InvalidHugepageSize, resource.validatePageSize("../2MB"));
+    try std.testing.expectError(error.InvalidRdmaDevice, resource.validateRdma("x hca_handle=2", .{ .hcaObjects = 1 }));
+    try std.testing.expectError(error.InvalidRdmaLimit, resource.validateRdma("mlx5_0", .{}));
+}
+
+test "unified controllers are enabled once and cannot change membership or escape the leaf" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const id = try a.dupeZ(u8, "demo");
+    defer a.free(id);
+    var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+    var map: std.json.ArrayHashMap([]const u8) = .{};
+    defer map.map.deinit(a);
+    var limits: ResourceConfig = .{};
+
+    for ([_][]const u8{ "../pids.max", "cpu./x", "cpu.max\x00", "cgroup.procs", "cgroup.kill", "cgroup.subtree_control", "cpu +io.max" }) |key| {
+        try std.testing.expectError(error.UnsupportedUnifiedControl, resource.controller(key));
+    }
+
+    try map.map.put(a, "pids.max", "24");
+    try std.testing.expectError(error.ConflictingUnifiedControl, resource.applyUnified(&limits, .{ .unified = map, .pids = .{ .limit = 12 } }));
+    try map.map.put(a, "cgroup.max.depth", "2");
+    try map.map.put(a, "future.control", "7");
+    try map.map.put(a, "future.other", "9");
+    try resource.applyUnified(&limits, .{ .unified = map });
+    try std.testing.expect(limits.hasLimits());
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.controllers", .data = "pids future\n" });
+    const files = [_][]const u8{ "pids.max", "cgroup.max.depth", "future.control", "future.other", "cgroup.subtree_control" };
+
+    for (files) |file| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "" });
+
+    try enableControllers(path, limits);
+    try group.configure(limits);
+    var buf: [64]u8 = undefined;
+
+    for (files, [_][]const u8{ "24", "2", "7", "9", "+pids +future" }) |file, expected| {
+        try std.testing.expectEqualStrings(expected, try group.readControl(file, &buf));
     }
 }

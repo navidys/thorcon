@@ -1,15 +1,20 @@
 """Run as a regular user after zig build. Requires cc with static libc."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
+import termios
 import tempfile
 import time
 
 thorcon = Path(__file__).resolve().parents[1] / "zig-out/bin/thorcon"
 probe = r"""
 #include <stdio.h>
+#include <sys/ioctl.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -23,6 +28,23 @@ int main(int argc, char **argv) {
     if (getrlimit(RLIMIT_NOFILE, &files) || files.rlim_cur != 128 || files.rlim_max != 256 ||
         getrlimit(RLIMIT_CORE, &core) || core.rlim_cur || core.rlim_max)
         return 6;
+    if (argc > 1 && !strcmp(argv[1], "exit")) {
+        puts("finished");
+        return 37;
+    }
+    if (argc > 1 && !strcmp(argv[1], "tty")) {
+        struct winsize size;
+        char buf[32];
+        if (!isatty(0) || !isatty(1) || !isatty(2) || tcgetpgrp(0) != getpgrp() ||
+            ioctl(0, TIOCGWINSZ, &size))
+            return 7;
+        printf("ready %d %d\n", size.ws_row, size.ws_col);
+        fflush(stdout);
+        if (!fgets(buf, sizeof(buf), stdin) || ioctl(0, TIOCGWINSZ, &size))
+            return 8;
+        fprintf(stderr, "received %d %d %s", size.ws_row, size.ws_col, buf);
+        return 37;
+    }
     if (argc > 1) {
         struct stat ns;
         struct timespec mono, boot;
@@ -89,12 +111,26 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     spec["process"]["env"].append(f"EXPECTED_ROOT_INODE={rootfs.stat().st_ino}")
     if subids:
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
+    device = os.environ.get("THORCON_TEST_DEVICE")
     if manager == "systemd" or no_bus:
         spec["linux"]["resources"] = {
-            "cpu": {"quota": 50000, "period": 100000},
-            "memory": {"limit": 67108864},
+            "cpu": {"quota": 50000, "period": 100000, "shares": 1024, "burst": 5000, "idle": 0},
+            "memory": {"limit": 67108864, "reservation": 16777216,
+                       "swap": 100663296, "checkBeforeUpdate": True},
+            "unified": {"memory.min": "4096", "memory.high": "50331648",
+                        "memory.swap.high": "25165824", "memory.oom.group": "1",
+                        "cgroup.max.depth": "2", "cpu.uclamp.max": "75.00"},
             "pids": {"limit": 32},
+            "blockIO": {"weight": 100},
         }
+        if device:
+            major, minor = map(int, device.split(":"))
+            target = {"major": major, "minor": minor}
+            io = spec["linux"]["resources"]["blockIO"]
+            io["weightDevice"] = [dict(target, weight=1000)]
+            for key, rate in [("ReadBps", 10485760), ("WriteBps", 20971520),
+                              ("ReadIOPS", 300), ("WriteIOPS", 400)]:
+                io[f"throttle{key}Device"] = [dict(target, rate=rate)]
     path.write_text(json.dumps(spec))
     if no_bus:
         # No manager may silently discard requested limits.
@@ -106,12 +142,100 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
             assert result.returncode and expected in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
+        for single in ({"unified": {"pids.max": "12"}},
+                       {"devices": [{"allow": False, "type": "b", "access": "rwm"}]},
+                       {"blockIO": {"weight": 100}},
+                       {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]},
+                       {"rdma": {"mlx5_0": {"hcaHandles": 2}}},
+                       {"cpu": {"shares": 1024}}, {"memory": {"reservation": 4096}},
+                       {"unified": {"memory.oom.group": "1"}}):
+            spec["linux"]["resources"] = single
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", "--cgroup-manager", "auto", "demo"],
+                                    cwd=bundle, env=env, capture_output=True, text=True, timeout=10)
+            assert result.returncode and "UserManagerUnavailable" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/demo").exists()
         del spec["linux"]["resources"]
         path.write_text(json.dumps(spec))
     if no_pivot:
         # A dangling symlink makes the pivot_root staging directory unusable.
         (rootfs / ".oldroot").symlink_to("unused")
-    run("create", "--cgroup-manager", manager, *(["--no-pivot"] if no_pivot else []), "demo")
+    def cleanup():
+        if json.loads(run("state", "demo"))["status"] != "stopped":
+            run("kill", "demo", "KILL")
+            for _ in range(100):
+                if json.loads(run("state", "demo"))["status"] == "stopped":
+                    break
+                time.sleep(0.02)
+        run("delete", "demo")
+
+    options = ["--cgroup-manager", manager]
+    if no_pivot:
+        options.append("--no-pivot")
+    spec["process"].update(terminal=True, args=["/probe", "tty"])
+    path.write_text(json.dumps(spec))
+    command = [thorcon, "run", *options, "demo"]
+    def controlling_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    master, slave = os.openpty()
+    try:
+        original = termios.tcgetattr(slave)
+        termios.tcsetwinsize(slave, (32, 90))
+        with subprocess.Popen(command, cwd=bundle, env=env, stdin=slave,
+                              stdout=slave, preexec_fn=controlling_terminal) as proc:
+            def expect(marker):
+                output = b""
+                deadline = time.monotonic() + 10
+                while marker not in output:
+                    remaining = max(0, deadline - time.monotonic())
+                    assert select.select([master], [], [], remaining)[0], output
+                    output += os.read(master, 4096)
+
+            try:
+                expect(b"ready 32 90")
+                assert not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)
+                # The kernel sends SIGWINCH to Thorcon's foreground group.
+                termios.tcsetwinsize(master, (40, 110))
+                os.write(master, b"hello\n")
+                expect(b"received 40 110 hello")
+                assert proc.wait(timeout=10) == 37
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        assert termios.tcgetattr(slave) == original
+    finally:
+        os.close(master)
+        os.close(slave)
+    result = subprocess.run(command, cwd=bundle, env=env, input=b"piped\n",
+                            stdout=subprocess.PIPE, timeout=10)
+    assert result.returncode == 37 and b"piped" in result.stdout, result
+    spec["process"]["terminal"] = False
+    spec["process"]["args"] = ["/probe", "exit"]
+    path.write_text(json.dumps(spec))
+    for flags in ([], ["--keep"]):
+        result = subprocess.run(
+            [thorcon, "run", *options, *flags, "demo"], cwd=bundle, env=env,
+            stdout=subprocess.PIPE, text=True, timeout=10,
+        )
+        assert result.returncode == 37 and result.stdout == "finished\n", result
+        if flags:
+            assert json.loads(run("state", "demo"))["status"] == "stopped"
+            saved = json.loads((bundle / "thorcon/demo/state.json").read_text())
+            assert saved["exit_code"] == 37
+            cleanup()
+        assert not (bundle / "thorcon/demo").exists()
+
+    spec["process"]["args"] = ["/probe"]
+    path.write_text(json.dumps(spec))
+    run("run", "--detach", *options, "demo")
+    try:
+        assert json.loads(run("state", "demo"))["status"] == "running"
+    finally:
+        cleanup()
+
+    run("create", *options, "demo")
     try:
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
@@ -136,11 +260,26 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             assert active == manager
         if active == "systemd":
             leaf = Path(saved["cgroup_path"])
+            controllers = (leaf.parent / "cgroup.controllers").read_text().split()
             assert leaf.parent.parent.name == "thorcon.slice"
             assert str(state["pid"]) in (leaf / "cgroup.procs").read_text().split()
             if manager == "systemd":
-                for name, value in [("cpu.max", "50000 100000"),
-                                    ("memory.max", "67108864"), ("pids.max", "32")]:
+                weights = (leaf / "io.weight").read_text().splitlines()
+                assert "default 910" in weights, weights
+                if device:
+                    if f"{device} 10000" not in weights:
+                        bfq = (leaf / "io.bfq.weight").read_text().splitlines()
+                        assert f"{device} 1000" in bfq, bfq
+                    rates = (leaf / "io.max").read_text().splitlines()
+                    line = next(row for row in rates if row.startswith(device + " "))
+                    assert {"rbps=10485760", "wbps=20971520", "riops=300", "wiops=400"} <= set(line.split()), line
+                for name, value in [("cpu.max", "50000 100000"), ("cpu.weight", "39"),
+                                    ("cpu.max.burst", "5000"), ("cpu.idle", "0"),
+                                    ("memory.max", "67108864"), ("memory.low", "16777216"),
+                                    ("memory.min", "4096"), ("memory.high", "50331648"),
+                                    ("memory.swap.max", "33554432"), ("memory.swap.high", "25165824"),
+                                    ("memory.oom.group", "1"), ("pids.max", "32"),
+                                    ("cgroup.max.depth", "2"), ("cpu.uclamp.max", "75.00")]:
                     assert (leaf / name).read_text().strip() == value
         else:
             assert active == "none" and not saved.get("cgroup_path")
@@ -154,6 +293,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         assert json.loads(run("state", "demo"))["status"] == "running"
         pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
         assert pid > 1
+        tty_output = run("exec", "-t", "demo", "/probe")
+        assert list(map(int, tty_output.split()))[1:] == [uid, gid, groups]
         host_time = Path("/proc/self/ns/time")
         if time_ns:
             inode = (proc / "ns/time").stat().st_ino
@@ -175,19 +316,39 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         else:
             assert (uid, gid) == (0, 0)
     finally:
-        if json.loads(run("state", "demo"))["status"] != "stopped":
-            run("kill", "demo", "KILL")
-            for _ in range(100):
-                if json.loads(run("state", "demo"))["status"] == "stopped":
-                    break
-                time.sleep(0.02)
-        run("delete", "demo")
+        cleanup()
     if active == "systemd":
         for _ in range(100):
             if not leaf.parent.exists():
                 break
             time.sleep(0.02)
         assert not leaf.parent.exists()
+        if manager == "systemd":
+            # A user manager can delegate cgroups without granting BPF privileges.
+            spec["linux"]["resources"] = {
+                "devices": [{"allow": False, "type": "c", "major": 1, "minor": 5, "access": "w"}]
+            }
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+                                    env=env, capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                assert "DeviceFilterPermissionDenied" in result.stderr, result.stderr
+                assert not (bundle / "thorcon/demo").exists()
+            else:
+                cleanup()
+        for controller, resources in [
+            ("cpuset", {"cpu": {"cpus": "0", "mems": "0"}}),
+            ("hugetlb", {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]}),
+            ("rdma", {"rdma": {"mlx5_0": {"hcaHandles": 2}}}),
+        ]:
+            if manager != "systemd" or controller in controllers:
+                continue
+            spec["linux"]["resources"] = resources
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+                                    env=env, capture_output=True, text=True, timeout=10)
+            assert result.returncode and f"{controller} controller unavailable" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/demo").exists()
 
 
 if __name__ == "__main__":

@@ -37,6 +37,9 @@ const c = @cImport({
 
 pub const RuntimeConfig = struct {
     no_pivot: bool = false,
+    // run only. Detached runs retain state for explicit deletion.
+    detach: bool = false,
+    keep: bool = false,
     container_id: []const u8,
     cgroup_manager: cgroup.Manager = .auto,
     cgroup_parent: []const u8 = "/sys/fs/cgroup/thorcon",
@@ -104,7 +107,7 @@ pub const CollectError = error{
 
 const pending_name = "start.pending";
 const log_name = "container.log";
-const Mode = enum { foreground, detached };
+const Mode = enum { create, foreground, detached };
 
 // ------------------------------------------------------------------
 // Public lifecycle API.
@@ -121,7 +124,11 @@ pub fn exec(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 }
 
 pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
-    const ns_config = try validateLaunch(config, .detached);
+    return launchDetached(allocator, config, .create);
+}
+
+fn launchDetached(allocator: std.mem.Allocator, config: RuntimeConfig, mode: Mode) !void {
+    const launch = try validateLaunch(config, mode);
     var dir = try state.StateDir.reserve(
         allocator,
         config.state_root,
@@ -129,9 +136,7 @@ pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
     );
     defer dir.deinit();
 
-    _ = try launchLocked(allocator, config, ns_config, &dir, .detached, null);
-    // No waitpid or cgroup destruction on success. The child remains
-    // paused at start.sock after this CLI process exits.
+    _ = try launchLocked(allocator, config, launch, &dir, mode, null);
 }
 
 pub fn pause(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
@@ -192,7 +197,12 @@ pub fn startAt(
 }
 
 pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
-    const ns_config = try validateLaunch(config, .foreground);
+    if (config.detach) {
+        try launchDetached(allocator, config, .detached);
+        return 0;
+    }
+
+    const launch = try validateLaunch(config, .foreground);
 
     // Block monitoring signals before spawning the child.
     var mon = monitor.Monitor.init() catch |err| {
@@ -208,13 +218,13 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     defer dir.deinit();
 
     // Combined create + start, serialized under a single state lock.
-    const pid = try launchLocked(allocator, config, ns_config, &dir, .foreground, &mon);
+    const pid = try launchLocked(allocator, config, launch, &dir, .foreground, &mon);
 
     var reaped = false;
     defer {
         if (!reaped) {
             if (cancelChild(pid)) {
-                finishForeground(allocator, &dir, null) catch |err| {
+                finishForeground(allocator, &dir, null, false) catch |err| {
                     std.log.err("foreground rollback failed: {s}", .{@errorName(err)});
                 };
             }
@@ -226,12 +236,18 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     // cause this instance to update the replacement container's state.
     try unlockDir(dir.fd);
 
-    const code = mon.wait(pid) catch |err| {
+    var owned: ?c_int = pid;
+    var out: c_int = -1;
+    var errout: c_int = -1;
+    const code = (if (mon.handoff >= 0)
+        monitor.superviseTty(pid, &owned, &mon, &out, &errout, &mon.handoff, true)
+    else
+        mon.wait(pid)) catch |err| {
         return reported("container wait", err, error.MonitorFailed);
     };
     reaped = true;
 
-    finishForeground(allocator, &dir, code) catch |err| {
+    finishForeground(allocator, &dir, code, config.keep) catch |err| {
         // Do not replace the workload's exit code with a cleanup error.
         // If cleanup failed, stopped state is retained for delete.
         std.log.err("container cleanup failed: {s}", .{@errorName(err)});
@@ -510,48 +526,21 @@ fn collectFailed(operation: []const u8, err: c_int, result: CollectError) Collec
 // Create and start internals.
 // ------------------------------------------------------------------
 
-fn validateLaunch(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig {
-    const ns = try validateConfig(config, mode);
+const Launch = struct {
+    ns: namespace.NamespaceConfig,
+    manager: cgroup.Manager,
+    limits: cgroup.ResourceConfig,
+};
 
-    if (!ns.new_user and c.geteuid() != 0) return error.UserNamespaceRequired;
-    if (ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
-    return ns;
+fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
+    const launch = try validateConfig(config, mode);
+
+    if (!launch.ns.new_user and c.geteuid() != 0) return error.UserNamespaceRequired;
+    if (launch.ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
+    return launch;
 }
 
-fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void {
-    // Reject every unsupported field, including future OCI additions.
-    var remaining = resources;
-
-    if (manager == .systemd) {
-        if (resources.cpu) |cpu| {
-            var extra = cpu;
-            extra.quota = null;
-            extra.period = null;
-
-            if (!std.meta.eql(extra, @as(@TypeOf(cpu), .{})) or (cpu.period != null and cpu.quota == null))
-                return error.UnsupportedCpuLimit;
-        }
-
-        if (resources.memory) |memory| {
-            var extra = memory;
-            extra.limit = null;
-
-            if (!std.meta.eql(extra, @as(@TypeOf(memory), .{}))) return error.UnsupportedMemoryLimit;
-        }
-        remaining.cpu = null;
-        remaining.memory = null;
-        remaining.pids = null;
-    }
-
-    inline for (std.meta.fields(@TypeOf(remaining))) |field| {
-        if (@field(remaining, field.name) != null) {
-            std.log.warn("rootless {s} mode cannot enforce linux.resources.{s}", .{ @tagName(manager), field.name });
-            return error.RootlessCgroupUnsupported;
-        }
-    }
-}
-
-fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig {
+fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
 
@@ -605,7 +594,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         if (!config.spec.terminal())
             return error.InvalidConfiguration;
         try terminal.validateSocketPath(path);
-    } else if (mode == .detached and config.spec.terminal()) {
+    } else if (mode != .foreground and config.spec.terminal()) {
         return error.ConsoleSocketRequired;
     }
 
@@ -659,12 +648,26 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                 std.log.warn("rootless mode cannot use linux.cgroupsPath in {s}", .{config.spec.config_path});
                 return error.RootlessCgroupUnsupported;
             }
-
-            if (linux.resources) |resources| try validateRootlessResources(resources, manager);
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
             return error.UnsupportedNamespace;
         }
-        // This version manages exactly cgroup_parent/container_id.
+
+        if (manager == .none) {
+            if (linux.resources) |resources| {
+                inline for (std.meta.fields(@TypeOf(resources))) |field| {
+                    if (@field(resources, field.name) != null) {
+                        std.log.warn("none mode cannot enforce linux.resources.{s}", .{field.name});
+                        return error.RootlessCgroupUnsupported;
+                    }
+                }
+            }
+        }
+
+        // Systemd places the workload in a dynamically allocated scope.
+        if (manager == .systemd and linux.cgroupsPath != null)
+            return error.UnsupportedSystemdCgroupPath;
+
+        // Cgroupfs manages exactly cgroup_parent/container_id.
         // Reject an explicitly different OCI cgroupsPath, if provided.
         if (comptime @hasField(@TypeOf(linux), "cgroupsPath")) {
             if (linux.cgroupsPath) |configured| {
@@ -689,20 +692,22 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         if (c.fcntl(fd, c.F_GETFD) < 0)
             return error.LogSetupFailed;
     }
-    return ns;
+    return .{ .ns = ns, .manager = manager, .limits = try config.spec.cgroupLimits() };
 }
 
 fn launchLocked(
     allocator: std.mem.Allocator,
     config: RuntimeConfig,
-    ns_config: namespace.NamespaceConfig,
+    launch: Launch,
     dir: *state.StateDir,
     mode: Mode,
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
     rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
-    const manager = try config.cgroup_manager.select(ns_config.new_user);
+    const manager = launch.manager;
+    const ns_config = launch.ns;
+    const limits = launch.limits;
     rec.cgroup_manager = manager;
 
     // The optional cgroup lives until rollback has completed.
@@ -741,16 +746,12 @@ fn launchLocked(
         }
     }
 
-    // Validate resource configuration before creating kernel resources.
-    const limits = config.spec.cgroupLimits() catch |err|
-        return reported("invalid resource configuration", err, error.CgroupConfigurationFailed);
-
     try dir.save(&rec);
 
     if (manager == .cgroupfs) {
         cgroup.createParent(config.cgroup_parent) catch |err|
             return reported("cgroup parent creation", err, error.CgroupCreationFailed);
-        cgroup.enableParentControllers(config.cgroup_parent) catch |err|
+        cgroup.enableControllers(config.cgroup_parent, limits) catch |err|
             return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
 
         cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
@@ -784,7 +785,7 @@ fn launchLocked(
     var null_fd: c_int = -1;
     defer closeFd(&null_fd);
 
-    if (mode == .detached) {
+    if (mode != .foreground) {
         log_fd = c.openat(dir.fd, log_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
 
         if (log_fd < 0)
@@ -807,6 +808,19 @@ fn launchLocked(
             config.console_size orelse .{},
             config.create_timeout_ms,
         );
+    } else if (mode == .foreground and config.spec.terminal()) {
+        // The child creates its PTY in the container's private devpts.
+        // Only the monitor retains the receiving end of this socketpair.
+        var pair: [2]c_int = undefined;
+
+        if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair) != 0)
+            return error.SocketFailed;
+        mon.?.handoff = pair[0];
+        console = .{
+            .fd = pair[1],
+            .size = terminal.hostWindowSize(),
+            .timeout_ms = config.create_timeout_ms,
+        };
     }
 
     // Save the original host mount namespace identity. Check after clone,
@@ -828,7 +842,7 @@ fn launchLocked(
             // Preserve detached setup diagnostics in container.log.
             // init.prepare() will replace these descriptors with the PTY
             // slave if a console was requested.
-            if (mode == .detached) {
+            if (mode != .foreground) {
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
 
@@ -897,11 +911,12 @@ fn launchLocked(
 
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
-                const scope = systemd.delegate(pid, &buf) catch |err| fallback: {
+                const bus: systemd.Bus = if (ns_config.new_user) .user else .system;
+                const scope = systemd.delegate(bus, pid, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
-                        limits.cpu_quota != null or limits.memory_max != null or limits.pids_max != null) return err;
+                        limits.hasLimits()) return err;
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -913,7 +928,7 @@ fn launchLocked(
                     rec.cgroup_path = cg.path;
                     try dir.save(&rec);
                     try cg.attach(pid);
-                    try cgroup.enableDelegated(parent, limits);
+                    try cgroup.enableControllers(parent, limits);
                     try cg.configure(limits);
                 }
             } else if (cg_opt) |*cg| {
@@ -937,7 +952,7 @@ fn launchLocked(
             try ready.commit(config.create_timeout_ms);
             ready.deinit();
 
-            if (mode == .foreground)
+            if (mode != .create)
                 try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
             keep = true;
@@ -1006,6 +1021,7 @@ fn finishForeground(
     allocator: std.mem.Allocator,
     dir: *state.StateDir,
     exit_code: ?u8,
+    keep: bool,
 ) !void {
     try lockDir(dir.fd);
     defer unlockDir(dir.fd) catch {};
@@ -1019,7 +1035,8 @@ fn finishForeground(
     defer parsed.deinit();
     parsed.value.markStopped(exit_code);
     try dir.save(&parsed.value);
-    try deleteLocked(allocator, dir, &parsed.value);
+
+    if (!keep) try deleteLocked(allocator, dir, &parsed.value);
 }
 
 fn deleteLocked(
@@ -1229,7 +1246,7 @@ test "runtime validation requires isolation, timeouts and a detached console" {
         .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     defer cfg.spec.parsed.deinit();
-    const ns = try validateConfig(cfg, .foreground);
+    const ns = (try validateConfig(cfg, .foreground)).ns;
     try std.testing.expect(ns.new_pid and ns.new_mount and ns.new_ipc);
     try std.testing.expectError(error.ConsoleSocketRequired, validateConfig(cfg, .detached));
     cfg.console_socket = "/tmp/console.sock";
@@ -1239,6 +1256,43 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     cfg.start_timeout_ms = 1000;
     cfg.spec.parsed.value.linux.?.namespaces = null;
     try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .foreground));
+}
+
+test "rootful managers share resource validation and respect scope ownership" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "demo",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    defer cfg.spec.parsed.deinit();
+    const linux = &cfg.spec.parsed.value.linux.?;
+    const original = linux.resources;
+
+    for ([_]cgroup.Manager{ .auto, .cgroupfs, .systemd }) |manager| {
+        cfg.cgroup_manager = manager;
+        linux.resources = original;
+        const launch = try validateConfig(cfg, .foreground);
+        try std.testing.expectEqual(if (manager == .auto) cgroup.Manager.cgroupfs else manager, launch.manager);
+        try std.testing.expectEqual(50000, launch.limits.cpu_quota.?);
+        linux.resources = .{ .network = .{ .classID = 1 } };
+        try std.testing.expectError(error.UnsupportedNetworkLimit, validateConfig(cfg, .foreground));
+        linux.resources = .{ .intelRdt = .{} };
+        try std.testing.expectError(error.UnsupportedIntelRdtLimit, validateConfig(cfg, .foreground));
+        linux.resources = .{ .cpu = .{ .period = 100000 } };
+        try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
+        linux.resources = .{ .cpu = .{ .quota = 0 } };
+        try std.testing.expectError(error.InvalidCpuQuota, validateConfig(cfg, .foreground));
+        linux.resources = .{ .memory = .{ .swappiness = 10 } };
+        try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
+    }
+
+    linux.resources = original;
+    linux.cgroupsPath = "/thorcon/demo";
+    cfg.cgroup_manager = .systemd;
+    try std.testing.expectError(error.UnsupportedSystemdCgroupPath, validateConfig(cfg, .foreground));
+    cfg.cgroup_manager = .cgroupfs;
+    _ = try validateConfig(cfg, .foreground);
 }
 
 test "state queries and sorted container listing reflect only saved records" {
@@ -1306,7 +1360,7 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
         .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
     };
     defer cfg.spec.parsed.deinit();
-    const ns = try validateConfig(cfg, .foreground);
+    const ns = (try validateConfig(cfg, .foreground)).ns;
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
     try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
@@ -1319,7 +1373,7 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
     linux.resources = .{ .devices = &devices };
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    _ = try validateConfig(cfg, .foreground);
     linux.resources = .{
         .cpu = .{ .quota = 50000, .period = 100000 },
         .memory = .{ .limit = 67108864 },
@@ -1329,10 +1383,15 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     cfg.cgroup_manager = .none;
     try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
     cfg.cgroup_manager = .systemd;
-    linux.resources.?.cpu.?.shares = 100;
+    linux.resources.?.cpu = .{ .shares = 100, .burst = 0, .idle = 1, .cpus = "0", .mems = "0" };
+    _ = try validateConfig(cfg, .foreground);
+    linux.resources.?.cpu.?.realtimeRuntime = 100;
     try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
     linux.resources.?.cpu = null;
-    linux.resources.?.memory.?.swap = 100;
+    linux.resources.?.memory.?.reservation = 4096;
+    linux.resources.?.memory.?.swap = 67108864;
+    _ = try validateConfig(cfg, .foreground);
+    linux.resources.?.memory.?.swappiness = 100;
     try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
@@ -1349,7 +1408,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     };
     defer cfg.spec.parsed.deinit();
     const linux = &cfg.spec.parsed.value.linux.?;
-    try std.testing.expect((try validateConfig(cfg, .foreground)).time == null);
+    try std.testing.expect((try validateConfig(cfg, .foreground)).ns.time == null);
 
     linux.timeOffsets = .{};
     const offsets = &linux.timeOffsets.?.map;
@@ -1362,7 +1421,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     entries[original.len] = .{ .type = .Time };
     linux.namespaces = entries[0 .. original.len + 1];
     try offsets.put(a, "boottime", .{ .secs = 30 });
-    const time = (try validateConfig(cfg, .foreground)).time.?;
+    const time = (try validateConfig(cfg, .foreground)).ns.time.?;
     try std.testing.expectEqual(-1, time.monotonic.?.secs);
     try std.testing.expectEqual(999_999_999, time.monotonic.?.nanosecs);
     try std.testing.expectEqual(0, time.boottime.?.nanosecs);
@@ -1376,7 +1435,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     try std.testing.expectError(error.UnsupportedTimeClock, validateConfig(cfg, .foreground));
 
     linux.timeOffsets = null;
-    try std.testing.expect((try validateConfig(cfg, .foreground)).time != null);
+    try std.testing.expect((try validateConfig(cfg, .foreground)).ns.time != null);
     entries[original.len + 1] = .{ .type = .Time };
     linux.namespaces = entries;
     try std.testing.expectError(error.DuplicateTimeNamespace, validateConfig(cfg, .foreground));

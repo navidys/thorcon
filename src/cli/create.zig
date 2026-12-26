@@ -38,33 +38,26 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         return try usage(init.io);
     }
 
-    // validate argument
-    const container_name = res.positionals[0] orelse return error.MissingContainerName;
-    const bundle = res.args.bundle orelse ".";
+    const config = try loadConfig(init, main_args, res);
+    try libcontainer.runtime.create(allocator, config);
+}
+
+/// Shared create/run options. The configuration borrows the CLI arguments
+/// and uses the process arena for bundle and OCI allocations.
+pub fn loadConfig(init: std.process.Init, main_args: anytype, res: anytype) !libcontainer.runtime.RuntimeConfig {
+    const id = res.positionals[0] orelse return error.MissingContainerName;
     const arena = init.arena.allocator();
-    const bundlePath = try std.Io.Dir.cwd().realPathFileAlloc(init.io, bundle, arena);
+    const bundle = try std.Io.Dir.cwd().realPathFileAlloc(init.io, res.args.bundle orelse ".", arena);
 
-    const runtimeConfig = try libcontainer.config.Config.load(init.arena.allocator(), bundlePath, res.args.config);
-
-    const c_container_id = try allocator.dupeZ(u8, container_name);
-    defer allocator.free(c_container_id);
-
-    const root_dir = main_args.args.root orelse libcontainer.state.default_root;
-
-    const runconfig = libcontainer.runtime.RuntimeConfig{
-        .container_id = c_container_id,
+    return .{
+        .container_id = id,
         .cgroup_manager = std.meta.stringToEnum(libcontainer.cgroup.Manager, res.args.@"cgroup-manager" orelse "auto") orelse
             return error.InvalidCgroupManager,
-        .spec = runtimeConfig,
+        .spec = try libcontainer.config.Config.load(arena, bundle, res.args.config),
         .no_pivot = res.args.@"no-pivot" != 0,
-        .state_root = root_dir,
+        .state_root = main_args.args.root orelse libcontainer.state.default_root,
         .console_socket = res.args.@"console-socket",
     };
-
-    try libcontainer.runtime.create(
-        allocator,
-        runconfig,
-    );
 }
 
 fn usage(io: std.Io) !void {
@@ -72,10 +65,10 @@ fn usage(io: std.Io) !void {
         \\Usage: thorcon [OPTION...] create [OPTION...] CONTAINER
         \\
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
-        \\      --no-pivot               do not use pivot_root
-        \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
-        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root), systemd or none (rootless)
+        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root only), systemd or none (rootless only)
         \\  -f, --config=PATH            override the config file name
+        \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
+        \\      --no-pivot               do not use pivot_root
         \\  -h, --help                   display help and exit
         \\
     );

@@ -96,12 +96,12 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]
         \\
+        \\      --cwd=CWD          current working directory
         \\  -d, --detach           run in background with stdio on /dev/null (incompatible with -i and -t)
         \\  -e, --env=KEY=VALUE    set a variable for this command (repeatable, last value wins)
         \\  -i, --interactive      forward stdin (use -it for terminal input)
         \\  -t, --tty              allocate a dedicated PTY
         \\  -u, --user=UID[:GID]   set numeric IDs (default GID from PID 1), clear supplementary groups
-        \\      --cwd=CWD          current working directory
         \\  -h, --help             display help and exit
         \\
     );
