@@ -1,3 +1,4 @@
+const resource = @import("resources.zig");
 const std = @import("std");
 
 const c = @cImport({
@@ -46,6 +47,11 @@ pub const Manager = enum {
 };
 
 pub const ResourceConfig = struct {
+    cpu_weight: ?u64 = null,
+    cpu_burst: ?u64 = null,
+    cpu_idle: ?u1 = null,
+    cpus: ?[]const u8 = null,
+    mems: ?[]const u8 = null,
     cpu_quota: ?u64 = null,
     cpu_period: u64 = 100_000,
     memory_max: ?u64 = null,
@@ -53,6 +59,19 @@ pub const ResourceConfig = struct {
     memory_swap_max: ?u64 = null,
     pids_max: ?u64 = null,
     io_max: ?[]const u8 = null,
+
+    fn needsCpu(self: ResourceConfig) bool {
+        return self.cpu_quota != null or self.cpu_weight != null or self.cpu_burst != null or self.cpu_idle != null;
+    }
+
+    pub fn needsCpuset(self: ResourceConfig) bool {
+        return self.cpus != null or self.mems != null;
+    }
+
+    pub fn hasLimits(self: ResourceConfig) bool {
+        return self.needsCpu() or self.needsCpuset() or self.memory_max != null or
+            self.memory_high != null or self.memory_swap_max != null or self.pids_max != null or self.io_max != null;
+    }
 };
 
 pub const Cgroup = struct {
@@ -93,6 +112,16 @@ pub const Cgroup = struct {
 
             try self.writeControl("cpu.max", value);
         }
+
+        if (config.cpu_burst) |burst| try self.writeNumber("cpu.max.burst", burst);
+
+        if (config.cpu_weight) |weight| try self.writeNumber("cpu.weight", weight);
+
+        if (config.cpu_idle) |idle| try self.writeNumber("cpu.idle", idle);
+
+        if (config.mems) |mems| try self.writeSet("cpuset.mems", mems);
+
+        if (config.cpus) |cpus| try self.writeSet("cpuset.cpus", cpus);
 
         if (config.memory_max) |limit| {
             const value = std.fmt.bufPrint(
@@ -242,6 +271,20 @@ pub const Cgroup = struct {
     }
 
     // Write a cgroup control file.
+    fn writeNumber(self: *Self, name: []const u8, number: u64) CgroupError!void {
+        var buf: [20]u8 = undefined;
+        try self.writeControl(name, std.fmt.bufPrint(&buf, "{d}", .{number}) catch return error.InvalidConfiguration);
+    }
+
+    fn writeSet(self: *Self, comptime name: []const u8, value: []const u8) CgroupError!void {
+        var buf: [4096]u8 = undefined;
+        const effective = try self.readControl(name ++ ".effective", &buf);
+        const usable = resource.intersects(value, effective) catch return error.InvalidConfiguration;
+
+        if (!usable) return error.InvalidConfiguration;
+        try self.writeControl(name, value);
+    }
+
     pub fn writeControl(
         self: *Self,
         name: []const u8,
@@ -416,10 +459,24 @@ pub fn enableParentControllers(
     );
 }
 
+pub fn enableCpuset(parent: []const u8) CgroupError!void {
+    var buffer: [4096]u8 = undefined;
+    const available = try readFile(parent, "cgroup.controllers", &buffer);
+
+    if (!containsController(available, "cpuset")) {
+        std.log.err("cpuset controller unavailable under {s}", .{parent});
+        return error.ControllerUnavailable;
+    }
+
+    try writeFile(parent, "cgroup.subtree_control", "+cpuset");
+}
+
 // The caller has moved init out of the delegated scope root, so the
 // cgroup v2 no-internal-process rule now allows enabling controllers.
 pub fn enableDelegated(parent: []const u8, limits: ResourceConfig) !void {
-    if (limits.cpu_quota != null) try writeFile(parent, "cgroup.subtree_control", "+cpu");
+    if (limits.needsCpuset()) try enableCpuset(parent);
+
+    if (limits.needsCpu()) try writeFile(parent, "cgroup.subtree_control", "+cpu");
     if (limits.memory_max != null) try writeFile(parent, "cgroup.subtree_control", "+memory");
     if (limits.pids_max != null) try writeFile(parent, "cgroup.subtree_control", "+pids");
 }
@@ -734,14 +791,28 @@ test "resource configuration writes control values and rejects invalid CPU limit
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
 
-    const names = [_][]const u8{ "cpu.max", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.cpus.effective", .data = "0-7\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.mems.effective", .data = "0\n" });
+    try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpus = "8" }));
+    const names = [_][]const u8{ "cpu.max", "cpu.weight", "cpu.max.burst", "cpu.idle", "cpuset.cpus", "cpuset.mems", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
 
     for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
 
-    try group.configure(.{ .cpu_quota = 50000, .memory_max = 4096, .memory_high = 2048, .memory_swap_max = 0, .pids_max = 12 });
+    try group.configure(.{
+        .cpu_quota = 50000,
+        .cpu_weight = 39,
+        .cpu_burst = 5000,
+        .cpu_idle = 1,
+        .cpus = "1-3,5",
+        .mems = "0",
+        .memory_max = 4096,
+        .memory_high = 2048,
+        .memory_swap_max = 0,
+        .pids_max = 12,
+    });
     var buffer: [128]u8 = undefined;
 
-    for (names, [_][]const u8{ "50000 100000", "4096", "2048", "0", "12" }) |name, expected| {
+    for (names, [_][]const u8{ "50000 100000", "39", "5000", "1", "1-3,5", "0", "4096", "2048", "0", "12" }) |name, expected| {
         try std.testing.expectEqualStrings(expected, try group.readControl(name, &buffer));
     }
 }

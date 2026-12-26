@@ -113,7 +113,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
     if manager == "systemd" or no_bus:
         spec["linux"]["resources"] = {
-            "cpu": {"quota": 50000, "period": 100000},
+            "cpu": {"quota": 50000, "period": 100000, "shares": 1024, "burst": 5000, "idle": 0},
             "memory": {"limit": 67108864},
             "pids": {"limit": 32},
         }
@@ -128,6 +128,12 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
             assert result.returncode and expected in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
+        spec["linux"]["resources"] = {"cpu": {"shares": 1024}}
+        path.write_text(json.dumps(spec))
+        result = subprocess.run([thorcon, "create", "--cgroup-manager", "auto", "demo"],
+                                cwd=bundle, env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode and "UserManagerUnavailable" in result.stderr, result.stderr
+        assert not (bundle / "thorcon/demo").exists()
         del spec["linux"]["resources"]
         path.write_text(json.dumps(spec))
     if no_pivot:
@@ -233,10 +239,12 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             assert active == manager
         if active == "systemd":
             leaf = Path(saved["cgroup_path"])
+            cpuset = "cpuset" in (leaf.parent / "cgroup.controllers").read_text().split()
             assert leaf.parent.parent.name == "thorcon.slice"
             assert str(state["pid"]) in (leaf / "cgroup.procs").read_text().split()
             if manager == "systemd":
-                for name, value in [("cpu.max", "50000 100000"),
+                for name, value in [("cpu.max", "50000 100000"), ("cpu.weight", "39"),
+                                    ("cpu.max.burst", "5000"), ("cpu.idle", "0"),
                                     ("memory.max", "67108864"), ("pids.max", "32")]:
                     assert (leaf / name).read_text().strip() == value
         else:
@@ -281,6 +289,13 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 break
             time.sleep(0.02)
         assert not leaf.parent.exists()
+        if manager == "systemd" and not cpuset:
+            spec["linux"]["resources"] = {"cpu": {"cpus": "0", "mems": "0"}}
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+                                    env=env, capture_output=True, text=True, timeout=10)
+            assert result.returncode and "cpuset controller unavailable" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/demo").exists()
 
 
 if __name__ == "__main__":

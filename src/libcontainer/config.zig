@@ -1,5 +1,6 @@
 const std = @import("std");
 const ocispec = @import("ocispec");
+const resource = @import("resources.zig");
 const cgroup = @import("cgroup.zig");
 const rootfs_mounts = @import("rootfs.zig");
 const creds = @import("credentials.zig");
@@ -205,6 +206,33 @@ pub const Config = struct {
 
                 limits.cpu_period = period;
             }
+
+            if (cpu.realtimeRuntime != null or cpu.realtimePeriod != null)
+                return error.UnsupportedCpuLimit;
+
+            if (cpu.shares) |shares| limits.cpu_weight = try resource.cpuWeight(shares);
+
+            if (cpu.burst) |burst| {
+                if (limits.cpu_quota) |quota| {
+                    if (burst > quota) return error.InvalidCpuBurst;
+                }
+                limits.cpu_burst = burst;
+            }
+
+            if (cpu.idle) |idle| {
+                if (idle != 0 and idle != 1) return error.InvalidCpuIdle;
+                limits.cpu_idle = @intCast(idle);
+            }
+
+            if (cpu.cpus) |cpus| {
+                try resource.validateSet(cpus);
+                limits.cpus = cpus;
+            }
+
+            if (cpu.mems) |mems| {
+                try resource.validateSet(mems);
+                limits.mems = mems;
+            }
         }
 
         // Memory controller
@@ -407,7 +435,19 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
     try std.testing.expectEqual(50000, limits.cpu_quota.?);
     try std.testing.expectEqual(1048576, limits.memory_max.?);
     try std.testing.expectEqual(32, limits.pids_max.?);
-    cfg.parsed.value.linux.?.resources.?.cpu.?.period = 999;
+    try std.testing.expectEqual(39, limits.cpu_weight.?);
+    try std.testing.expectEqual(5000, limits.cpu_burst.?);
+    try std.testing.expectEqual(0, limits.cpu_idle.?);
+    try std.testing.expectEqualStrings("0-2,4", limits.cpus.?);
+    try std.testing.expectEqualStrings("0", limits.mems.?);
+    const cpu = &cfg.parsed.value.linux.?.resources.?.cpu.?;
+    cpu.burst = 50001;
+    try std.testing.expectError(error.InvalidCpuBurst, cfg.cgroupLimits());
+    cpu.burst = null;
+    cpu.idle = -1;
+    try std.testing.expectError(error.InvalidCpuIdle, cfg.cgroupLimits());
+    cpu.idle = 1;
+    cpu.period = 999;
     try std.testing.expectError(error.InvalidCpuPeriod, cfg.cgroupLimits());
 }
 

@@ -543,6 +543,11 @@ fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void 
             var extra = cpu;
             extra.quota = null;
             extra.period = null;
+            extra.shares = null;
+            extra.idle = null;
+            extra.burst = null;
+            extra.cpus = null;
+            extra.mems = null;
 
             if (!std.meta.eql(extra, @as(@TypeOf(cpu), .{})) or (cpu.period != null and cpu.quota == null))
                 return error.UnsupportedCpuLimit;
@@ -769,6 +774,8 @@ fn launchLocked(
         cgroup.enableParentControllers(config.cgroup_parent) catch |err|
             return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
 
+        if (limits.needsCpuset()) try cgroup.enableCpuset(config.cgroup_parent);
+
         cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
             return reported("cgroup creation", err, error.CgroupCreationFailed);
         const cg = &cg_opt.?;
@@ -930,7 +937,7 @@ fn launchLocked(
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
-                        limits.cpu_quota != null or limits.memory_max != null or limits.pids_max != null) return err;
+                        limits.hasLimits()) return err;
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -1360,7 +1367,9 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     cfg.cgroup_manager = .none;
     try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
     cfg.cgroup_manager = .systemd;
-    linux.resources.?.cpu.?.shares = 100;
+    linux.resources.?.cpu = .{ .shares = 100, .burst = 0, .idle = 1, .cpus = "0", .mems = "0" };
+    _ = try validateConfig(cfg, .foreground);
+    linux.resources.?.cpu.?.realtimeRuntime = 100;
     try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
     linux.resources.?.cpu = null;
     linux.resources.?.memory.?.swap = 100;
