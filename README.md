@@ -102,7 +102,7 @@ COMMANDS:
 | Mounts                | Mount files and directory to container          | ✅    |
 | Namespaces            | Isolation of various resources                  | ✅    |
 | Cgroups v2            | Improved version of v1                          | ✅    |
-| Systemd cgroup driver | Setting up a cgroup using systemd               |       |
+| Systemd cgroup driver | Setting up a cgroup using systemd               | ✅    |
 | User namespaces       |                                                 | ✅    |
 | UID/GID mapping       |                                                 | ✅    |
 | Namespace join        | Joining existing namespaces during creatio      |       |
