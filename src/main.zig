@@ -13,7 +13,7 @@ const pause = @import("cli/pause.zig");
 const ps = @import("cli/ps.zig");
 const spec = @import("cli/spec.zig");
 
-const VERSION: []const u8 = "0.1.0-dev";
+const VERSION: []const u8 = "0.2.0-dev";
 
 const SubCommands = enum {
     help,
