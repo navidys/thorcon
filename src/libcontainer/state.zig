@@ -71,14 +71,18 @@ pub const Record = struct {
 
     pub fn validate(self: *const Record) !void {
         try validateId(self.id);
+
         if (!validAbsolutePath(self.bundle))
             return error.InvalidBundlePath;
+
         if (self.cgroup_path) |path| {
             if (!validAbsolutePath(path))
                 return error.InvalidCgroupPath;
         }
+
         if (self.ociVersion.len == 0)
             return error.InvalidState;
+
         if (self.created_at) |timestamp| {
             if (!validCreatedAt(timestamp))
                 return error.InvalidCreatedAt;
@@ -94,6 +98,7 @@ pub const Record = struct {
                     return error.InvalidState;
             },
         }
+
         if (self.status != .stopped and self.exit_code != null)
             return error.InvalidState;
     }
@@ -102,10 +107,12 @@ pub const Record = struct {
     pub fn markCreated(self: *Record, pid: c_int) !void {
         if (self.status != .creating)
             return error.InvalidTransition;
+
         if (pid <= 0) return error.InvalidPid;
 
         const identity = (try readProcIdentity(@intCast(pid))) orelse
             return error.ProcessNotFound;
+
         if (!identity.alive()) return error.ProcessNotFound;
 
         self.pid = @intCast(pid);
@@ -118,6 +125,7 @@ pub const Record = struct {
     pub fn markRunning(self: *Record) !void {
         if (self.status != .created)
             return error.InvalidTransition;
+
         if (try self.refresh()) return;
         self.status = .running;
     }
@@ -136,6 +144,7 @@ pub const Record = struct {
     // Permission/read errors are propagated rather than treated as death.
     pub fn refresh(self: *Record) !bool {
         try self.validate();
+
         if (self.status != .created and self.status != .running and self.status != .paused)
             return false;
 
@@ -192,6 +201,7 @@ pub const StateDir = struct {
 
         if (c.mkdirat(root_fd, id_z.ptr, 0o700) != 0) {
             const err = std.c._errno().*;
+
             if (err == c.EEXIST) return error.ContainerAlreadyExists;
             return fail("mkdirat state", err, error.CreateStateFailed);
         }
@@ -226,8 +236,10 @@ pub const StateDir = struct {
         errdefer allocator.free(path_z);
 
         const fd = c.openat(root_fd, id_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
         if (fd < 0) {
             const err = std.c._errno().*;
+
             if (err == c.ENOENT) return error.ContainerNotFound;
             return fail("open state directory", err, error.OpenStateFailed);
         }
@@ -264,6 +276,7 @@ pub const StateDir = struct {
     // Atomic replacement, with per-container lock already held.
     pub fn save(self: *const StateDir, record: *const Record) !void {
         try record.validate();
+
         if (!std.mem.eql(u8, self.id, record.id))
             return error.StateIdMismatch;
 
@@ -273,15 +286,18 @@ pub const StateDir = struct {
             .{ .whitespace = .indent_2 },
         );
         defer self.allocator.free(bytes);
+
         if (bytes.len > max_state_bytes) return error.StateTooLarge;
 
         // Remove a temporary file left by an interrupted writer.
         if (c.unlinkat(self.fd, "state.json.tmp", 0) != 0) {
             const err = std.c._errno().*;
+
             if (err != c.ENOENT)
                 return fail("unlink state temp", err, error.WriteStateFailed);
         }
         const fd = c.openat(self.fd, "state.json.tmp", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+
         if (fd < 0)
             return fail("open state temp", std.c._errno().*, error.WriteStateFailed);
         defer _ = c.close(fd);
@@ -305,16 +321,20 @@ pub const StateDir = struct {
     // returning, so allocate all parsed strings independently.
     pub fn load(self: *const StateDir) !std.json.Parsed(Record) {
         const fd = c.openat(self.fd, "state.json", c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+
         if (fd < 0) {
             const err = std.c._errno().*;
+
             if (err == c.ENOENT) return error.StateNotReady;
             return fail("open state.json", err, error.ReadStateFailed);
         }
         defer _ = c.close(fd);
         var info: c.struct_stat = undefined;
+
         if (c.fstat(fd, &info) != 0)
             return fail("fstat state.json", std.c._errno().*, error.ReadStateFailed);
         const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
+
         if (kind != @as(c.mode_t, @intCast(c.S_IFREG)) or
             info.st_uid != c.geteuid() or (info.st_mode & 0o077) != 0)
             return error.InvalidStateFile;
@@ -322,6 +342,7 @@ pub const StateDir = struct {
         const buffer = try self.allocator.alloc(u8, max_state_bytes + 1);
         defer self.allocator.free(buffer);
         const bytes = try readInto(fd, buffer);
+
         if (bytes.len > max_state_bytes) return error.StateTooLarge;
 
         const parsed = try std.json.parseFromSlice(
@@ -332,6 +353,7 @@ pub const StateDir = struct {
         );
         errdefer parsed.deinit();
         try parsed.value.validate();
+
         if (!std.mem.eql(u8, parsed.value.id, self.id))
             return error.StateIdMismatch;
         return parsed;
@@ -340,6 +362,7 @@ pub const StateDir = struct {
     pub fn loadFresh(self: *const StateDir) !std.json.Parsed(Record) {
         var parsed = try self.load();
         errdefer parsed.deinit();
+
         if (try parsed.value.refresh())
             try self.save(&parsed.value);
         return parsed;
@@ -351,18 +374,22 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
         return error.InvalidStateRoot;
     // Root and its ancestors are trusted runtime configuration.
     const clean_root = std.mem.trimEnd(u8, root, "/");
+
     if (clean_root.len == 0) return error.InvalidStateRoot;
     const root_z = try allocator.dupeZ(u8, clean_root);
     defer allocator.free(root_z);
 
     if (create and c.mkdir(root_z.ptr, 0o700) != 0) {
         const err = std.c._errno().*;
+
         if (err != c.EEXIST)
             return fail("mkdir state root", err, error.CreateStateFailed);
     }
     const fd = c.open(root_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
     if (fd < 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT) return error.ContainerNotFound;
         return fail("open state root", err, error.OpenStateFailed);
     }
@@ -373,8 +400,10 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
 
 fn checkPrivateDir(fd: c_int) !void {
     var info: c.struct_stat = undefined;
+
     if (c.fstat(fd, &info) != 0)
         return fail("fstat state directory", std.c._errno().*, error.OpenStateFailed);
+
     if (info.st_uid != c.geteuid() or (info.st_mode & 0o077) != 0)
         return error.InsecureStateDirectory;
 }
@@ -382,6 +411,7 @@ fn checkPrivateDir(fd: c_int) !void {
 fn lockDir(fd: c_int) !void {
     while (c.flock(fd, c.LOCK_EX) != 0) {
         const err = std.c._errno().*;
+
         if (err != c.EINTR)
             return fail("flock state", err, error.LockStateFailed);
     }
@@ -391,6 +421,7 @@ pub fn validateId(id: []const u8) !void {
     if (id.len == 0 or id.len > 255 or
         std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, ".."))
         return error.InvalidContainerId;
+
     for (id) |ch| {
         if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
             return error.InvalidContainerId;
@@ -418,6 +449,7 @@ fn parseProcStat(bytes: []const u8) !ProcIdentity {
         return error.InvalidProcStat;
     var tokens = std.mem.tokenizeAny(u8, bytes[end_comm + 1 ..], " \t\r\n");
     const process_state = tokens.next() orelse return error.InvalidProcStat;
+
     if (process_state.len != 1) return error.InvalidProcStat;
 
     var field: usize = 4;
@@ -437,8 +469,10 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
     var path_buffer: [64]u8 = undefined;
     const path = try std.fmt.bufPrintZ(&path_buffer, "/proc/{d}/stat", .{pid});
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+
     if (fd < 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT or err == c.ESRCH) return null;
         return fail("open proc stat", err, error.ReadProcFailed);
     }
@@ -448,15 +482,19 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
     var offset: usize = 0;
     while (offset < buffer.len) {
         const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
+
         if (n < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR) continue;
             if (err == c.ENOENT or err == c.ESRCH) return null;
             return fail("read proc stat", err, error.ReadProcFailed);
         }
+
         if (n == 0) break;
         offset += @intCast(n);
     }
+
     if (offset == 0) return null;
     if (offset == buffer.len) return error.InvalidProcStat;
     return try parseProcStat(buffer[0..offset]);
@@ -466,11 +504,14 @@ fn readInto(fd: c_int, buffer: []u8) ![]u8 {
     var offset: usize = 0;
     while (offset < buffer.len) {
         const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
+
         if (n < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR) continue;
             return fail("read state", err, error.ReadStateFailed);
         }
+
         if (n == 0) break;
         offset += @intCast(n);
     }
@@ -481,11 +522,14 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const n = c.write(fd, bytes[offset..].ptr, bytes.len - offset);
+
         if (n < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR) continue;
             return fail("write state", err, error.WriteStateFailed);
         }
+
         if (n == 0) return error.WriteStateFailed;
         offset += @intCast(n);
     }
@@ -494,6 +538,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 fn syncFd(fd: c_int) !void {
     while (c.fsync(fd) != 0) {
         const err = std.c._errno().*;
+
         if (err != c.EINTR)
             return fail("fsync state", err, error.WriteStateFailed);
     }
@@ -501,11 +546,13 @@ fn syncFd(fd: c_int) !void {
 
 fn creationTimeNow() !i64 {
     var now: c.struct_timespec = undefined;
+
     if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0)
         return fail("clock_gettime(CLOCK_REALTIME)", std.c._errno().*, error.ClockFailed);
 
     const timestamp = std.math.cast(i64, now.tv_sec) orelse
         return error.InvalidCreatedAt;
+
     if (!validCreatedAt(timestamp))
         return error.InvalidCreatedAt;
     return timestamp;
@@ -520,14 +567,17 @@ fn validCreatedAt(timestamp: i64) bool {
 /// No memory allocation and no dependency on the container's timezone.
 pub fn formatCreatedAt(timestamp: ?i64, buffer: []u8) ![]const u8 {
     const value = timestamp orelse return "-";
+
     if (!validCreatedAt(value))
         return error.InvalidCreatedAt;
+
     if (buffer.len < created_at_buffer_size)
         return error.BufferTooSmall;
 
     const seconds = std.math.cast(c.time_t, value) orelse
         return error.InvalidCreatedAt;
     var calendar: c.struct_tm = undefined;
+
     if (c.gmtime_r(&seconds, &calendar) == null)
         return error.InvalidCreatedAt;
 
@@ -537,6 +587,7 @@ pub fn formatCreatedAt(timestamp: ?i64, buffer: []u8) ![]const u8 {
         "%Y-%m-%dT%H:%M:%SZ",
         &calendar,
     );
+
     if (n != created_at_display_width)
         return error.InvalidCreatedAt;
 
@@ -551,6 +602,7 @@ fn fail(operation: []const u8, err: c_int, result: anyerror) anyerror {
 // Run: zig test state.zig -lc
 test "ID validation" {
     try validateId("cnt01");
+
     for ([_][]const u8{ "", ".", "..", "../cnt01", "a/b", "a\x00b" }) |id| {
         try std.testing.expectError(error.InvalidContainerId, validateId(id));
     }

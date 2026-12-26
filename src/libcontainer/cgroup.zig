@@ -564,35 +564,48 @@ fn readFile(
 
 // Pin the verified directory for the entire operation, including rollback.
 pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, pid: u32) !c_int {
-    if (!std.mem.eql(u8, std.fs.path.basename(path), id)) return error.InvalidCgroupPath;
+    if (!std.mem.eql(u8, std.fs.path.basename(path), id))
+        return error.InvalidCgroupPath;
+
     const z = try a.dupeZ(u8, path);
+
     defer a.free(z);
+
     const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
     if (fd < 0) return error.OpenCgroupFailed;
     errdefer _ = c.close(fd);
+
     var fs: c.struct_statfs = undefined;
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270) return error.InvalidFilesystem;
+    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270)
+        return error.InvalidFilesystem;
 
     const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
     if (procs < 0) return error.OpenFailed;
+
     const stream = c.fdopen(procs, "r") orelse {
         _ = c.close(procs);
         return error.OpenFailed;
     };
     defer _ = c.fclose(stream);
+
     var line: [32]u8 = undefined;
     while (c.fgets(&line, line.len, stream) != null) {
         const member = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n"), 10);
         if (member == pid) return fd;
     }
+
     if (c.ferror(stream) != 0) return error.ReadFailed;
+
     return error.ContainerCgroupMismatch;
 }
 
 fn readAt(dir: c_int, name: [*:0]const u8, buf: []u8) ![]const u8 {
     const fd = c.openat(dir, name, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
     if (fd < 0) return error.OpenFailed;
     defer _ = c.close(fd);
+
     while (true) {
         const n = c.read(fd, buf.ptr, buf.len);
         if (n > 0) return buf[0..@intCast(n)];
@@ -604,16 +617,21 @@ fn readAt(dir: c_int, name: [*:0]const u8, buf: []u8) ![]const u8 {
 pub fn freezeRequested(dir: c_int) !bool {
     var buf: [8]u8 = undefined;
     const value = std.mem.trimEnd(u8, try readAt(dir, "cgroup.freeze", &buf), "\n");
+
     if (std.mem.eql(u8, value, "1")) return true;
     if (std.mem.eql(u8, value, "0")) return false;
+
     return error.InvalidEvents;
 }
 
 pub fn requestFreeze(dir: c_int, frozen: bool) !void {
     const fd = c.openat(dir, "cgroup.freeze", c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
     if (fd < 0) return error.OpenFailed;
     defer _ = c.close(fd);
+
     const byte: u8 = if (frozen) '1' else '0';
+
     while (c.write(fd, &byte, 1) != 1) {
         if (std.c._errno().* != c.EINTR) return error.WriteFailed;
     }
@@ -625,12 +643,15 @@ pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
         var buf: [512]u8 = undefined;
         const events = try readAt(dir, "cgroup.events", &buf);
         var lines = std.mem.tokenizeScalar(u8, events, '\n');
+
         const current = while (lines.next()) |line| {
             if (std.mem.eql(u8, line, "frozen 1")) break true;
             if (std.mem.eql(u8, line, "frozen 0")) break false;
         } else return error.InvalidEvents;
+
         if (current == frozen) return;
         if (remaining == 0) return error.FreezerTimeout;
+
         const delay: u32 = @min(remaining, 10);
         _ = c.usleep(delay * 1000);
         remaining -= delay;
@@ -642,16 +663,19 @@ test "freezer waits for kernel confirmation independently of requested state" {
     defer tmp.cleanup();
     const io = std.testing.io;
     const fd = tmp.dir.handle;
+
     try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.freeze", .data = "0\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.events", .data = "populated 1\nfrozen 0\n" });
     try requestFreeze(fd, true);
     try std.testing.expect(try freezeRequested(fd));
     try std.testing.expectError(error.FreezerTimeout, waitFrozen(fd, true, 1));
+
     try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.events", .data = "populated 1\nfrozen 1\n" });
     try waitFrozen(fd, true, 0);
     try requestFreeze(fd, false);
     try std.testing.expect(!try freezeRequested(fd));
     try std.testing.expectError(error.FreezerTimeout, waitFrozen(fd, false, 0));
+
     try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.events", .data = "populated 1\n" });
     try std.testing.expectError(error.InvalidEvents, waitFrozen(fd, false, 0));
 }
@@ -660,15 +684,19 @@ test "resource configuration writes control values and rejects invalid CPU limit
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
+
     const id = try a.dupeZ(u8, "demo");
     defer a.free(id);
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
+
     const names = [_][]const u8{ "cpu.max", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
     for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+
     try group.configure(.{ .cpu_quota = 50000, .memory_max = 4096, .memory_high = 2048, .memory_swap_max = 0, .pids_max = 12 });
     var buffer: [128]u8 = undefined;
     for (names, [_][]const u8{ "50000 100000", "4096", "2048", "0", "12" }) |name, expected| {

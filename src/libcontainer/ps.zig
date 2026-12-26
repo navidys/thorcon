@@ -21,6 +21,7 @@ pub fn collect(arena: std.mem.Allocator, io: Io, root: []const u8, id: []const u
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     const rec = &parsed.value;
+
     if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
 
     const proc = try Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true });
@@ -28,10 +29,12 @@ pub fn collect(arena: std.mem.Allocator, io: Io, root: []const u8, id: []const u
     var buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{d}/ns/pid", .{rec.pid});
     const ns = (try proc.statFile(io, path, .{})).inode;
+
     if (ns == (try proc.statFile(io, "self/ns/pid", .{})).inode)
         return error.NamespaceNotIsolated;
 
     const rows = try snapshot(arena, io, proc, ns);
+
     if (try rec.refresh()) return error.ContainerNotRunning;
     if (rows.len == 0 or rows[0].pid != 1 or rows[0].host_pid != rec.pid)
         return error.InvalidContainerInit;
@@ -49,6 +52,7 @@ fn snapshot(a: std.mem.Allocator, io: Io, proc: Io.Dir, ns: Io.File.INode) ![]Ro
             error.FileNotFound, error.AccessDenied => continue,
             else => return err,
         };
+
         if (row) |r| try rows.append(a, r);
     }
     std.mem.sort(Row, rows.items, {}, Row.lessThan);
@@ -58,6 +62,7 @@ fn snapshot(a: std.mem.Allocator, io: Io, proc: Io.Dir, ns: Io.File.INode) ![]Ro
 fn readRow(a: std.mem.Allocator, io: Io, proc: Io.Dir, name: []const u8, pid: u32, ns: Io.File.INode) !?Row {
     const dir = try proc.openDir(io, name, .{});
     defer dir.close(io);
+
     if ((try dir.statFile(io, "ns/pid", .{})).inode != ns) return null;
     const file = try dir.openFile(io, "status", .{});
     defer file.close(io);
@@ -84,12 +89,14 @@ fn parseStatus(a: std.mem.Allocator, host: u32, status: []const u8) !Row {
     var pid: u32 = 0;
     while (pids.next()) |value| pid = try std.fmt.parseInt(u32, value, 10);
     const st = try field(status, "State:");
+
     if (pid == 0 or st.len == 0 or !std.ascii.isAlphabetic(st[0])) return error.InvalidProcStatus;
     const command = try a.dupe(u8, try field(status, "Name:"));
     // Process names are user-controlled and may contain terminal escapes.
     for (command) |*ch| {
         if (ch.* < 32 or ch.* == 127) ch.* = '?';
     }
+
     if (!std.unicode.utf8ValidateSlice(command)) {
         for (command) |*ch| {
             if (ch.* >= 128) ch.* = '?';
@@ -116,6 +123,7 @@ test "live proc snapshot includes the current process only in its namespace" {
     defer proc.close(io);
     const ns = (try proc.statFile(io, "self/ns/pid", .{})).inode;
     const rows = try snapshot(arena.allocator(), io, proc, ns);
+
     for (rows) |row| {
         if (row.host_pid == std.os.linux.getpid()) break;
     } else return error.MissingSelf;

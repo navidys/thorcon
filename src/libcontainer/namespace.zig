@@ -152,12 +152,16 @@ fn namespaceFlags(config: NamespaceConfig) usize {
 
     if (config.new_uts)
         flags |= c.CLONE_NEWUTS;
+
     if (config.new_ipc)
         flags |= c.CLONE_NEWIPC;
+
     if (config.new_mount)
         flags |= c.CLONE_NEWNS;
+
     if (config.new_pid)
         flags |= c.CLONE_NEWPID;
+
     if (config.new_network)
         flags |= c.CLONE_NEWNET;
 
@@ -173,14 +177,17 @@ fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
     // still owns and can reap the paused init.
     const size = @sizeOf(c.pid_t);
     const mapping = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED | c.MAP_ANONYMOUS, -1, 0);
+
     if (mapping == c.MAP_FAILED) return error.IntermediateSetupFailed;
     defer _ = c.munmap(mapping, size);
     const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
 
     const intermediate = c.fork();
+
     if (intermediate < 0) return error.IntermediateSetupFailed;
     if (intermediate == 0) {
         const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
+
         if (pid != 0) c._exit(0);
         return 0;
     }
@@ -190,6 +197,7 @@ fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
         if (init_pid.* > 0) return init_pid.*;
         return error.IntermediateWaitFailed;
     }
+
     if (init_pid.* <= 0) return error.CloneFailed;
     return init_pid.*;
 }
@@ -229,6 +237,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError
     }
 
     const err = syscallErrno(result);
+
     if (err != 0) {
         std.log.err("namespace clone failed: errno={d}", .{err});
         return error.CloneFailed;
@@ -239,6 +248,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError
 
 fn syscallErrno(result: usize) c_int {
     const signed: isize = @bitCast(result);
+
     if (signed < 0 and signed >= -4095)
         return @intCast(-signed);
     return 0;
@@ -260,6 +270,7 @@ fn waitForParent(fd: c_int) NamespaceError!void {
 
         if (result < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR)
                 continue;
             std.log.err("namespace release read failed: errno={d}", .{err});
