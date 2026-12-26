@@ -29,6 +29,8 @@ pub const CgroupError = error{
     IoWeightUnsupported,
     AttachFailed,
     ControllerUnavailable,
+    DeviceFilterFailed,
+    DeviceFilterPermissionDenied,
     CgroupBusy,
     DestroyFailed,
     InvalidEvents,
@@ -50,6 +52,8 @@ pub const Manager = enum {
 };
 
 pub const ResourceConfig = struct {
+    device_rules: []const oci.LinuxDeviceCgroup = &.{},
+    unified: ?std.json.ArrayHashMap([]const u8) = null,
     cpu_weight: ?u64 = null,
     cpu_burst: ?u64 = null,
     cpu_idle: ?u1 = null,
@@ -91,7 +95,7 @@ pub const ResourceConfig = struct {
     }
 
     pub fn hasLimits(self: ResourceConfig) bool {
-        return self.needsCpu() or self.needsCpuset() or self.needsMemory() or
+        return self.device_rules.len != 0 or self.unified != null or self.needsCpu() or self.needsCpuset() or self.needsMemory() or
             self.pids_max != null or self.io_max != null or self.block_io != null or
             self.hugepages.len != 0 or self.rdma != null;
     }
@@ -221,6 +225,42 @@ pub const Cgroup = struct {
 
                 try self.writeControl("rdma.max", line.buffered());
             }
+        }
+
+        if (config.unified) |unified| {
+            var it = unified.map.iterator();
+
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const value = entry.value_ptr.*;
+                _ = resource.controller(key) catch return error.InvalidConfiguration;
+
+                if (resource.typedMemory(key)) continue;
+                if (std.mem.eql(u8, key, "cpuset.cpus")) {
+                    try self.writeSet("cpuset.cpus", value);
+                } else if (std.mem.eql(u8, key, "cpuset.mems")) {
+                    try self.writeSet("cpuset.mems", value);
+                } else {
+                    var lines = std.mem.tokenizeScalar(u8, value, '\n');
+
+                    if (lines.peek() == null) return error.InvalidConfiguration;
+
+                    while (lines.next()) |line| try self.writeControl(key, line);
+                }
+            }
+        }
+
+        if (config.device_rules.len != 0) {
+            const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
+            if (fd < 0) return error.OpenFailed;
+            defer _ = c.close(fd);
+            @import("devices.zig").attach(fd, config.device_rules) catch |err| {
+                std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
+
+                if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
+                return error.DeviceFilterFailed;
+            };
         }
     }
 
@@ -539,7 +579,7 @@ pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError
     if (!limits.hasLimits()) return;
     var buffer: [4096]u8 = undefined;
     const available = try readFile(parent, "cgroup.controllers", &buffer);
-    var command: [128]u8 = undefined;
+    var command: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&command);
     const controllers = .{
         .{ "cpu", limits.needsCpu() },
@@ -563,6 +603,30 @@ pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError
         }
     }
 
+    if (limits.unified) |unified| {
+        var it = unified.map.iterator();
+
+        while (it.next()) |entry| {
+            const name = resource.controller(entry.key_ptr.*) catch return error.InvalidConfiguration;
+
+            if (std.mem.eql(u8, name, "cgroup")) continue;
+            if (!containsController(available, name)) {
+                std.log.err("{s} controller unavailable under {s}", .{ name, parent });
+                return error.ControllerUnavailable;
+            }
+
+            var tokens = std.mem.tokenizeScalar(u8, writer.buffered(), ' ');
+            const enabled = while (tokens.next()) |token| {
+                if (std.mem.eql(u8, token[1..], name)) break true;
+            } else false;
+
+            if (enabled) continue;
+            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+            writer.print("+{s}", .{name}) catch return error.InvalidConfiguration;
+        }
+    }
+
+    if (writer.end == 0) return;
     try writeFile(parent, "cgroup.subtree_control", writer.buffered());
 }
 
@@ -630,7 +694,7 @@ fn writeFile(
 
     const fd = c.open(
         path.ptr,
-        c.O_WRONLY | c.O_CLOEXEC,
+        c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW,
     );
 
     if (fd < 0) {
@@ -962,4 +1026,42 @@ test "reject invalid I/O, hugepage and RDMA requests" {
     try std.testing.expectError(error.InvalidHugepageSize, resource.validatePageSize("../2MB"));
     try std.testing.expectError(error.InvalidRdmaDevice, resource.validateRdma("x hca_handle=2", .{ .hcaObjects = 1 }));
     try std.testing.expectError(error.InvalidRdmaLimit, resource.validateRdma("mlx5_0", .{}));
+}
+
+test "unified controllers are enabled once and cannot change membership or escape the leaf" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const id = try a.dupeZ(u8, "demo");
+    defer a.free(id);
+    var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+    var map: std.json.ArrayHashMap([]const u8) = .{};
+    defer map.map.deinit(a);
+    var limits: ResourceConfig = .{};
+
+    for ([_][]const u8{ "../pids.max", "cpu./x", "cpu.max\x00", "cgroup.procs", "cgroup.kill", "cgroup.subtree_control", "cpu +io.max" }) |key| {
+        try std.testing.expectError(error.UnsupportedUnifiedControl, resource.controller(key));
+    }
+
+    try map.map.put(a, "pids.max", "24");
+    try std.testing.expectError(error.ConflictingUnifiedControl, resource.applyUnified(&limits, .{ .unified = map, .pids = .{ .limit = 12 } }));
+    try map.map.put(a, "cgroup.max.depth", "2");
+    try map.map.put(a, "future.control", "7");
+    try map.map.put(a, "future.other", "9");
+    try resource.applyUnified(&limits, .{ .unified = map });
+    try std.testing.expect(limits.hasLimits());
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.controllers", .data = "pids future\n" });
+    const files = [_][]const u8{ "pids.max", "cgroup.max.depth", "future.control", "future.other", "cgroup.subtree_control" };
+
+    for (files) |file| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "" });
+
+    try enableControllers(path, limits);
+    try group.configure(limits);
+    var buf: [64]u8 = undefined;
+
+    for (files, [_][]const u8{ "24", "2", "7", "9", "+pids +future" }) |file, expected| {
+        try std.testing.expectEqualStrings(expected, try group.readControl(file, &buf));
+    }
 }

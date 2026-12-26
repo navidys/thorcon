@@ -87,7 +87,7 @@ fn parseBytes(value: []const u8) !u64 {
 }
 
 /// Translate OCI memory+swap totals into the separate cgroup v2 budgets.
-/// Only known memory controls are accepted from the unified map.
+/// Handle typed memory overrides here so combined budgets remain consistent.
 pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
     const memory = resources.memory orelse oci.LinuxMemory{};
 
@@ -138,7 +138,7 @@ pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
                 limits.memory_swap_unlimited = unlimited;
 
                 if (!unlimited) limits.memory_swap_max = try parseBytes(value);
-            } else return error.UnsupportedUnifiedControl;
+            } else _ = try controller(key);
         }
     }
 
@@ -252,5 +252,87 @@ pub fn applyDevices(limits: anytype, resources: oci.LinuxResources) !void {
         }
 
         if (rdma.map.count() != 0) limits.rdma = rdma;
+    }
+}
+
+pub fn typedMemory(key: []const u8) bool {
+    for ([_][]const u8{ "memory.min", "memory.low", "memory.high", "memory.max", "memory.swap.high", "memory.swap.max", "memory.oom.group" }) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
+// Permit controller files only. Never expose process migration, subtree
+// management, freezing or killing through a resource map.
+pub fn controller(key: []const u8) ![]const u8 {
+    const dot = std.mem.indexOfScalar(u8, key, '.') orelse return error.UnsupportedUnifiedControl;
+
+    if (dot == 0 or dot + 1 == key.len or key.len > 255 or std.mem.indexOf(u8, key, "..") != null)
+        return error.UnsupportedUnifiedControl;
+
+    for (key) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.' and ch != '-')
+            return error.UnsupportedUnifiedControl;
+    }
+
+    const name = key[0..dot];
+
+    if (std.mem.eql(u8, name, "cgroup") and !std.mem.eql(u8, key, "cgroup.max.depth") and
+        !std.mem.eql(u8, key, "cgroup.max.descendants")) return error.UnsupportedUnifiedControl;
+    return name;
+}
+
+pub fn applyUnified(limits: anytype, resources: oci.LinuxResources) !void {
+    const rules = resources.devices orelse &.{};
+    try @import("devices.zig").validate(rules);
+    limits.device_rules = rules;
+    const unified = resources.unified orelse return;
+    var it = unified.map.iterator();
+
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        const name = try controller(key);
+
+        if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null)
+            return error.InvalidUnifiedValue;
+
+        if (typedMemory(key)) continue;
+        const eq = std.mem.eql;
+        const cpu = resources.cpu orelse oci.LinuxCpu{};
+
+        if ((eq(u8, key, "cpu.max") and (cpu.quota != null or cpu.period != null)) or
+            (eq(u8, key, "cpu.max.burst") and cpu.burst != null) or
+            (eq(u8, key, "cpu.idle") and cpu.idle != null) or
+            ((eq(u8, key, "cpu.weight") or eq(u8, key, "cpu.weight.nice")) and cpu.shares != null) or
+            (eq(u8, key, "cpuset.cpus") and cpu.cpus != null) or
+            (eq(u8, key, "cpuset.mems") and cpu.mems != null) or
+            (eq(u8, key, "pids.max") and resources.pids != null) or
+            (eq(u8, key, "rdma.max") and limits.rdma != null))
+            return error.ConflictingUnifiedControl;
+
+        if (limits.block_io) |io| {
+            if ((eq(u8, key, "io.weight") or eq(u8, key, "io.bfq.weight")) and
+                (io.weight != null or io.weightDevice != null)) return error.ConflictingUnifiedControl;
+
+            if (eq(u8, key, "io.max")) {
+                inline for (throttles) |field| {
+                    if (@field(io, field[0]) != null) return error.ConflictingUnifiedControl;
+                }
+            }
+        }
+
+        if (eq(u8, name, "hugetlb")) {
+            var parts = std.mem.splitScalar(u8, key, '.');
+            _ = parts.next();
+            const size = parts.next().?;
+
+            for (limits.hugepages) |page| {
+                if (eq(u8, size, page.pageSize)) return error.ConflictingUnifiedControl;
+            }
+        }
+
+        if (eq(u8, key, "cpuset.cpus") or eq(u8, key, "cpuset.mems")) try validateSet(value);
+        limits.unified = unified;
     }
 }

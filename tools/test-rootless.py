@@ -118,7 +118,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             "memory": {"limit": 67108864, "reservation": 16777216,
                        "swap": 100663296, "checkBeforeUpdate": True},
             "unified": {"memory.min": "4096", "memory.high": "50331648",
-                        "memory.swap.high": "25165824", "memory.oom.group": "1"},
+                        "memory.swap.high": "25165824", "memory.oom.group": "1",
+                        "cgroup.max.depth": "2", "cpu.uclamp.max": "75.00"},
             "pids": {"limit": 32},
             "blockIO": {"weight": 100},
         }
@@ -141,7 +142,9 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
             assert result.returncode and expected in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
-        for single in ({"blockIO": {"weight": 100}},
+        for single in ({"unified": {"pids.max": "12"}},
+                       {"devices": [{"allow": False, "type": "b", "access": "rwm"}]},
+                       {"blockIO": {"weight": 100}},
                        {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]},
                        {"rdma": {"mlx5_0": {"hcaHandles": 2}}},
                        {"cpu": {"shares": 1024}}, {"memory": {"reservation": 4096}},
@@ -275,7 +278,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                                     ("memory.max", "67108864"), ("memory.low", "16777216"),
                                     ("memory.min", "4096"), ("memory.high", "50331648"),
                                     ("memory.swap.max", "33554432"), ("memory.swap.high", "25165824"),
-                                    ("memory.oom.group", "1"), ("pids.max", "32")]:
+                                    ("memory.oom.group", "1"), ("pids.max", "32"),
+                                    ("cgroup.max.depth", "2"), ("cpu.uclamp.max", "75.00")]:
                     assert (leaf / name).read_text().strip() == value
         else:
             assert active == "none" and not saved.get("cgroup_path")
@@ -319,6 +323,19 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 break
             time.sleep(0.02)
         assert not leaf.parent.exists()
+        if manager == "systemd":
+            # A user manager can delegate cgroups without granting BPF privileges.
+            spec["linux"]["resources"] = {
+                "devices": [{"allow": False, "type": "c", "major": 1, "minor": 5, "access": "w"}]
+            }
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+                                    env=env, capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                assert "DeviceFilterPermissionDenied" in result.stderr, result.stderr
+                assert not (bundle / "thorcon/demo").exists()
+            else:
+                cleanup()
         for controller, resources in [
             ("cpuset", {"cpu": {"cpus": "0", "mems": "0"}}),
             ("hugetlb", {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]}),

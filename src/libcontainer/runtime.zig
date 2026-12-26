@@ -556,6 +556,8 @@ fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void 
         var limits: cgroup.ResourceConfig = .{};
         try @import("resources.zig").applyMemory(&limits, resources);
         try @import("resources.zig").applyDevices(&limits, resources);
+        try @import("resources.zig").applyUnified(&limits, resources);
+        remaining.devices = null;
         remaining.blockIO = null;
         remaining.hugepageLimits = null;
         remaining.rdma = null;
@@ -1356,7 +1358,7 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
     linux.resources = .{ .devices = &devices };
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    _ = try validateConfig(cfg, .foreground);
     linux.resources = .{
         .cpu = .{ .quota = 50000, .period = 100000 },
         .memory = .{ .limit = 67108864 },
