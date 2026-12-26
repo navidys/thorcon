@@ -23,6 +23,7 @@ pub const RootfsError = error{
     MkdirFailed,
     ChdirFailed,
     PivotRootFailed,
+    ChrootFailed,
     RemoveFailed,
     DeviceCreationFailed,
     SymlinkFailed,
@@ -37,6 +38,7 @@ pub const MountConfig = struct {
     data: ?[*:0]const u8 = null,
     recursive: bool = false,
     tree: c_int = -1,
+    default_devpts: bool = false,
 };
 
 const Mount = @import("ocispec").runtime.Mount;
@@ -46,7 +48,7 @@ const defaults = [_]MountConfig{
     .{ .source = "sysfs", .target = "/sys", .filesystem = "sysfs", .flags = restricted | c.MS_RDONLY },
     .{ .source = "cgroup2", .target = "/sys/fs/cgroup", .filesystem = "cgroup2", .flags = restricted | c.MS_RDONLY },
     .{ .source = "tmpfs", .target = "/dev", .filesystem = "tmpfs", .flags = c.MS_NOSUID | c.MS_NOEXEC, .data = "mode=0755,size=65536k" },
-    .{ .source = "devpts", .target = "/dev/pts", .filesystem = "devpts", .flags = c.MS_NOSUID | c.MS_NOEXEC, .data = "newinstance,ptmxmode=0666,mode=0620,gid=5" },
+    .{ .source = "devpts", .target = "/dev/pts", .filesystem = "devpts", .flags = c.MS_NOSUID | c.MS_NOEXEC, .default_devpts = true },
     .{ .source = "shm", .target = "/dev/shm", .filesystem = "tmpfs", .flags = restricted, .data = "mode=1777,size=65536k" },
     .{ .source = "mqueue", .target = "/dev/mqueue", .filesystem = "mqueue", .flags = restricted },
     .{ .source = "tmpfs", .target = "/run", .filesystem = "tmpfs", .flags = c.MS_NOSUID | c.MS_NODEV, .data = "mode=0755,size=65536k" },
@@ -64,6 +66,7 @@ fn validString(s: []const u8) bool {
 
 pub fn validateTarget(path: []const u8) !void {
     if (!validString(path) or path[0] != '/' or path.len >= 4096) return error.InvalidMountPoint;
+    if (eq(path, "/.oldroot") or std.mem.startsWith(u8, path, "/.oldroot/")) return error.InvalidMountPoint;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
     while (parts.next()) |part| {
         if (part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidMountPoint;
@@ -179,7 +182,7 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
     return result;
 }
 
-// Clone host bind sources before pivot_root. Detached mount descriptors
+// Clone host bind sources before switching roots. Detached mount descriptors
 // remain usable after the old root has been unmounted.
 pub fn cloneBind(m: *MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
@@ -252,11 +255,23 @@ fn applyMount(m: MountConfig) !void {
     }
 }
 
+pub const SetupOptions = struct {
+    readonly: bool,
+    rootless: bool,
+    no_pivot: bool = false,
+};
+
 pub fn setup(
     rootfs_path: [*:0]const u8,
     mounts: []MountConfig,
     readonly: bool,
+    rootless: bool,
 ) !void {
+    return setupWithOptions(rootfs_path, mounts, .{ .readonly = readonly, .rootless = rootless });
+}
+
+pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, options: SetupOptions) !void {
+    const rootless = options.rootless;
     std.log.debug(
         "setup rootfs: {s}",
         .{rootfs_path},
@@ -274,8 +289,24 @@ pub fn setup(
     };
 
     for (mounts) |*m| {
+        if (m.default_devpts) {
+            m.data = if (rootless) "newinstance,ptmxmode=0666,mode=0620" else "newinstance,ptmxmode=0666,mode=0620,gid=5";
+        }
         if (m.filesystem == null) try cloneBind(m);
     }
+
+    // Pin host devices before switching roots. User namespaces cannot mknod.
+    var device_mounts = [_]MountConfig{.{ .target = "" }} ** devices.len;
+    defer for (device_mounts) |m| {
+        if (m.tree >= 0) _ = c.close(m.tree);
+    };
+    if (rootless) for (mounts) |mount| {
+        if (!eq(std.mem.span(mount.target), "/dev")) continue;
+        for (devices, &device_mounts) |device, *m| {
+            m.* = .{ .source = device.path, .target = device.path };
+            try cloneBind(m);
+        }
+    };
 
     // 2. Make rootfs a mount point.
     try mountFilesystem(.{
@@ -287,29 +318,29 @@ pub fn setup(
     // 3. Enter the new root filesystem.
     try changeDirectory(rootfs_path);
 
-    // 4. Prepare the old-root directory.
-    try makeDirectory(".oldroot", 0o700);
+    if (options.no_pivot) {
+        // Move the private bind mount over / before changing the process
+        // root. Both "." and the new root refer to the same mount.
+        try mountFilesystem(.{ .source = ".", .target = "/", .flags = c.MS_MOVE });
 
-    // 5. Switch to the container root filesystem.
-    if (pivot_root(".", ".oldroot") != 0) {
-        logErrno("pivot_root", rootfs_path);
-        return error.PivotRootFailed;
+        if (c.chroot(".") != 0) {
+            logErrno("chroot", rootfs_path);
+            return error.ChrootFailed;
+        }
+    } else {
+        try makeDirectory(".oldroot", 0o700);
+
+        if (pivot_root(".", ".oldroot") != 0) {
+            logErrno("pivot_root", rootfs_path);
+            return error.PivotRootFailed;
+        }
     }
 
-    // 6. Change working directory to the new root.
+    // chroot does not change the working directory.
     try changeDirectory("/");
 
-    // 7. Detach the old host root filesystem.
-    if (c.umount2("/.oldroot", c.MNT_DETACH) != 0) {
-        logErrno("umount2", "/.oldroot");
-        return error.UnmountFailed;
-    }
-
-    // 8. Remove the old-root directory.
-    if (c.rmdir("/.oldroot") != 0) {
-        logErrno("rmdir", "/.oldroot");
-        return error.RemoveFailed;
-    }
+    // User namespaces require visible procfs and sysfs mounts during setup.
+    if (!options.no_pivot and !rootless) try detachOldRoot();
 
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
@@ -323,13 +354,28 @@ pub fn setup(
         try applyMount(m);
 
         if (eq(std.mem.span(m.target), "/dev")) {
-            try createDevices();
+            if (rootless) {
+                for (device_mounts) |device| try applyMount(device);
+            } else try createDevices();
             try createDeviceLinks();
         }
     }
 
-    if (readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
+    if (!options.no_pivot and rootless) try detachOldRoot();
+    if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
+}
+
+fn detachOldRoot() !void {
+    if (c.umount2("/.oldroot", c.MNT_DETACH) != 0) {
+        logErrno("umount2", "/.oldroot");
+        return error.UnmountFailed;
+    }
+
+    if (c.rmdir("/.oldroot") != 0) {
+        logErrno("rmdir", "/.oldroot");
+        return error.RemoveFailed;
+    }
 }
 
 fn makeDirectory(
@@ -435,40 +481,40 @@ const Device = struct {
     mode: c.mode_t = 0o666,
 };
 
-fn createDevices() RootfsError!void {
-    const devices = [_]Device{
-        .{
-            .path = "/dev/null",
-            .major = 1,
-            .minor = 3,
-        },
-        .{
-            .path = "/dev/zero",
-            .major = 1,
-            .minor = 5,
-        },
-        .{
-            .path = "/dev/full",
-            .major = 1,
-            .minor = 7,
-        },
-        .{
-            .path = "/dev/random",
-            .major = 1,
-            .minor = 8,
-        },
-        .{
-            .path = "/dev/urandom",
-            .major = 1,
-            .minor = 9,
-        },
-        .{
-            .path = "/dev/tty",
-            .major = 5,
-            .minor = 0,
-        },
-    };
+const devices = [_]Device{
+    .{
+        .path = "/dev/null",
+        .major = 1,
+        .minor = 3,
+    },
+    .{
+        .path = "/dev/zero",
+        .major = 1,
+        .minor = 5,
+    },
+    .{
+        .path = "/dev/full",
+        .major = 1,
+        .minor = 7,
+    },
+    .{
+        .path = "/dev/random",
+        .major = 1,
+        .minor = 8,
+    },
+    .{
+        .path = "/dev/urandom",
+        .major = 1,
+        .minor = 9,
+    },
+    .{
+        .path = "/dev/tty",
+        .major = 5,
+        .minor = 0,
+    },
+};
 
+fn createDevices() RootfsError!void {
     for (devices) |device| {
         try createDevice(device);
     }

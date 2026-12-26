@@ -7,12 +7,16 @@ const terminal = @import("terminal.zig");
 
 const c = @cImport({
     @cInclude("unistd.h");
+    @cInclude("sys/prctl.h");
 });
 
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
     readonly: bool,
+    rootless: bool = false,
+    no_pivot: bool = false,
+    groups_locked: bool = false,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
 
@@ -29,8 +33,12 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // 1. Pivot and apply the ordered OCI mount list.
-    try rootfs.setup(config.rootfs_path, config.mounts, config.readonly);
+    // 1. Switch roots and apply the ordered OCI mount list.
+    try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
+        .readonly = config.readonly,
+        .rootless = config.rootless,
+        .no_pivot = config.no_pivot,
+    });
 
     // 2. Allocate PTY, bind its slave to /dev/console, establish
     //    the controlling terminal and pass the master to the host.
@@ -42,7 +50,11 @@ pub fn prepare(config: InitConfig) !void {
     // TODO: apply rlimits and prepare capabilities.
 
     // 3. Switch to the OCI process credentials.
-    try credentials.apply(config.credentials);
+    if (config.rootless) {
+        if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
+            return error.NoNewPrivilegesFailed;
+    }
+    try credentials.applyMapped(config.credentials, config.groups_locked);
 
     // 4. Set cwd under the requested credentials, reset signals,
     //    and protect all internal descriptors with CLOEXEC.

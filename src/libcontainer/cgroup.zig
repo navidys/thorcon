@@ -30,6 +30,21 @@ pub const CgroupError = error{
     InvalidEvents,
 };
 
+pub const Manager = enum {
+    auto,
+    cgroupfs,
+    systemd,
+    none,
+
+    pub fn select(self: Manager, rootless: bool) !Manager {
+        return switch (self) {
+            .auto => if (rootless) .systemd else .cgroupfs,
+            .cgroupfs => if (rootless) error.InvalidCgroupManager else .cgroupfs,
+            .systemd, .none => if (rootless) self else error.InvalidCgroupManager,
+        };
+    }
+};
+
 pub const ResourceConfig = struct {
     cpu_quota: ?u64 = null,
     cpu_period: u64 = 100_000,
@@ -206,6 +221,8 @@ pub const Cgroup = struct {
         if (rc != 0) {
             const err = std.c._errno().*;
 
+            // systemd may already have collected the empty scope.
+            if (err == c.ENOENT) return;
             std.log.err(
                 "unlinkat({s}) failed: errno={d}",
                 .{ self.path, err },
@@ -397,6 +414,23 @@ pub fn enableParentControllers(
         "cgroup.subtree_control",
         "+cpu +memory +pids +io",
     );
+}
+
+// The caller has moved init out of the delegated scope root, so the
+// cgroup v2 no-internal-process rule now allows enabling controllers.
+pub fn enableDelegated(parent: []const u8, limits: ResourceConfig) !void {
+    if (limits.cpu_quota != null) try writeFile(parent, "cgroup.subtree_control", "+cpu");
+    if (limits.memory_max != null) try writeFile(parent, "cgroup.subtree_control", "+memory");
+    if (limits.pids_max != null) try writeFile(parent, "cgroup.subtree_control", "+pids");
+}
+
+test "manager selection preserves rootful ownership and rootless isolation" {
+    try std.testing.expectEqual(Manager.cgroupfs, try Manager.auto.select(false));
+    try std.testing.expectEqual(Manager.systemd, try Manager.auto.select(true));
+    try std.testing.expectEqual(Manager.none, try Manager.none.select(true));
+    try std.testing.expectError(error.InvalidCgroupManager, Manager.cgroupfs.select(true));
+    try std.testing.expectError(error.InvalidCgroupManager, Manager.none.select(false));
+    try std.testing.expectError(error.InvalidCgroupManager, Manager.systemd.select(false));
 }
 
 // Check controller availability.

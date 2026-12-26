@@ -1,14 +1,17 @@
-// Thorcon: Linux namespace creation for the rootful OCI runtime.
+// Thorcon: Linux namespace creation for the OCI runtime.
 //
 // Caller must be single-threaded when createPaused() is called. The raw
 // clone syscalls have fork-like semantics but do not run libc's atfork hooks.
 const std = @import("std");
+const idmap = @import("idmap.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("sched.h");
+    @cInclude("fcntl.h");
+    @cInclude("sys/socket.h");
     @cInclude("sys/mman.h");
     @cInclude("sys/wait.h");
     @cInclude("unistd.h");
@@ -17,7 +20,56 @@ const c = @cImport({
     @cInclude("errno.h");
 });
 
+pub const TimeNamespace = struct {
+    const Offset = struct {
+        secs: i64,
+        nanosecs: u32,
+    };
+
+    monotonic: ?Offset = null,
+    boottime: ?Offset = null,
+
+    pub fn parse(offsets: ?std.json.ArrayHashMap(@import("ocispec").runtime.LinuxTimeOffsets)) !TimeNamespace {
+        var result = TimeNamespace{};
+        const values = offsets orelse return result;
+        var it = values.map.iterator();
+
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const value = entry.value_ptr.*;
+            const nanos = value.nanosecs orelse 0;
+            if (nanos < 0 or nanos >= std.time.ns_per_s) return error.InvalidTimeOffset;
+
+            const offset = Offset{ .secs = value.secs orelse 0, .nanosecs = @intCast(nanos) };
+            if (std.mem.eql(u8, name, "monotonic")) {
+                result.monotonic = offset;
+            } else if (std.mem.eql(u8, name, "boottime")) {
+                result.boottime = offset;
+            } else return error.UnsupportedTimeClock;
+        }
+        return result;
+    }
+
+    // unshare changes time_for_children only. Offsets become immutable
+    // when the first child enters the namespace.
+    fn prepare(self: TimeNamespace) !void {
+        if (c.unshare(c.CLONE_NEWTIME) != 0) return error.TimeNamespaceFailed;
+
+        var buf: [80]u8 = undefined;
+        inline for (.{ "monotonic", "boottime" }) |clock| {
+            if (@field(self, clock)) |offset| {
+                const line = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ clock, offset.secs, offset.nanosecs });
+                try writeProcFile("/proc/self/timens_offsets", line);
+            }
+        }
+    }
+};
+
 pub const NamespaceConfig = struct {
+    time: ?TimeNamespace = null,
+    new_user: bool = false,
+    uid_map: []const idmap.Entry = &.{},
+    gid_map: []const idmap.Entry = &.{},
     new_uts: bool = true,
     new_ipc: bool = true,
     new_mount: bool = true,
@@ -39,6 +91,7 @@ pub const SpawnResult = union(enum) {
 pub const NamespaceError = error{
     CloneFailed,
     IntermediateSetupFailed,
+    TimeNamespaceSetupFailed,
     IntermediateWaitFailed,
     InvalidUTSConfiguration,
     InvalidSynchronizationDescriptors,
@@ -95,7 +148,7 @@ pub fn createPaused(
         return error.InvalidSynchronizationDescriptors;
     }
 
-    const pid = try spawnViaIntermediate(namespaceFlags(config));
+    const pid = try spawnViaIntermediate(namespaceFlags(config), config);
 
     if (pid != 0) {
         _ = c.close(ready_read_fd);
@@ -107,7 +160,7 @@ pub fn createPaused(
     _ = c.close(ready_write_fd);
     waitForParent(ready_read_fd) catch |err| childFailure(err);
 
-    // The parent has now moved us into the target container cgroup.
+    // The parent has completed any requested cgroup attachment.
     // Creating the namespace before attachment would select the wrong
     // cgroup root.
     setupCgroupNamespace(config) catch |err| childFailure(err);
@@ -168,10 +221,51 @@ fn namespaceFlags(config: NamespaceConfig) usize {
     return flags;
 }
 
-// Keep the runtime in its host namespaces. The intermediate can enter a
-// user namespace and synchronize ID mappings here in a future rootless
-// launch. It must stay in the host PID namespace to report a host PID.
-fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
+fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
+    const fd = c.open(path, c.O_WRONLY | c.O_CLOEXEC);
+    if (fd < 0) return error.OpenProcFileFailed;
+    defer _ = c.close(fd);
+
+    if (c.write(fd, value.ptr, value.len) != value.len) return error.WriteProcFileFailed;
+}
+
+fn signalMapping(fd: c_int) !void {
+    const token: u8 = 1;
+    if (c.send(fd, &token, 1, c.MSG_NOSIGNAL) != 1) return error.MappingSyncFailed;
+}
+
+fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
+    const uid = c.geteuid();
+    const gid = c.getegid();
+
+    if (c.unshare(c.CLONE_NEWUSER) != 0) return error.UserNamespaceFailed;
+
+    var buf: [64]u8 = undefined;
+    if (config.uid_map.len <= 1)
+        try writeProcFile("/proc/self/uid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{uid}));
+    if (config.gid_map.len <= 1) {
+        try writeProcFile("/proc/self/setgroups", "deny");
+        try writeProcFile("/proc/self/gid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{gid}));
+    }
+
+    if (fd >= 0) {
+        try signalMapping(fd);
+        try waitForParent(fd);
+    }
+}
+
+fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
+    defer _ = c.close(fd);
+    var token: u8 = 0;
+    if (c.read(fd, &token, 1) != 1 or token != 1) return error.MappingSyncFailed;
+
+    if (config.uid_map.len > 1) try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
+    if (config.gid_map.len > 1) try idmap.install("/usr/bin/newgidmap", pid, config.gid_map);
+    try signalMapping(fd);
+}
+
+// Keep the intermediate in the host PID namespace to publish a host PID.
+fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.pid_t {
     // Have the kernel publish init's PID directly into shared memory.
     // Even if the intermediate dies immediately after clone, the runtime
     // still owns and can reap the paused init.
@@ -182,14 +276,44 @@ fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
     defer _ = c.munmap(mapping, size);
     const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
 
+    var channel = [2]c_int{ -1, -1 };
+    if (config.new_user and (config.uid_map.len > 1 or config.gid_map.len > 1)) {
+        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel) != 0)
+            return error.IntermediateSetupFailed;
+    }
+
     const intermediate = c.fork();
 
-    if (intermediate < 0) return error.IntermediateSetupFailed;
+    if (intermediate < 0) {
+        for (channel) |fd| if (fd >= 0) {
+            _ = c.close(fd);
+        };
+        return error.IntermediateSetupFailed;
+    }
     if (intermediate == 0) {
+        if (channel[0] >= 0) _ = c.close(channel[0]);
+        if (config.new_user) enterUserNamespace(config, channel[1]) catch |err| {
+            std.log.err("user namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
+            init_pid.* = -1;
+            c._exit(setup_failure_exit);
+        };
+        if (config.time) |time| time.prepare() catch |err| {
+            std.log.err("time namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
+            init_pid.* = -2;
+            c._exit(setup_failure_exit);
+        };
         const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
 
         if (pid != 0) c._exit(0);
         return 0;
+    }
+
+    if (channel[0] >= 0) {
+        _ = c.close(channel[1]);
+        // Closing the socket on error aborts the blocked intermediate.
+        installMappings(config, intermediate, channel[0]) catch |err| {
+            std.log.err("install ID mappings: {s}", .{@errorName(err)});
+        };
     }
 
     while (c.waitpid(intermediate, null, 0) < 0) {
@@ -198,6 +322,8 @@ fn spawnViaIntermediate(flags: usize) NamespaceError!c.pid_t {
         return error.IntermediateWaitFailed;
     }
 
+    if (init_pid.* == -2) return error.TimeNamespaceSetupFailed;
+    if (init_pid.* == -1) return error.IntermediateSetupFailed;
     if (init_pid.* <= 0) return error.CloneFailed;
     return init_pid.*;
 }
