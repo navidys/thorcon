@@ -10,6 +10,7 @@ pub const process = @import("process.zig");
 pub const ps = @import("ps.zig");
 pub const rootfs = @import("rootfs.zig");
 pub const runtime = @import("runtime.zig");
+pub const spec = @import("spec.zig");
 pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");
 pub const terminal = @import("terminal.zig");

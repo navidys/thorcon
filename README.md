@@ -39,10 +39,13 @@ $ podman export $(podman create busybox) | tar -C rootfs -xvf -
 $ cd $OLDPWD
 ```
 
-2. prepare container config file
+2. generate and prepare container config file
 
-Copy sample [config.json](docs/config.json) under /tmp/busybox01/
-Edit config.json and modify process section to run sleep 30
+```
+./bin/thorcon spec -b /tmp/busybox01/
+```
+
+edit /tmp/busybox01/config.json and modify process section to run sleep 30
 ```
   "process": {
     ...

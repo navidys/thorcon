@@ -3,10 +3,10 @@ const ocispec = @import("ocispec");
 const cgroup = @import("cgroup.zig");
 const rootfs_mounts = @import("rootfs.zig");
 const creds = @import("credentials.zig");
-
 const Allocator = std.mem.Allocator;
-
 pub const Spec = ocispec.runtime.Spec;
+
+pub const config_spec_file = "config.json";
 
 pub const ConfigError = error{
     InvalidBundlePath,
@@ -59,7 +59,7 @@ pub const Config = struct {
             bundle_path,
         );
 
-        const runtime_spec = config_path orelse try joinPath(allocator, bundle, "config.json");
+        const runtime_spec = config_path orelse try joinPath(allocator, bundle, config_spec_file);
 
         const runspec = try allocator.dupeZ(
             u8,
@@ -301,7 +301,7 @@ fn validate(spec: *const Spec) !void {
     }
 }
 
-fn validateString(value: []const u8) !void {
+pub fn validateString(value: []const u8) !void {
     if (std.mem.indexOfScalar(
         u8,
         value,
@@ -327,7 +327,7 @@ fn resolveRootfs(
     );
 }
 
-fn joinPath(
+pub fn joinPath(
     allocator: Allocator,
     base: []const u8,
     path: []const u8,
