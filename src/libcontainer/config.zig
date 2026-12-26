@@ -236,6 +236,7 @@ pub const Config = struct {
         }
 
         try resource.applyMemory(&limits, resources);
+        try resource.applyDevices(&limits, resources);
 
         // PIDs controller
         if (resources.pids) |pids| {

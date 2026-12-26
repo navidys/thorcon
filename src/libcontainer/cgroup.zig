@@ -1,3 +1,4 @@
+const oci = @import("ocispec").runtime;
 const resource = @import("resources.zig");
 const std = @import("std");
 
@@ -25,6 +26,7 @@ pub const CgroupError = error{
     OpenFailed,
     ReadFailed,
     WriteFailed,
+    IoWeightUnsupported,
     AttachFailed,
     ControllerUnavailable,
     CgroupBusy,
@@ -69,6 +71,9 @@ pub const ResourceConfig = struct {
     memory_swap_max: ?u64 = null,
     pids_max: ?u64 = null,
     io_max: ?[]const u8 = null,
+    block_io: ?oci.LinuxBlockIo = null,
+    hugepages: []const oci.LinuxHugepageLimit = &.{},
+    rdma: ?std.json.ArrayHashMap(oci.LinuxRdma) = null,
 
     fn needsCpu(self: ResourceConfig) bool {
         return self.cpu_quota != null or self.cpu_weight != null or self.cpu_burst != null or self.cpu_idle != null;
@@ -87,7 +92,8 @@ pub const ResourceConfig = struct {
 
     pub fn hasLimits(self: ResourceConfig) bool {
         return self.needsCpu() or self.needsCpuset() or self.needsMemory() or
-            self.pids_max != null or self.io_max != null;
+            self.pids_max != null or self.io_max != null or self.block_io != null or
+            self.hugepages.len != 0 or self.rdma != null;
     }
 };
 
@@ -192,6 +198,92 @@ pub const Cgroup = struct {
         if (config.io_max) |limit| {
             try self.writeControl("io.max", limit);
         }
+
+        if (config.block_io) |io| try self.configureIo(io);
+
+        for (config.hugepages) |page| {
+            try self.configureHugepage(page);
+        }
+
+        if (config.rdma) |rdma| {
+            var it = rdma.map.iterator();
+
+            while (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                const limit = entry.value_ptr.*;
+                resource.validateRdma(name, limit) catch return error.InvalidConfiguration;
+                var line = std.Io.Writer.fixed(&buffer);
+                line.writeAll(name) catch return error.InvalidConfiguration;
+
+                if (limit.hcaHandles) |n| line.print(" hca_handle={d}", .{n}) catch return error.InvalidConfiguration;
+
+                if (limit.hcaObjects) |n| line.print(" hca_object={d}", .{n}) catch return error.InvalidConfiguration;
+
+                try self.writeControl("rdma.max", line.buffered());
+            }
+        }
+    }
+
+    fn configureIo(self: *Self, io: oci.LinuxBlockIo) CgroupError!void {
+        var buffer: [128]u8 = undefined;
+
+        if (io.weight) |weight| {
+            const value = resource.ioWeight(weight) catch return error.InvalidConfiguration;
+            const generic = try self.hasControl("io.weight");
+            const bfq = try self.hasControl("io.bfq.weight");
+
+            if (!generic and !bfq) return error.IoWeightUnsupported;
+            if (generic) try self.writeNumber("io.weight", value);
+            if (bfq) try self.writeNumber("io.bfq.weight", weight);
+        }
+
+        if (io.weightDevice) |devices| {
+            for (devices) |device| {
+                const value = resource.ioWeight(device.weight orelse return error.InvalidConfiguration) catch return error.InvalidConfiguration;
+                const line = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, value }) catch return error.InvalidConfiguration;
+                if (try self.hasControl("io.weight")) {
+                    if (self.writeControl("io.weight", line)) |_| {
+                        continue;
+                    } else |err| {
+                        if (err != error.IoWeightUnsupported) return err;
+                    }
+                }
+
+                // BFQ uses the original blkio scale on devices without iocost.
+                if (!try self.hasControl("io.bfq.weight")) return error.IoWeightUnsupported;
+                const bfq = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, device.weight.? }) catch return error.InvalidConfiguration;
+                try self.writeControl("io.bfq.weight", bfq);
+            }
+        }
+
+        // io.max updates only the named key, one device per write.
+        inline for (resource.throttles) |field| {
+            if (@field(io, field[0])) |devices| {
+                for (devices) |device| {
+                    const line = std.fmt.bufPrint(&buffer, "{d}:{d} " ++ field[1] ++ "={d}", .{ device.major, device.minor, device.rate }) catch return error.InvalidConfiguration;
+                    try self.writeControl("io.max", line);
+                }
+            }
+        }
+    }
+
+    fn hasControl(self: *Self, name: []const u8) CgroupError!bool {
+        var path: [max_path]u8 = undefined;
+        const target = std.fmt.bufPrintZ(&path, "{s}/{s}", .{ self.path, name }) catch return error.PathTooLong;
+
+        if (c.access(target.ptr, c.F_OK) == 0) return true;
+        if (std.c._errno().* == c.ENOENT) return false;
+        return error.OpenFailed;
+    }
+
+    fn configureHugepage(self: *Self, page: oci.LinuxHugepageLimit) CgroupError!void {
+        resource.validatePageSize(page.pageSize) catch return error.InvalidConfiguration;
+        var buf: [64]u8 = undefined;
+        const reserved = std.fmt.bufPrint(&buf, "hugetlb.{s}.rsvd.max", .{page.pageSize}) catch return error.InvalidConfiguration;
+        // Fall back to usage accounting only on kernels without reservations.
+        if (try self.hasControl(reserved)) return self.writeNumber(reserved, page.limit);
+        const usage = std.fmt.bufPrint(&buf, "hugetlb.{s}.max", .{page.pageSize}) catch return error.InvalidConfiguration;
+        try self.writeNumber(usage, page.limit);
     }
 
     // Attach a process using its host PID.
@@ -442,66 +534,36 @@ pub fn createParent(
     }
 }
 
-// Enable controllers for child cgroups.
-pub fn enableParentControllers(
-    parent: []const u8,
-) CgroupError!void {
+// A delegated scope must move init to the leaf before enabling controllers.
+pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError!void {
+    if (!limits.hasLimits()) return;
     var buffer: [4096]u8 = undefined;
-
-    const available = try readFile(
-        parent,
-        "cgroup.controllers",
-        &buffer,
-    );
-
-    const required = [_][]const u8{
-        "cpu",
-        "memory",
-        "pids",
-        "io",
+    const available = try readFile(parent, "cgroup.controllers", &buffer);
+    var command: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&command);
+    const controllers = .{
+        .{ "cpu", limits.needsCpu() },
+        .{ "cpuset", limits.needsCpuset() },
+        .{ "memory", limits.needsMemory() },
+        .{ "pids", limits.pids_max != null },
+        .{ "io", limits.block_io != null or limits.io_max != null },
+        .{ "hugetlb", limits.hugepages.len != 0 },
+        .{ "rdma", limits.rdma != null },
     };
 
-    for (required) |controller| {
-        if (!containsController(
-            available,
-            controller,
-        )) {
-            std.log.err(
-                "controller unavailable: {s}",
-                .{controller},
-            );
+    inline for (controllers) |controller| {
+        if (controller[1]) {
+            if (!containsController(available, controller[0])) {
+                std.log.err("{s} controller unavailable under {s}", .{ controller[0], parent });
+                return error.ControllerUnavailable;
+            }
 
-            return error.ControllerUnavailable;
+            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+            writer.writeAll("+" ++ controller[0]) catch return error.InvalidConfiguration;
         }
     }
 
-    try writeFile(
-        parent,
-        "cgroup.subtree_control",
-        "+cpu +memory +pids +io",
-    );
-}
-
-pub fn enableCpuset(parent: []const u8) CgroupError!void {
-    var buffer: [4096]u8 = undefined;
-    const available = try readFile(parent, "cgroup.controllers", &buffer);
-
-    if (!containsController(available, "cpuset")) {
-        std.log.err("cpuset controller unavailable under {s}", .{parent});
-        return error.ControllerUnavailable;
-    }
-
-    try writeFile(parent, "cgroup.subtree_control", "+cpuset");
-}
-
-// The caller has moved init out of the delegated scope root, so the
-// cgroup v2 no-internal-process rule now allows enabling controllers.
-pub fn enableDelegated(parent: []const u8, limits: ResourceConfig) !void {
-    if (limits.needsCpuset()) try enableCpuset(parent);
-
-    if (limits.needsCpu()) try writeFile(parent, "cgroup.subtree_control", "+cpu");
-    if (limits.needsMemory()) try writeFile(parent, "cgroup.subtree_control", "+memory");
-    if (limits.pids_max != null) try writeFile(parent, "cgroup.subtree_control", "+pids");
+    try writeFile(parent, "cgroup.subtree_control", writer.buffered());
 }
 
 test "manager selection preserves rootful ownership and rootless isolation" {
@@ -596,6 +658,9 @@ fn writeFile(
 
             if (err == c.EINTR)
                 continue;
+
+            if (err == c.EOPNOTSUPP and std.mem.eql(u8, name, "io.weight"))
+                return error.IoWeightUnsupported;
 
             std.log.err(
                 "write({s}) failed: errno={d}",
@@ -844,4 +909,57 @@ test "resource configuration writes control values and rejects invalid CPU limit
     for (names, [_][]const u8{ "50000 100000", "39", "5000", "1", "1-3,5", "0", "4096", "2048", "0", "12" }) |name, expected| {
         try std.testing.expectEqualStrings(expected, try group.readControl(name, &buffer));
     }
+}
+
+test "I/O weights and throttles, hugepage reservation fallback, and RDMA controls" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const id = try a.dupeZ(u8, "demo");
+    defer a.free(id);
+    var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+    const names = [_][]const u8{ "io.weight", "io.max", "hugetlb.2MB.rsvd.max", "hugetlb.2MB.max", "hugetlb.1GB.max", "rdma.max", "cgroup.subtree_control" };
+
+    for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.controllers", .data = "io hugetlb rdma\n" });
+    var rdma: std.json.ArrayHashMap(oci.LinuxRdma) = .{};
+    defer rdma.map.deinit(a);
+    try rdma.map.put(a, "mlx5_0", .{ .hcaHandles = 2, .hcaObjects = 100 });
+    var pages = [_]oci.LinuxHugepageLimit{
+        .{ .pageSize = "2MB", .limit = 4194304 },
+        .{ .pageSize = "1GB", .limit = 0 },
+    };
+    var weights = [_]oci.LinuxWeightDevice{.{ .major = 8, .minor = 0, .weight = 1000 }};
+    var rates = [_]oci.LinuxThrottleDevice{.{ .major = 8, .minor = 0, .rate = 300 }};
+    var limits: ResourceConfig = .{};
+    try resource.applyDevices(&limits, .{
+        .blockIO = .{ .weightDevice = &weights, .throttleWriteIOPSDevice = &rates },
+        .hugepageLimits = &pages,
+        .rdma = rdma,
+    });
+    try enableControllers(path, limits);
+    try group.configure(limits);
+    var buf: [128]u8 = undefined;
+
+    for (names, [_][]const u8{ "8:0 10000", "8:0 wiops=300", "4194304", "", "0", "mlx5_0 hca_handle=2 hca_object=100", "+io +hugetlb +rdma" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, try group.readControl(name, &buf));
+    }
+}
+
+test "reject invalid I/O, hugepage and RDMA requests" {
+    var limits: ResourceConfig = .{};
+    try std.testing.expectEqual(1, try resource.ioWeight(10));
+    try std.testing.expectError(error.InvalidIoWeight, resource.ioWeight(1001));
+    try std.testing.expectError(error.UnsupportedLeafWeight, resource.applyDevices(&limits, .{ .blockIO = .{ .leafWeight = 10 } }));
+    var rates = [_]oci.LinuxThrottleDevice{.{ .major = -1, .minor = 0, .rate = 1 }};
+    try std.testing.expectError(error.InvalidBlockDevice, resource.applyDevices(&limits, .{ .blockIO = .{ .throttleReadBpsDevice = &rates } }));
+    rates[0].major = 8;
+    rates[0].rate = 0;
+    try std.testing.expectError(error.InvalidIoRate, resource.applyDevices(&limits, .{ .blockIO = .{ .throttleReadBpsDevice = &rates } }));
+    try std.testing.expectError(error.InvalidHugepageSize, resource.validatePageSize("../2MB"));
+    try std.testing.expectError(error.InvalidRdmaDevice, resource.validateRdma("x hca_handle=2", .{ .hcaObjects = 1 }));
+    try std.testing.expectError(error.InvalidRdmaLimit, resource.validateRdma("mlx5_0", .{}));
 }

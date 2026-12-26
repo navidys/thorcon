@@ -555,6 +555,10 @@ fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void 
 
         var limits: cgroup.ResourceConfig = .{};
         try @import("resources.zig").applyMemory(&limits, resources);
+        try @import("resources.zig").applyDevices(&limits, resources);
+        remaining.blockIO = null;
+        remaining.hugepageLimits = null;
+        remaining.rdma = null;
         remaining.unified = null;
         remaining.cpu = null;
         remaining.memory = null;
@@ -768,10 +772,8 @@ fn launchLocked(
     if (manager == .cgroupfs) {
         cgroup.createParent(config.cgroup_parent) catch |err|
             return reported("cgroup parent creation", err, error.CgroupCreationFailed);
-        cgroup.enableParentControllers(config.cgroup_parent) catch |err|
+        cgroup.enableControllers(config.cgroup_parent, limits) catch |err|
             return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
-
-        if (limits.needsCpuset()) try cgroup.enableCpuset(config.cgroup_parent);
 
         cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
             return reported("cgroup creation", err, error.CgroupCreationFailed);
@@ -946,7 +948,7 @@ fn launchLocked(
                     rec.cgroup_path = cg.path;
                     try dir.save(&rec);
                     try cg.attach(pid);
-                    try cgroup.enableDelegated(parent, limits);
+                    try cgroup.enableControllers(parent, limits);
                     try cg.configure(limits);
                 }
             } else if (cg_opt) |*cg| {

@@ -158,3 +158,99 @@ pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
         if ((limits.memory_low orelse 0) > limit) return error.InvalidMemoryReservation;
     }
 }
+
+// Map OCI blkio weights (10..1000) to the cgroup v2 io.weight scale.
+pub fn ioWeight(weight: u16) !u64 {
+    if (weight < 10 or weight > 1000) return error.InvalidIoWeight;
+    return 1 + @as(u64, weight - 10) * 9999 / 990;
+}
+
+pub const throttles = .{
+    .{ "throttleReadBpsDevice", "rbps" },
+    .{ "throttleWriteBpsDevice", "wbps" },
+    .{ "throttleReadIOPSDevice", "riops" },
+    .{ "throttleWriteIOPSDevice", "wiops" },
+};
+
+fn validateDevices(devices: anytype) !void {
+    for (devices, 0..) |device, i| {
+        if (device.major < 0 or device.major > 4095 or device.minor < 0 or device.minor > 1048575)
+            return error.InvalidBlockDevice;
+
+        for (devices[0..i]) |prev| {
+            if (prev.major == device.major and prev.minor == device.minor)
+                return error.DuplicateBlockDevice;
+        }
+    }
+}
+
+pub fn validatePageSize(size: []const u8) !void {
+    if (size.len < 3 or size.len > 22 or size[0] == '0' or size[size.len - 1] != 'B' or
+        std.mem.indexOfScalar(u8, "KMGTPE", size[size.len - 2]) == null)
+        return error.InvalidHugepageSize;
+
+    _ = parseBytes(size[0 .. size.len - 2]) catch return error.InvalidHugepageSize;
+}
+
+pub fn validateRdma(name: []const u8, limit: oci.LinuxRdma) !void {
+    if (name.len == 0 or name.len >= 64 or (limit.hcaHandles == null and limit.hcaObjects == null))
+        return error.InvalidRdmaLimit;
+
+    for (name) |ch| {
+        if (ch <= ' ' or ch >= 127 or ch == '=' or ch == '/') return error.InvalidRdmaDevice;
+    }
+}
+
+// The slices and map borrow the parsed spec for the lifetime of launch.
+pub fn applyDevices(limits: anytype, resources: oci.LinuxResources) !void {
+    if (resources.blockIO) |io| {
+        if (io.leafWeight != null) return error.UnsupportedLeafWeight;
+        var requested = io.weight != null;
+
+        if (io.weight) |weight| _ = try ioWeight(weight);
+
+        if (io.weightDevice) |devices| {
+            try validateDevices(devices);
+
+            for (devices) |device| {
+                if (device.leafWeight != null) return error.UnsupportedLeafWeight;
+                _ = try ioWeight(device.weight orelse return error.InvalidIoWeight);
+                requested = true;
+            }
+        }
+
+        inline for (throttles) |field| {
+            if (@field(io, field[0])) |devices| {
+                try validateDevices(devices);
+
+                for (devices) |device| {
+                    if (device.rate == 0) return error.InvalidIoRate;
+                    requested = true;
+                }
+            }
+        }
+
+        if (requested) limits.block_io = io;
+    }
+
+    if (resources.hugepageLimits) |pages| {
+        for (pages, 0..) |page, i| {
+            try validatePageSize(page.pageSize);
+
+            for (pages[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.pageSize, page.pageSize)) return error.DuplicateHugepageSize;
+            }
+        }
+        limits.hugepages = pages;
+    }
+
+    if (resources.rdma) |rdma| {
+        var it = rdma.map.iterator();
+
+        while (it.next()) |entry| {
+            try validateRdma(entry.key_ptr.*, entry.value_ptr.*);
+        }
+
+        if (rdma.map.count() != 0) limits.rdma = rdma;
+    }
+}

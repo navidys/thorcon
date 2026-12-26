@@ -111,6 +111,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     spec["process"]["env"].append(f"EXPECTED_ROOT_INODE={rootfs.stat().st_ino}")
     if subids:
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
+    device = os.environ.get("THORCON_TEST_DEVICE")
     if manager == "systemd" or no_bus:
         spec["linux"]["resources"] = {
             "cpu": {"quota": 50000, "period": 100000, "shares": 1024, "burst": 5000, "idle": 0},
@@ -119,7 +120,16 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             "unified": {"memory.min": "4096", "memory.high": "50331648",
                         "memory.swap.high": "25165824", "memory.oom.group": "1"},
             "pids": {"limit": 32},
+            "blockIO": {"weight": 100},
         }
+        if device:
+            major, minor = map(int, device.split(":"))
+            target = {"major": major, "minor": minor}
+            io = spec["linux"]["resources"]["blockIO"]
+            io["weightDevice"] = [dict(target, weight=1000)]
+            for key, rate in [("ReadBps", 10485760), ("WriteBps", 20971520),
+                              ("ReadIOPS", 300), ("WriteIOPS", 400)]:
+                io[f"throttle{key}Device"] = [dict(target, rate=rate)]
     path.write_text(json.dumps(spec))
     if no_bus:
         # No manager may silently discard requested limits.
@@ -131,7 +141,10 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
             assert result.returncode and expected in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
-        for single in ({"cpu": {"shares": 1024}}, {"memory": {"reservation": 4096}},
+        for single in ({"blockIO": {"weight": 100}},
+                       {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]},
+                       {"rdma": {"mlx5_0": {"hcaHandles": 2}}},
+                       {"cpu": {"shares": 1024}}, {"memory": {"reservation": 4096}},
                        {"unified": {"memory.oom.group": "1"}}):
             spec["linux"]["resources"] = single
             path.write_text(json.dumps(spec))
@@ -244,10 +257,19 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             assert active == manager
         if active == "systemd":
             leaf = Path(saved["cgroup_path"])
-            cpuset = "cpuset" in (leaf.parent / "cgroup.controllers").read_text().split()
+            controllers = (leaf.parent / "cgroup.controllers").read_text().split()
             assert leaf.parent.parent.name == "thorcon.slice"
             assert str(state["pid"]) in (leaf / "cgroup.procs").read_text().split()
             if manager == "systemd":
+                weights = (leaf / "io.weight").read_text().splitlines()
+                assert "default 910" in weights, weights
+                if device:
+                    if f"{device} 10000" not in weights:
+                        bfq = (leaf / "io.bfq.weight").read_text().splitlines()
+                        assert f"{device} 1000" in bfq, bfq
+                    rates = (leaf / "io.max").read_text().splitlines()
+                    line = next(row for row in rates if row.startswith(device + " "))
+                    assert {"rbps=10485760", "wbps=20971520", "riops=300", "wiops=400"} <= set(line.split()), line
                 for name, value in [("cpu.max", "50000 100000"), ("cpu.weight", "39"),
                                     ("cpu.max.burst", "5000"), ("cpu.idle", "0"),
                                     ("memory.max", "67108864"), ("memory.low", "16777216"),
@@ -297,12 +319,18 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 break
             time.sleep(0.02)
         assert not leaf.parent.exists()
-        if manager == "systemd" and not cpuset:
-            spec["linux"]["resources"] = {"cpu": {"cpus": "0", "mems": "0"}}
+        for controller, resources in [
+            ("cpuset", {"cpu": {"cpus": "0", "mems": "0"}}),
+            ("hugetlb", {"hugepageLimits": [{"pageSize": "2MB", "limit": 0}]}),
+            ("rdma", {"rdma": {"mlx5_0": {"hcaHandles": 2}}}),
+        ]:
+            if manager != "systemd" or controller in controllers:
+                continue
+            spec["linux"]["resources"] = resources
             path.write_text(json.dumps(spec))
             result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
                                     env=env, capture_output=True, text=True, timeout=10)
-            assert result.returncode and "cpuset controller unavailable" in result.stderr, result.stderr
+            assert result.returncode and f"{controller} controller unavailable" in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
 
 
