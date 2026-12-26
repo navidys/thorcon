@@ -1,4 +1,4 @@
-// Thorcon rootful OCI lifecycle runtime, Zig 0.16.x / Linux.
+// Thorcon OCI lifecycle runtime, Zig 0.16.x / Linux.
 //
 // Uses the supplied config.zig, namespace.zig, cgroup.zig and monitor.zig,
 // plus state.zig and sync.zig. Requires init.prepare() and
@@ -7,8 +7,10 @@ const std = @import("std");
 const ocispec = @import("ocispec");
 
 const monitor = @import("monitor.zig");
+const idmap = @import("idmap.zig");
 const namespace = @import("namespace.zig");
 const cgroup = @import("cgroup.zig");
+const systemd = @import("systemd.zig");
 const init = @import("init.zig");
 const process = @import("process.zig");
 const runconfig = @import("config.zig");
@@ -35,6 +37,7 @@ const c = @cImport({
 
 pub const RuntimeConfig = struct {
     container_id: []const u8,
+    cgroup_manager: cgroup.Manager = .auto,
     cgroup_parent: []const u8 = "/sys/fs/cgroup/thorcon",
 
     // Borrowed: the caller retains ownership and deinitializes it.
@@ -117,7 +120,7 @@ pub fn exec(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 }
 
 pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
-    const ns_config = try validateConfig(config, .detached);
+    const ns_config = try validateLaunch(config, .detached);
     var dir = try state.StateDir.reserve(
         allocator,
         config.state_root,
@@ -147,7 +150,7 @@ fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, pau
 
     if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
 
-    const path = rec.cgroup_path orelse return error.MissingCgroup;
+    const path = rec.cgroup_path orelse return error.RootlessCgroupUnsupported;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.pid);
     defer _ = c.close(fd);
 
@@ -188,7 +191,7 @@ pub fn startAt(
 }
 
 pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
-    const ns_config = try validateConfig(config, .foreground);
+    const ns_config = try validateLaunch(config, .foreground);
 
     // Block monitoring signals before spawning the child.
     var mon = monitor.Monitor.init() catch |err| {
@@ -506,6 +509,42 @@ fn collectFailed(operation: []const u8, err: c_int, result: CollectError) Collec
 // Create and start internals.
 // ------------------------------------------------------------------
 
+fn validateLaunch(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig {
+    const ns = try validateConfig(config, mode);
+
+    if (!ns.new_user and c.geteuid() != 0) return error.UserNamespaceRequired;
+    if (ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
+    return ns;
+}
+
+fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void {
+    // Reject every unsupported field, including future OCI additions.
+    var remaining = resources;
+    if (manager == .systemd) {
+        if (resources.cpu) |cpu| {
+            var extra = cpu;
+            extra.quota = null;
+            extra.period = null;
+            if (!std.meta.eql(extra, @as(@TypeOf(cpu), .{})) or (cpu.period != null and cpu.quota == null))
+                return error.UnsupportedCpuLimit;
+        }
+        if (resources.memory) |memory| {
+            var extra = memory;
+            extra.limit = null;
+            if (!std.meta.eql(extra, @as(@TypeOf(memory), .{}))) return error.UnsupportedMemoryLimit;
+        }
+        remaining.cpu = null;
+        remaining.memory = null;
+        remaining.pids = null;
+    }
+    inline for (std.meta.fields(@TypeOf(remaining))) |field| {
+        if (@field(remaining, field.name) != null) {
+            std.log.warn("rootless {s} mode cannot enforce linux.resources.{s}", .{ @tagName(manager), field.name });
+            return error.RootlessCgroupUnsupported;
+        }
+    }
+}
+
 fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
@@ -525,8 +564,8 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         root.len + config.container_id.len + sync.socket_name.len + 2 >= 108)
         return error.InvalidConfiguration;
 
-    // Preserve the namespace fields and enum names from the supplied code.
     var ns = namespace.NamespaceConfig{
+        .new_user = config.spec.namespaceIsEnabled(.User),
         .new_uts = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Uts),
         .new_ipc = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Ipc),
         .new_mount = config.spec.namespaceIsEnabled(ocispec.runtime.LinuxNamespaceType.Mount),
@@ -570,6 +609,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
     // Configurations that require joining a namespace are not supported
     // by the boolean namespace API. Reject them, rather than silently
     // creating a different namespace.
+    const manager = try config.cgroup_manager.select(ns.new_user);
     const oci = config.spec.spec();
 
     if (oci.linux) |linux| {
@@ -577,24 +617,36 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
             for (entries) |entry| {
                 if (entry.path != null) return error.UnsupportedNamespace;
                 switch (entry.type) {
-                    .Uts, .Ipc, .Mount, .Pid, .Network, .Cgroup => {},
-                    else => {
-                        // Optional compatibility with namespace.zig versions
-                        // that implement the post-attachment cgroup namespace.
-                        if (comptime @hasField(namespace.NamespaceConfig, "new_cgroup")) {
-                            const tag = @tagName(entry.type);
-
-                            if (std.mem.eql(u8, tag, "Cgroup") or
-                                std.mem.eql(u8, tag, "CGroup"))
-                            {
-                                ns.new_cgroup = true;
-                                continue;
-                            }
-                        }
-                        return error.UnsupportedNamespace;
-                    },
+                    .Uts, .Ipc, .Mount, .Pid, .Network, .Cgroup, .User => {},
+                    else => return error.UnsupportedNamespace,
                 }
             }
+        }
+        if (ns.new_user) {
+            if (linux.uidMappings) |entries| {
+                try idmap.validate(entries, c.geteuid());
+                ns.uid_map = entries;
+            }
+            if (linux.gidMappings) |entries| {
+                try idmap.validate(entries, c.getegid());
+                ns.gid_map = entries;
+            }
+
+            const creds = config.spec.credentials();
+            if (!idmap.contains(ns.uid_map, creds.uid) or !idmap.contains(ns.gid_map, creds.gid))
+                return error.UnsupportedRootlessCredentials;
+            for (creds.additional_gids) |gid| {
+                if (ns.gid_map.len <= 1 or !idmap.contains(ns.gid_map, gid))
+                    return error.UnsupportedRootlessCredentials;
+            }
+
+            if (linux.cgroupsPath != null) {
+                std.log.warn("rootless mode cannot use linux.cgroupsPath in {s}", .{config.spec.config_path});
+                return error.RootlessCgroupUnsupported;
+            }
+            if (linux.resources) |resources| try validateRootlessResources(resources, manager);
+        } else if (linux.uidMappings != null or linux.gidMappings != null) {
+            return error.UnsupportedNamespace;
         }
         // This version manages exactly cgroup_parent/container_id.
         // Reject an explicitly different OCI cgroupsPath, if provided.
@@ -633,6 +685,8 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    const manager = try config.cgroup_manager.select(ns_config.new_user);
+    rec.cgroup_manager = manager;
 
     // The optional cgroup lives until rollback has completed.
     var cg_opt: ?cgroup.Cgroup = null;
@@ -676,19 +730,20 @@ fn launchLocked(
 
     try dir.save(&rec);
 
-    cgroup.createParent(config.cgroup_parent) catch |err|
-        return reported("cgroup parent creation", err, error.CgroupCreationFailed);
-    cgroup.enableParentControllers(config.cgroup_parent) catch |err|
-        return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
+    if (manager == .cgroupfs) {
+        cgroup.createParent(config.cgroup_parent) catch |err|
+            return reported("cgroup parent creation", err, error.CgroupCreationFailed);
+        cgroup.enableParentControllers(config.cgroup_parent) catch |err|
+            return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
 
-    cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
-        return reported("cgroup creation", err, error.CgroupCreationFailed);
-    const cg = &cg_opt.?;
-    rec.cgroup_path = cg.path;
-    try dir.save(&rec);
-    cg.configure(limits) catch |err|
-        return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
-
+        cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
+            return reported("cgroup creation", err, error.CgroupCreationFailed);
+        const cg = &cg_opt.?;
+        rec.cgroup_path = cg.path;
+        try dir.save(&rec);
+        cg.configure(limits) catch |err|
+            return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
+    }
     const socket_path = try dir.filePath(sync.socket_name);
     defer allocator.free(socket_path);
     var gate = try sync.StartGate.create(socket_path);
@@ -751,9 +806,7 @@ fn launchLocked(
             dir.closeInChild();
             ready.childCloseParent();
 
-            // Some versions of the cgroup module retain a host directory FD.
-            if (comptime @hasField(cgroup.Cgroup, "parent_fd"))
-                _ = c.close(cg.parent_fd);
+            if (cg_opt) |cg| _ = c.close(cg.parent_fd);
 
             // Preserve detached setup diagnostics in container.log.
             // init.prepare() will replace these descriptors with the PTY
@@ -780,6 +833,8 @@ fn launchLocked(
                     .cwd = config.spec.cwd,
                 },
                 .credentials = config.spec.credentials(),
+                .rootless = ns_config.new_user,
+                .groups_locked = ns_config.new_user and ns_config.gid_map.len <= 1,
                 .console = if (console) |*con| con else null,
             };
 
@@ -821,8 +876,30 @@ fn launchLocked(
 
             try verifyIsolation(pid, host_mount);
 
-            cg.attach(pid) catch |err|
-                return reported("cgroup attachment", err, error.CgroupAttachFailed);
+            if (manager == .systemd) {
+                var buf: [4096]u8 = undefined;
+                const scope = systemd.delegate(pid, &buf) catch |err| fallback: {
+                    // Never discard an explicit request or limits. After
+                    // placement, any setup failure rolls back the launch.
+                    if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
+                        limits.cpu_quota != null or limits.memory_max != null or limits.pids_max != null) return err;
+                    std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
+                    rec.cgroup_manager = .none;
+                    break :fallback null;
+                };
+                if (scope) |parent| {
+                    cg_opt = try cgroup.create(allocator, parent, config.container_id);
+                    const cg = &cg_opt.?;
+                    rec.cgroup_path = cg.path;
+                    try dir.save(&rec);
+                    try cg.attach(pid);
+                    try cgroup.enableDelegated(parent, limits);
+                    try cg.configure(limits);
+                }
+            } else if (cg_opt) |*cg| {
+                cg.attach(pid) catch |err|
+                    return reported("cgroup attachment", err, error.CgroupAttachFailed);
+            }
 
             try releaseChild(release[1]);
             closeFd(&release[1]);
@@ -1190,4 +1267,52 @@ test "invalid state roots and signals fail before lookup" {
 
     for ([_]c_int{ -1, 0, c.NSIG }) |sig|
         try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
+}
+
+test "rootless spec maps only the caller and rejects unsupported requests" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const bundle = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    try @import("spec.zig").generate(io, std.testing.allocator, bundle, null, true);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "rootless",
+        .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
+    };
+    defer cfg.spec.parsed.deinit();
+    const ns = try validateConfig(cfg, .foreground);
+    try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
+    const linux = &cfg.spec.parsed.value.linux.?;
+    try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
+    try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
+    linux.uidMappings.?[0].size = 2;
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfig(cfg, .foreground));
+    linux.uidMappings.?[0].size = 1;
+    linux.cgroupsPath = "/other";
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    linux.cgroupsPath = null;
+    var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
+    linux.resources = .{ .devices = &devices };
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    linux.resources = .{
+        .cpu = .{ .quota = 50000, .period = 100000 },
+        .memory = .{ .limit = 67108864 },
+        .pids = .{ .limit = 32 },
+    };
+    _ = try validateConfig(cfg, .foreground);
+    cfg.cgroup_manager = .none;
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    cfg.cgroup_manager = .systemd;
+    linux.resources.?.cpu.?.shares = 100;
+    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
+    linux.resources.?.cpu = null;
+    linux.resources.?.memory.?.swap = 100;
+    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
+    linux.resources = null;
+    cfg.spec.parsed.value.process.?.user.uid = 1;
+    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfig(cfg, .foreground));
 }

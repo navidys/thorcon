@@ -1,0 +1,146 @@
+const std = @import("std");
+pub const Entry = @import("ocispec").runtime.LinuxIdMapping;
+const c = @cImport({
+    @cInclude("unistd.h");
+    @cInclude("pwd.h");
+    @cInclude("sys/wait.h");
+    @cInclude("errno.h");
+});
+
+const max_entries = 340;
+
+fn overlaps(a: u32, len: u32, b: u32, other_len: u32) bool {
+    return a < b + other_len and b < a + len;
+}
+
+// Container root must be the caller, so the intermediate can access
+// the caller-owned bundle. The helpers authorize all additional ranges.
+pub fn validate(entries: []const Entry, caller: u32) !void {
+    if (entries.len == 0 or entries.len > max_entries) return error.UnsupportedIdMapping;
+    var root = false;
+
+    for (entries, 0..) |entry, i| {
+        if (entry.size == 0 or entry.containerID > std.math.maxInt(u32) - entry.size or
+            entry.hostID > std.math.maxInt(u32) - entry.size) return error.UnsupportedIdMapping;
+
+        if (entry.containerID == 0) {
+            if (entry.hostID != caller or entry.size != 1) return error.UnsupportedIdMapping;
+            root = true;
+        }
+
+        for (entries[0..i]) |prev| {
+            if (overlaps(entry.containerID, entry.size, prev.containerID, prev.size) or
+                overlaps(entry.hostID, entry.size, prev.hostID, prev.size)) return error.UnsupportedIdMapping;
+        }
+    }
+
+    if (!root) return error.UnsupportedIdMapping;
+}
+
+pub fn contains(entries: []const Entry, id: u32) bool {
+    if (entries.len == 0) return id == 0;
+    for (entries) |entry| {
+        if (id >= entry.containerID and id - entry.containerID < entry.size) return true;
+    }
+    return false;
+}
+
+pub fn containerId(entries: []const Entry, host: u32) !u32 {
+    for (entries) |entry| {
+        if (host >= entry.hostID and host - entry.hostID < entry.size)
+            return entry.containerID + (host - entry.hostID);
+    }
+    return error.UnmappedIdentity;
+}
+
+pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: u32) ![]Entry {
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(a);
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        var values: [3]u32 = undefined;
+        for (&values) |*value| {
+            value.* = try std.fmt.parseInt(u32, fields.next() orelse return error.UnsupportedIdMapping, 10);
+        }
+        if (fields.next() != null or entries.items.len == max_entries) return error.UnsupportedIdMapping;
+        try entries.append(a, .{ .containerID = values[0], .hostID = values[1], .size = values[2] });
+    }
+    try validate(entries.items, caller);
+    return entries.toOwnedSlice(a);
+}
+
+pub fn subordinate(io: std.Io, a: std.mem.Allocator, path: []const u8) !Entry {
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(data);
+    const uid = c.geteuid();
+    const user = c.getpwuid(uid) orelse return error.UnknownUser;
+    var buf: [16]u8 = undefined;
+    return findRange(data, std.mem.span(user.*.pw_name), try std.fmt.bufPrint(&buf, "{d}", .{uid}));
+}
+
+fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
+    var lines = std.mem.tokenizeAny(u8, data, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        const owner = fields.first();
+        if (!std.mem.eql(u8, owner, username) and !std.mem.eql(u8, owner, uid)) continue;
+
+        const start = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidSubid, 10);
+        const count = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidSubid, 10);
+        if (fields.next() != null) return error.InvalidSubid;
+        return .{ .containerID = 1, .hostID = start, .size = count };
+    }
+    return error.NoSubordinateRange;
+}
+
+// Run in the host user namespace while the intermediate waits. No shell
+// or PATH lookup. A failed helper must never fall back to a smaller map.
+pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !void {
+    if (entries.len == 0 or entries.len > max_entries) return error.UnsupportedIdMapping;
+    var storage: [1 + 3 * max_entries][12]u8 = undefined;
+    var argv: [storage.len + 2]?[*:0]const u8 = undefined;
+    argv[0] = helper;
+    argv[1] = (try std.fmt.bufPrintZ(&storage[0], "{d}", .{pid})).ptr;
+    var n: usize = 2;
+    for (entries) |entry| {
+        for ([_]u32{ entry.containerID, entry.hostID, entry.size }) |value| {
+            argv[n] = (try std.fmt.bufPrintZ(&storage[n - 1], "{d}", .{value})).ptr;
+            n += 1;
+        }
+    }
+    argv[n] = null;
+
+    const child = c.fork();
+    if (child < 0) return error.MappingHelperForkFailed;
+    if (child == 0) {
+        _ = c.execv(helper, @ptrCast(&argv));
+        c._exit(127);
+    }
+
+    var status: c_int = undefined;
+    while (c.waitpid(child, &status, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.MappingHelperWaitFailed;
+    }
+    if (status != 0) return error.MappingHelperFailed;
+}
+
+test "validate and translate kernel ID maps" {
+    const a = std.testing.allocator;
+    const entries = try parseProc(a, "0 1000 1\n 1 100000 65536\n", 1000);
+    defer a.free(entries);
+    try std.testing.expectEqual(65536, try containerId(entries, 165535));
+    try std.testing.expect(!contains(entries, 65537));
+    try std.testing.expectError(error.UnmappedIdentity, containerId(entries, 165536));
+    for ([_][]const u8{ "0 1001 1", "0 1000 1\n1 1000 2", "0 1000 1\n1 2000 0", "0 1000 1\n1 4294967294 2", "0 1000 1\n1 2000 2\n2 4000 1" }) |bad| {
+        try std.testing.expectError(error.UnsupportedIdMapping, parseProc(a, bad, 1000));
+    }
+}
+
+test "subordinate ID files accept names and numeric user IDs" {
+    const data = "other:100000:32\n1000:200000:64\n";
+    try std.testing.expectEqual(200000, (try findRange(data, "demo", "1000")).hostID);
+    try std.testing.expectEqual(32, (try findRange(data, "other", "1001")).size);
+    try std.testing.expectError(error.NoSubordinateRange, findRange(data, "missing", "1002"));
+}

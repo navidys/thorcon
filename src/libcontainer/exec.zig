@@ -1,7 +1,8 @@
-// src/libcontainer/exec.zig — rootful Linux exec, Zig 0.16.x, libc.
+// src/libcontainer/exec.zig — Linux exec, Zig 0.16.x, libc.
 // Foreground commands with optional input or PTY, and detached commands.
 // Inherit PID-1 environment and effective credentials.
 const std = @import("std");
+const idmap = @import("idmap.zig");
 const linux = std.os.linux;
 const state = @import("state.zig");
 const process = @import("process.zig");
@@ -99,6 +100,11 @@ const Target = struct {
     procfd: c_int = -1,
     rootfd: c_int = -1,
     cgfd: c_int = -1,
+    rootless: bool = false,
+    uid_map: []const idmap.Entry = &.{},
+    gid_map: []const idmap.Entry = &.{},
+    groups_locked: bool = false,
+    ns_flags: c_int = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWIPC,
     identity: Identity = undefined,
     envp: [*:null]?[*:0]u8 = undefined,
 
@@ -122,7 +128,6 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     defer overrides.deinit(allocator);
     const user = if (config.user) |value| try ExecUser.parse(value) else null;
 
-    if (c.geteuid() != 0) return error.RootRequired;
     for ([_]c_int{ 0, 1, 2 }) |fd| {
         if (c.fcntl(fd, c.F_GETFD) < 0) return error.InvalidStdio;
     }
@@ -194,7 +199,12 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         var target = try openTarget(a, rec, &overrides);
         defer target.deinit();
 
-        if (user) |override| override.apply(&target.identity);
+        if (user) |override| {
+            if (target.rootless and (!idmap.contains(target.uid_map, override.uid) or
+                !idmap.contains(target.gid_map, override.gid orelse target.identity.gid)))
+                return error.UnsupportedRootlessCredentials;
+            override.apply(&target.identity);
+        }
 
         const pid = c.fork();
 
@@ -206,7 +216,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
             closeFd(&output[0]);
             closeFd(&errors[0]);
             closeFd(&tty_channel[0]);
-            stage(config, &target, gate[0], output[1], errors[1], host_pid, tty_channel[1], tty_size, host_devpts);
+            stage(config, &target, &overrides, gate[0], output[1], errors[1], host_pid, tty_channel[1], tty_size, host_devpts);
         }
 
         stage_pid = pid;
@@ -217,7 +227,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         // Verify that the PID1 pidfd is still live immediately before
         // placing the stage in the existing container cgroup.
         try ensureAlive(target.pidfd);
-        try attach(target.cgfd, pid);
+        if (target.cgfd >= 0) try attach(target.cgfd, pid);
         try ensureAlive(target.pidfd);
         try release(gate[1]);
         closeFd(&gate[1]);
@@ -259,9 +269,22 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (t.procfd < 0) return failed("open container proc directory", error.ProcessNotFound);
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
-    // Thorcon currently supports rootful containers, not userns remapping.
-    if (!try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user"))
-        return error.UnsupportedUserNamespace;
+    t.rootless = c.geteuid() != 0;
+    const same_user = try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user");
+    if (t.rootless == same_user) return error.UnsupportedUserNamespace;
+
+    if (t.rootless) {
+        if (rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
+        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), c.geteuid());
+        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), c.getegid());
+        const groups = try readProc(a, t.procfd, "setgroups");
+        t.groups_locked = std.mem.eql(u8, std.mem.trim(u8, groups, "\n"), "deny");
+        t.ns_flags |= c.CLONE_NEWUSER;
+    }
+    // Inherited namespaces belong to the host user namespace.
+    if (!try sameNamespace(t.procfd, "ns/uts", "/proc/self/ns/uts")) t.ns_flags |= c.CLONE_NEWUTS;
+    if (!try sameNamespace(t.procfd, "ns/net", "/proc/self/ns/net")) t.ns_flags |= c.CLONE_NEWNET;
+    if (!try sameNamespace(t.procfd, "ns/cgroup", "/proc/self/ns/cgroup")) t.ns_flags |= c.CLONE_NEWCGROUP;
 
     if (try sameNamespace(t.procfd, "ns/mnt", "/proc/self/ns/mnt") or
         try sameNamespace(t.procfd, "ns/pid", "/proc/self/ns/pid"))
@@ -301,12 +324,22 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
-    t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
+    if (!t.rootless) t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
 
-    const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
-    t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
+    if (t.rootless) {
+        t.identity.uid = try idmap.containerId(t.uid_map, t.identity.uid);
+        t.identity.gid = try idmap.containerId(t.gid_map, t.identity.gid);
+        if (!t.groups_locked) {
+            for (t.identity.groups) |*group| group.* = try idmap.containerId(t.gid_map, group.*);
+        }
+    }
 
-    if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
+    if (!t.rootless or rec.cgroup_manager == .systemd) {
+        const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
+        t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
+
+        if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
+    }
 
     if (try rec.refresh()) return error.ContainerNotRunning;
     try ensureAlive(t.pidfd);
@@ -316,6 +349,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 fn stage(
     config: ExecConfig,
     target: *Target,
+    overrides: *const Environment,
     gate: c_int,
     out: c_int,
     errout: c_int,
@@ -352,16 +386,23 @@ fn stage(
     if (config.detach)
         prctl(c.PR_SET_PDEATHSIG, 0) catch childFail("detach exec stage", 125);
     closeFd(&target.cgfd);
-    closeFd(&target.procfd);
 
-    // PIDFD setns joins multiple namespaces atomically. No userns join.
-    // cgroup membership already inherited from parent attachment.
-    const flags = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWUTS |
-        c.CLONE_NEWIPC | c.CLONE_NEWNET | c.CLONE_NEWCGROUP;
-
-    if (c.setns(target.pidfd, flags) != 0)
+    // Join the verified namespaces atomically, including the user
+    // namespace that owns the rootless container's other namespaces.
+    if (c.setns(target.pidfd, target.ns_flags) != 0)
         childFail("setns(container pidfd)", 125);
     closeFd(&target.pidfd);
+
+    // A mapped nonzero UID owns init's environ. Read through the pinned
+    // proc directory once we have privileges in its user namespace.
+    if (target.rootless) {
+        // The stage exits via _exit after supervising the command.
+        var env_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const a = env_arena.allocator();
+        const env = readProc(a, target.procfd, "environ") catch childFail("read init environment", 125);
+        target.envp = parseEnvironment(a, env, overrides) catch childFail("parse init environment", 125);
+    }
+    closeFd(&target.procfd);
 
     // The namespace change alone does not select PID1's filesystem root.
     if (c.fchdir(target.rootfd) != 0 or c.chroot(".") != 0 or c.chdir("/") != 0)
@@ -435,7 +476,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     dropBounding() catch childFail("drop exec capability bounding set", 125);
     const id = target.identity;
 
-    if (c.setgroups(id.groups.len, id.groups.ptr) != 0 or
+    if ((!target.groups_locked and c.setgroups(id.groups.len, id.groups.ptr) != 0) or
         c.setresgid(id.gid, id.gid, id.gid) != 0 or
         c.setresuid(id.uid, id.uid, id.uid) != 0)
         childFail("set exec credentials", 125);

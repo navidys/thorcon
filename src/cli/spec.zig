@@ -10,6 +10,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, _: anytype
         \\-b, --bundle <str>  path to the root of the bundle dir
         \\-f, --config <str>  destination file
         \\    --rootless      spec for rootless container
+        \\    --subids        include delegated UID/GID ranges with --rootless
         \\-h, --help          display help and exit.
         \\
     );
@@ -44,7 +45,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, _: anytype
     else
         try std.fs.path.resolve(arena, &.{ try std.process.currentPathAlloc(init.io, arena), bundle });
 
-    try libcontainer.spec.generate(init.io, arena, bundle_path, res.args.config, res.args.rootless != 0);
+    try libcontainer.spec.generateWithMappings(init.io, arena, bundle_path, res.args.config, res.args.rootless != 0, res.args.subids != 0);
 }
 
 fn usage(io: std.Io) !void {
@@ -54,6 +55,7 @@ fn usage(io: std.Io) !void {
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
         \\  -f, --config=PATH            destination file
         \\      --rootless               spec for the rootless case
+        \\      --subids                 include delegated UID/GID ranges with --rootless
         \\  -h, --help                   display help and exit
         \\
     );

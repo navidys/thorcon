@@ -1,0 +1,146 @@
+"""Run as a regular user after zig build. Requires cc with static libc."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+thorcon = Path(__file__).resolve().parents[1] / "zig-out/bin/thorcon"
+probe = r"""
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/prctl.h>
+
+int main(void) {
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
+        return 1;
+    if (access("/.oldroot", F_OK) == 0 || access("/dev/null", W_OK))
+        return 2;
+    if (getpid() == 1)
+        sleep(30);
+    else
+        printf("%d %d %d %d\n", getpid(), getuid(), getgid(), getgroups(0, NULL));
+    return 0;
+}
+"""
+
+
+def test_rootless(bundle, subids, manager, no_bus):
+    env = {**os.environ, "XDG_RUNTIME_DIR": str(bundle)}
+    if no_bus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bundle / "missing-bus")
+    elif "DBUS_SESSION_BUS_ADDRESS" not in env and "XDG_RUNTIME_DIR" in os.environ:
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + os.environ["XDG_RUNTIME_DIR"] + "/bus"
+
+    def run(*args):
+        return subprocess.check_output(
+            [thorcon, *args], cwd=bundle, text=True, timeout=10,
+            env=env,
+        )
+
+    rootfs = bundle / "rootfs"
+    (rootfs / "etc").mkdir(parents=True)
+    subprocess.run(["cc", "-static", "-x", "c", "-", "-o", rootfs / "probe"],
+                   input=probe, text=True, check=True)
+    run("spec", "--rootless", *(["--subids"] if subids else []))
+    path = bundle / "config.json"
+    spec = json.loads(path.read_text())
+    spec["process"].update(terminal=False, args=["/probe"])
+    if subids:
+        spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
+    if manager == "systemd" or no_bus:
+        spec["linux"]["resources"] = {
+            "cpu": {"quota": 50000, "period": 100000},
+            "memory": {"limit": 67108864},
+            "pids": {"limit": 32},
+        }
+    path.write_text(json.dumps(spec))
+    if no_bus:
+        # No manager may silently discard requested limits.
+        for request in ("none", "auto", "systemd"):
+            result = subprocess.run(
+                [thorcon, "create", "--cgroup-manager", request, "demo"],
+                cwd=bundle, env=env, capture_output=True, text=True, timeout=10,
+            )
+            expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
+            assert result.returncode and expected in result.stderr, result.stderr
+            assert not (bundle / "thorcon/demo").exists()
+        del spec["linux"]["resources"]
+        path.write_text(json.dumps(spec))
+    run("create", "--cgroup-manager", manager, "demo")
+    try:
+        state = json.loads(run("state", "demo"))
+        assert state["status"] == "created"
+        proc = Path("/proc") / str(state["pid"])
+        for kind, host in [("uid", os.geteuid()), ("gid", os.getegid())]:
+            mappings = spec["linux"][kind + "Mappings"]
+            assert len(mappings) == (2 if subids else 1)
+            expected = [(m["containerID"], m["hostID"], m["size"]) for m in mappings]
+            assert expected[0] == (0, host, 1)
+            lines = (proc / (kind + "_map")).read_text().splitlines()
+            assert [tuple(map(int, line.split())) for line in lines] == expected
+        saved = json.loads((bundle / "thorcon/demo/state.json").read_text())
+        active = saved["cgroup_manager"]
+        if no_bus:
+            assert active == "none"
+        if manager != "auto":
+            assert active == manager
+        if active == "systemd":
+            leaf = Path(saved["cgroup_path"])
+            assert leaf.parent.parent.name == "thorcon.slice"
+            assert str(state["pid"]) in (leaf / "cgroup.procs").read_text().split()
+            if manager == "systemd":
+                for name, value in [("cpu.max", "50000 100000"),
+                                    ("memory.max", "67108864"), ("pids.max", "32")]:
+                    assert (leaf / name).read_text().strip() == value
+        else:
+            assert active == "none" and not saved.get("cgroup_path")
+            assert (proc / "cgroup").read_text() == Path("/proc/self/cgroup").read_text()
+        run("start", "demo")
+        if active == "systemd":
+            run("pause", "demo")
+            assert (leaf / "cgroup.freeze").read_text().strip() == "1"
+            run("resume", "demo")
+            assert (leaf / "cgroup.freeze").read_text().strip() == "0"
+        assert json.loads(run("state", "demo"))["status"] == "running"
+        pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
+        assert pid > 1
+        if subids:
+            assert (uid, gid, groups) == (10, 11, 2)
+            override = run("exec", "--user", "42:43", "demo", "/probe")
+            assert list(map(int, override.split()))[1:] == [42, 43, 0]
+        else:
+            assert (uid, gid) == (0, 0)
+    finally:
+        if json.loads(run("state", "demo"))["status"] != "stopped":
+            run("kill", "demo", "KILL")
+            for _ in range(100):
+                if json.loads(run("state", "demo"))["status"] == "stopped":
+                    break
+                time.sleep(0.02)
+        run("delete", "demo")
+    if active == "systemd":
+        for _ in range(100):
+            if not leaf.parent.exists():
+                break
+            time.sleep(0.02)
+        assert not leaf.parent.exists()
+
+
+if __name__ == "__main__":
+    if not os.geteuid():
+        raise SystemExit("Run this test as a regular user")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--subids", action="store_true",
+                        help="also test delegated ranges of at least 43 IDs")
+    parser.add_argument("--manager", choices=["auto", "systemd", "none"], default="auto")
+    parser.add_argument("--no-bus", action="store_true",
+                        help="test automatic fallback and rejected limits without a user bus")
+    args = parser.parse_args()
+    if args.no_bus and args.manager != "auto":
+        parser.error("--no-bus requires --manager auto")
+    for subids in ([False, True] if args.subids else [False]):
+        with tempfile.TemporaryDirectory() as directory:
+            test_rootless(Path(directory), subids, args.manager, args.no_bus)

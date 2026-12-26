@@ -60,6 +60,7 @@ pub const Record = struct {
     // /proc/PID/stat field 22, in clock ticks since boot.
     pid_start_time: ?u64 = null,
     cgroup_path: ?[]const u8 = null,
+    cgroup_manager: ?@import("cgroup.zig").Manager = null,
     exit_code: ?u8 = null,
 
     pub fn init(id: []const u8, bundle: []const u8) !Record {

@@ -31,6 +31,10 @@ pub const CredentialsConfig = struct {
 pub fn apply(
     config: CredentialsConfig,
 ) CredentialsError!void {
+    return applyMapped(config, false);
+}
+
+pub fn applyMapped(config: CredentialsConfig, groups_locked: bool) CredentialsError!void {
     try validate(config);
 
     std.log.debug(
@@ -40,9 +44,9 @@ pub fn apply(
 
     // Supplementary groups must be configured
     // before dropping privileges.
-    try setSupplementaryGroups(
-        config.additional_gids,
-    );
+    if (!groups_locked) {
+        try setSupplementaryGroups(config.additional_gids);
+    } else if (config.additional_gids.len != 0) return error.SetGroupsFailed;
 
     // Set real, effective and saved GID.
     try setGID(config.gid);

@@ -77,6 +77,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const command = res.positionals[0] orelse return error.MissingCommand;
+    if (res.args.root == null and std.os.linux.geteuid() != 0) {
+        const arena = init.arena.allocator();
+        const runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR") orelse
+            try std.fmt.allocPrint(arena, "/run/user/{d}", .{std.os.linux.geteuid()});
+        res.args.root = try std.fs.path.join(arena, &.{ runtime_dir, "thorcon" });
+    }
+
     switch (command) {
         .help => return usage(init.io),
         .create => try create.exec(init, &iter, res),

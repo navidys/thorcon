@@ -1,9 +1,15 @@
 const std = @import("std");
+const idmap = @import("idmap.zig");
 const config = @import("config.zig");
 const ocispec = @import("ocispec");
 const Allocator = std.mem.Allocator;
 
 pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_file: ?[]const u8, rootless: bool) !void {
+    return generateWithMappings(io, allocator, bundle_dir, spec_file, rootless, false);
+}
+
+pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_file: ?[]const u8, rootless: bool, subids: bool) !void {
+    if (subids and !rootless) return error.SubidsRequireRootless;
     if (bundle_dir.len == 0 or
         !std.fs.path.isAbsolute(bundle_dir))
     {
@@ -65,7 +71,17 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
     };
 
     // linux namespace
-    // TODO user namespace for rootless
+    var uid_map: [2]idmap.Entry = undefined;
+    var gid_map: [2]idmap.Entry = undefined;
+    uid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.geteuid(), .size = 1 };
+    gid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.getegid(), .size = 1 };
+    if (subids) {
+        uid_map[1] = try idmap.subordinate(io, allocator, "/etc/subuid");
+        gid_map[1] = try idmap.subordinate(io, allocator, "/etc/subgid");
+        try idmap.validate(&uid_map, uid_map[0].hostID);
+        try idmap.validate(&gid_map, gid_map[0].hostID);
+    }
+    const count: usize = if (subids) 2 else 1;
     var namespace_options = [_]ocispec.runtime.LinuxNamespace{
         .{ .type = .Pid },
         .{ .type = .Network },
@@ -121,7 +137,9 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
         .hostname = "thorcon",
         .mounts = &mounts,
         .linux = .{
-            .resources = .{ .devices = &resource_devices },
+            .uidMappings = if (rootless) uid_map[0..count] else null,
+            .gidMappings = if (rootless) gid_map[0..count] else null,
+            .resources = if (rootless) null else .{ .devices = &resource_devices },
             .namespaces = namespaces,
             .readonlyPaths = &readonly_paths,
             .maskedPaths = &masked_paths,

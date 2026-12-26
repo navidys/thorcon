@@ -9,6 +9,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const params = comptime clap.parseParamsComptime(
         \\-b, --bundle <str>  path to the root of the bundle dir
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
+        \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
         \\-f, --config <str>  override the config file name
         \\-h, --help          display help and exit.
         \\<str>
@@ -38,7 +39,9 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // validate argument
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
-    const bundlePath = res.args.bundle orelse ".";
+    const bundle = res.args.bundle orelse ".";
+    const arena = init.arena.allocator();
+    const bundlePath = try std.Io.Dir.cwd().realPathFileAlloc(init.io, bundle, arena);
 
     const runtimeConfig = try libcontainer.config.Config.load(init.arena.allocator(), bundlePath, res.args.config);
 
@@ -49,7 +52,8 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     const runconfig = libcontainer.runtime.RuntimeConfig{
         .container_id = c_container_id,
-        .cgroup_parent = "/sys/fs/cgroup/thorcon/",
+        .cgroup_manager = std.meta.stringToEnum(libcontainer.cgroup.Manager, res.args.@"cgroup-manager" orelse "auto") orelse
+            return error.InvalidCgroupManager,
         .spec = runtimeConfig,
         .state_root = root_dir,
         .console_socket = res.args.@"console-socket",
@@ -67,6 +71,7 @@ fn usage(io: std.Io) !void {
         \\
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
+        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root), systemd or none (rootless)
         \\  -f, --config=PATH            override the config file name
         \\  -h, --help                   display help and exit
         \\
