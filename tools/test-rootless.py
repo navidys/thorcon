@@ -1,15 +1,20 @@
 """Run as a regular user after zig build. Requires cc with static libc."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
+import termios
 import tempfile
 import time
 
 thorcon = Path(__file__).resolve().parents[1] / "zig-out/bin/thorcon"
 probe = r"""
 #include <stdio.h>
+#include <sys/ioctl.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -23,6 +28,23 @@ int main(int argc, char **argv) {
     if (getrlimit(RLIMIT_NOFILE, &files) || files.rlim_cur != 128 || files.rlim_max != 256 ||
         getrlimit(RLIMIT_CORE, &core) || core.rlim_cur || core.rlim_max)
         return 6;
+    if (argc > 1 && !strcmp(argv[1], "exit")) {
+        puts("finished");
+        return 37;
+    }
+    if (argc > 1 && !strcmp(argv[1], "tty")) {
+        struct winsize size;
+        char buf[32];
+        if (!isatty(0) || !isatty(1) || !isatty(2) || tcgetpgrp(0) != getpgrp() ||
+            ioctl(0, TIOCGWINSZ, &size))
+            return 7;
+        printf("ready %d %d\n", size.ws_row, size.ws_col);
+        fflush(stdout);
+        if (!fgets(buf, sizeof(buf), stdin) || ioctl(0, TIOCGWINSZ, &size))
+            return 8;
+        fprintf(stderr, "received %d %d %s", size.ws_row, size.ws_col, buf);
+        return 37;
+    }
     if (argc > 1) {
         struct stat ns;
         struct timespec mono, boot;
@@ -111,7 +133,82 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     if no_pivot:
         # A dangling symlink makes the pivot_root staging directory unusable.
         (rootfs / ".oldroot").symlink_to("unused")
-    run("create", "--cgroup-manager", manager, *(["--no-pivot"] if no_pivot else []), "demo")
+    def cleanup():
+        if json.loads(run("state", "demo"))["status"] != "stopped":
+            run("kill", "demo", "KILL")
+            for _ in range(100):
+                if json.loads(run("state", "demo"))["status"] == "stopped":
+                    break
+                time.sleep(0.02)
+        run("delete", "demo")
+
+    options = ["--cgroup-manager", manager]
+    if no_pivot:
+        options.append("--no-pivot")
+    spec["process"].update(terminal=True, args=["/probe", "tty"])
+    path.write_text(json.dumps(spec))
+    command = [thorcon, "run", *options, "demo"]
+    def controlling_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    master, slave = os.openpty()
+    try:
+        original = termios.tcgetattr(slave)
+        termios.tcsetwinsize(slave, (32, 90))
+        with subprocess.Popen(command, cwd=bundle, env=env, stdin=slave,
+                              stdout=slave, preexec_fn=controlling_terminal) as proc:
+            def expect(marker):
+                output = b""
+                deadline = time.monotonic() + 10
+                while marker not in output:
+                    remaining = max(0, deadline - time.monotonic())
+                    assert select.select([master], [], [], remaining)[0], output
+                    output += os.read(master, 4096)
+
+            try:
+                expect(b"ready 32 90")
+                assert not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)
+                # The kernel sends SIGWINCH to Thorcon's foreground group.
+                termios.tcsetwinsize(master, (40, 110))
+                os.write(master, b"hello\n")
+                expect(b"received 40 110 hello")
+                assert proc.wait(timeout=10) == 37
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        assert termios.tcgetattr(slave) == original
+    finally:
+        os.close(master)
+        os.close(slave)
+    result = subprocess.run(command, cwd=bundle, env=env, input=b"piped\n",
+                            stdout=subprocess.PIPE, timeout=10)
+    assert result.returncode == 37 and b"piped" in result.stdout, result
+    spec["process"]["terminal"] = False
+    spec["process"]["args"] = ["/probe", "exit"]
+    path.write_text(json.dumps(spec))
+    for flags in ([], ["--keep"]):
+        result = subprocess.run(
+            [thorcon, "run", *options, *flags, "demo"], cwd=bundle, env=env,
+            stdout=subprocess.PIPE, text=True, timeout=10,
+        )
+        assert result.returncode == 37 and result.stdout == "finished\n", result
+        if flags:
+            assert json.loads(run("state", "demo"))["status"] == "stopped"
+            saved = json.loads((bundle / "thorcon/demo/state.json").read_text())
+            assert saved["exit_code"] == 37
+            cleanup()
+        assert not (bundle / "thorcon/demo").exists()
+
+    spec["process"]["args"] = ["/probe"]
+    path.write_text(json.dumps(spec))
+    run("run", "--detach", *options, "demo")
+    try:
+        assert json.loads(run("state", "demo"))["status"] == "running"
+    finally:
+        cleanup()
+
+    run("create", *options, "demo")
     try:
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
@@ -154,6 +251,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         assert json.loads(run("state", "demo"))["status"] == "running"
         pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
         assert pid > 1
+        tty_output = run("exec", "-t", "demo", "/probe")
+        assert list(map(int, tty_output.split()))[1:] == [uid, gid, groups]
         host_time = Path("/proc/self/ns/time")
         if time_ns:
             inode = (proc / "ns/time").stat().st_ino
@@ -175,13 +274,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         else:
             assert (uid, gid) == (0, 0)
     finally:
-        if json.loads(run("state", "demo"))["status"] != "stopped":
-            run("kill", "demo", "KILL")
-            for _ in range(100):
-                if json.loads(run("state", "demo"))["status"] == "stopped":
-                    break
-                time.sleep(0.02)
-        run("delete", "demo")
+        cleanup()
     if active == "systemd":
         for _ in range(100):
             if not leaf.parent.exists():

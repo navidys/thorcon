@@ -1,0 +1,64 @@
+const std = @import("std");
+const clap = @import("clap");
+const libcontainer = @import("libcontainer");
+
+pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args: anytype) !u8 {
+    const allocator = init.gpa;
+
+    // The parameters for the subcommand.
+    const params = comptime clap.parseParamsComptime(
+        \\-b, --bundle <str>  path to the root of the bundle dir
+        \\-d, --detach        detach from the parent
+        \\  --no-pivot        do not use pivot_root
+        \\  --keep            do not delete the container after it exits
+        \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
+        \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
+        \\-f, --config <str>  override the config file name
+        \\-h, --help          display help and exit.
+        \\<str>
+        \\
+    );
+
+    // Here we pass the partially parsed argument iterator.
+    var diag = clap.Diagnostic{};
+    var res = clap.parseEx(
+        clap.Help,
+        &params,
+        clap.parsers.default,
+        iter,
+        .{
+            .diagnostic = &diag,
+            .allocator = allocator,
+        },
+    ) catch |err| {
+        try diag.reportToFile(init.io, .stderr(), err);
+        return err;
+    };
+    defer res.deinit();
+
+    if (res.args.help != 0) {
+        try usage(init.io);
+        return 0;
+    }
+
+    var config = try @import("create.zig").loadConfig(init, main_args, res);
+    config.detach = res.args.detach != 0;
+    config.keep = res.args.keep != 0;
+    return libcontainer.runtime.run(allocator, config);
+}
+
+fn usage(io: std.Io) !void {
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: thorcon [OPTION...] run [OPTION...] CONTAINER
+        \\
+        \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
+        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root), systemd or none (rootless)
+        \\  -f, --config=PATH            override the config file name
+        \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
+        \\  -d, --detach                 detach from the parent
+        \\      --keep                   do not delete the container after it exits
+        \\      --no-pivot               do not use pivot_root
+        \\  -h, --help                   display help and exit
+        \\
+    );
+}

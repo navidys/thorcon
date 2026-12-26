@@ -37,6 +37,9 @@ const c = @cImport({
 
 pub const RuntimeConfig = struct {
     no_pivot: bool = false,
+    // run only. Detached runs retain state for explicit deletion.
+    detach: bool = false,
+    keep: bool = false,
     container_id: []const u8,
     cgroup_manager: cgroup.Manager = .auto,
     cgroup_parent: []const u8 = "/sys/fs/cgroup/thorcon",
@@ -104,7 +107,7 @@ pub const CollectError = error{
 
 const pending_name = "start.pending";
 const log_name = "container.log";
-const Mode = enum { foreground, detached };
+const Mode = enum { create, foreground, detached };
 
 // ------------------------------------------------------------------
 // Public lifecycle API.
@@ -121,7 +124,11 @@ pub fn exec(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 }
 
 pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
-    const ns_config = try validateLaunch(config, .detached);
+    return launchDetached(allocator, config, .create);
+}
+
+fn launchDetached(allocator: std.mem.Allocator, config: RuntimeConfig, mode: Mode) !void {
+    const ns_config = try validateLaunch(config, mode);
     var dir = try state.StateDir.reserve(
         allocator,
         config.state_root,
@@ -129,9 +136,7 @@ pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
     );
     defer dir.deinit();
 
-    _ = try launchLocked(allocator, config, ns_config, &dir, .detached, null);
-    // No waitpid or cgroup destruction on success. The child remains
-    // paused at start.sock after this CLI process exits.
+    _ = try launchLocked(allocator, config, ns_config, &dir, mode, null);
 }
 
 pub fn pause(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
@@ -192,6 +197,11 @@ pub fn startAt(
 }
 
 pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
+    if (config.detach) {
+        try launchDetached(allocator, config, .detached);
+        return 0;
+    }
+
     const ns_config = try validateLaunch(config, .foreground);
 
     // Block monitoring signals before spawning the child.
@@ -214,7 +224,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     defer {
         if (!reaped) {
             if (cancelChild(pid)) {
-                finishForeground(allocator, &dir, null) catch |err| {
+                finishForeground(allocator, &dir, null, false) catch |err| {
                     std.log.err("foreground rollback failed: {s}", .{@errorName(err)});
                 };
             }
@@ -226,12 +236,18 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     // cause this instance to update the replacement container's state.
     try unlockDir(dir.fd);
 
-    const code = mon.wait(pid) catch |err| {
+    var owned: ?c_int = pid;
+    var out: c_int = -1;
+    var errout: c_int = -1;
+    const code = (if (mon.handoff >= 0)
+        monitor.superviseTty(pid, &owned, &mon, &out, &errout, &mon.handoff, true)
+    else
+        mon.wait(pid)) catch |err| {
         return reported("container wait", err, error.MonitorFailed);
     };
     reaped = true;
 
-    finishForeground(allocator, &dir, code) catch |err| {
+    finishForeground(allocator, &dir, code, config.keep) catch |err| {
         // Do not replace the workload's exit code with a cleanup error.
         // If cleanup failed, stopped state is retained for delete.
         std.log.err("container cleanup failed: {s}", .{@errorName(err)});
@@ -605,7 +621,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         if (!config.spec.terminal())
             return error.InvalidConfiguration;
         try terminal.validateSocketPath(path);
-    } else if (mode == .detached and config.spec.terminal()) {
+    } else if (mode != .foreground and config.spec.terminal()) {
         return error.ConsoleSocketRequired;
     }
 
@@ -784,7 +800,7 @@ fn launchLocked(
     var null_fd: c_int = -1;
     defer closeFd(&null_fd);
 
-    if (mode == .detached) {
+    if (mode != .foreground) {
         log_fd = c.openat(dir.fd, log_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
 
         if (log_fd < 0)
@@ -807,6 +823,19 @@ fn launchLocked(
             config.console_size orelse .{},
             config.create_timeout_ms,
         );
+    } else if (mode == .foreground and config.spec.terminal()) {
+        // The child creates its PTY in the container's private devpts.
+        // Only the monitor retains the receiving end of this socketpair.
+        var pair: [2]c_int = undefined;
+
+        if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair) != 0)
+            return error.SocketFailed;
+        mon.?.handoff = pair[0];
+        console = .{
+            .fd = pair[1],
+            .size = terminal.hostWindowSize(),
+            .timeout_ms = config.create_timeout_ms,
+        };
     }
 
     // Save the original host mount namespace identity. Check after clone,
@@ -828,7 +857,7 @@ fn launchLocked(
             // Preserve detached setup diagnostics in container.log.
             // init.prepare() will replace these descriptors with the PTY
             // slave if a console was requested.
-            if (mode == .detached) {
+            if (mode != .foreground) {
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
 
@@ -937,7 +966,7 @@ fn launchLocked(
             try ready.commit(config.create_timeout_ms);
             ready.deinit();
 
-            if (mode == .foreground)
+            if (mode != .create)
                 try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
             keep = true;
@@ -1006,6 +1035,7 @@ fn finishForeground(
     allocator: std.mem.Allocator,
     dir: *state.StateDir,
     exit_code: ?u8,
+    keep: bool,
 ) !void {
     try lockDir(dir.fd);
     defer unlockDir(dir.fd) catch {};
@@ -1019,7 +1049,8 @@ fn finishForeground(
     defer parsed.deinit();
     parsed.value.markStopped(exit_code);
     try dir.save(&parsed.value);
-    try deleteLocked(allocator, dir, &parsed.value);
+
+    if (!keep) try deleteLocked(allocator, dir, &parsed.value);
 }
 
 fn deleteLocked(
