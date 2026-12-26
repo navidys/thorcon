@@ -20,7 +20,7 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
     try config.validateString(path);
 
     // process args and env
-    var args = [_][]const u8{"sh"};
+    var args = [_][]const u8{"/bin/sh"};
     var env = [_][]const u8{ "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm" };
 
     // process rlimit
