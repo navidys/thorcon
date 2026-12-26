@@ -126,6 +126,11 @@ pub const Cgroup = struct {
         self: *Self,
         config: ResourceConfig,
     ) CgroupError!void {
+        try self.configureControls(config);
+        try self.configureDevices(config.device_rules);
+    }
+
+    pub fn configureControls(self: *Self, config: ResourceConfig) CgroupError!void {
         var buffer: [128]u8 = undefined;
 
         if (config.memory_max) |limit| {
@@ -250,19 +255,21 @@ pub const Cgroup = struct {
                 }
             }
         }
+    }
 
-        if (config.device_rules.len != 0) {
-            const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+    pub fn configureDevices(self: *Self, rules: []const oci.LinuxDeviceCgroup) CgroupError!void {
+        if (rules.len == 0) return;
 
-            if (fd < 0) return error.OpenFailed;
-            defer _ = c.close(fd);
-            @import("devices.zig").attach(fd, config.device_rules) catch |err| {
-                std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
+        const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-                if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
-                return error.DeviceFilterFailed;
-            };
-        }
+        if (fd < 0) return error.OpenFailed;
+        defer _ = c.close(fd);
+        @import("devices.zig").attach(fd, rules) catch |err| {
+            std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
+
+            if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
+            return error.DeviceFilterFailed;
+        };
     }
 
     fn configureIo(self: *Self, io: oci.LinuxBlockIo) CgroupError!void {

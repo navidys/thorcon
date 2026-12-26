@@ -18,7 +18,6 @@ pub const ConfigError = error{
     InvalidWorkingDirectory,
     InvalidEnvironment,
     InvalidString,
-    UnsupportedExecutablePath,
 };
 
 pub const Config = struct {
@@ -333,11 +332,6 @@ fn validate(spec: *const Spec) !void {
     if (args[0].len == 0)
         return error.InvalidProcessArgs;
 
-    // Current process.zig uses execve() directly.
-    // PATH-based executable lookup is not yet supported.
-    if (!std.fs.path.isAbsolute(args[0]))
-        return error.UnsupportedExecutablePath;
-
     for (args) |arg| {
         try validateString(arg);
     }
@@ -490,6 +484,19 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
     cpu.idle = 1;
     cpu.period = 999;
     try std.testing.expectError(error.InvalidCpuPeriod, cfg.cgroupLimits());
+}
+
+test "process validation accepts PATH lookup and relative executable paths" {
+    var parsed = try Spec.initFromFile(std.testing.allocator, "src/libcontainer/testdata/bundle.json");
+    defer parsed.deinit();
+    var spec = parsed.value;
+    var args = [_][]const u8{"sh"};
+    spec.process.?.args = &args;
+    try validate(&spec);
+    args[0] = "./bin/sh";
+    try validate(&spec);
+    args[0] = "";
+    try std.testing.expectError(error.InvalidProcessArgs, validate(&spec));
 }
 
 test "invalid bundle paths, process settings and resource limits" {

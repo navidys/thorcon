@@ -768,7 +768,7 @@ fn launchLocked(
         const cg = &cg_opt.?;
         rec.cgroup_path = cg.path;
         try dir.save(&rec);
-        cg.configure(limits) catch |err|
+        cg.configureControls(limits) catch |err|
             return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
     }
     const socket_path = try dir.filePath(sync.socket_name);
@@ -951,7 +951,7 @@ fn launchLocked(
                     try dir.save(&rec);
                     try cg.attach(pid);
                     try cgroup.enableControllers(parent, limits);
-                    try cg.configure(limits);
+                    try cg.configureControls(limits);
                 }
             } else if (cg_opt) |*cg| {
                 cg.attach(pid) catch |err|
@@ -968,6 +968,10 @@ fn launchLocked(
                     return error.ContainerInitializationFailed;
                 },
             }
+
+            // Init needs mknod for the standard /dev nodes. At READY it is
+            // blocked on COMMIT and cannot execute the workload yet.
+            if (cg_opt) |*cg| try cg.configureDevices(limits.device_rules);
 
             try rec.markCreated(pid);
             try dir.save(&rec);
