@@ -23,6 +23,7 @@ jobs:
         with:
           check_filenames: true
           skip: ./.git,./vendor,*_test.go,go.sum,go.mod
+          ignore_words_list: ACCES
 
   build:
     runs-on: ubuntu-latest
