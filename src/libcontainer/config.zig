@@ -72,11 +72,7 @@ pub const Config = struct {
             .{runtime_spec},
         );
 
-        const parsed = try Spec.initFromFile(
-            allocator,
-            runtime_spec,
-        );
-
+        const parsed = try loadSpec(allocator, runtime_spec);
         errdefer parsed.deinit();
 
         const oci_spec = &parsed.value;
@@ -285,6 +281,37 @@ pub const Config = struct {
         return proc.noNewPrivileges orelse false;
     }
 };
+
+fn loadSpec(allocator: Allocator, path: []const u8) !std.json.Parsed(Spec) {
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const data = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .unlimited);
+    defer allocator.free(data);
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
+    return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
+        if (err != error.MissingField) return err;
+
+        // ocispec 0.5.0 declares each set nullable but requires all five
+        // keys. Normalize only missing capability sets in the same input.
+        var tree = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+        defer tree.deinit();
+
+        if (tree.value != .object) return err;
+        const proc = tree.value.object.getPtr("process") orelse return err;
+
+        if (proc.* != .object) return err;
+        const caps = proc.object.getPtr("capabilities") orelse return err;
+
+        if (caps.* != .object) return err;
+        const scratch = tree.arena.allocator();
+
+        inline for (std.meta.fields(ocispec.runtime.LinuxCapabilities)) |field| {
+            if (!caps.object.contains(field.name)) try caps.object.put(scratch, field.name, .null);
+        }
+        const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
+        return std.json.parseFromSlice(Spec, allocator, normalized, options);
+    };
+}
 
 fn validate(spec: *const Spec) !void {
     if (spec.root.path.len == 0)

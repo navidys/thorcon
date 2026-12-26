@@ -28,6 +28,15 @@ int main(int argc, char **argv) {
     if (getrlimit(RLIMIT_NOFILE, &files) || files.rlim_cur != 128 || files.rlim_max != 256 ||
         getrlimit(RLIMIT_CORE, &core) || core.rlim_cur || core.rlim_max)
         return 6;
+    if (argc > 1 && !strcmp(argv[1], "caps")) {
+        char line[256];
+        FILE *status = fopen("/proc/self/status", "r");
+        if (!status) return 9;
+        while (fgets(line, sizeof(line), status))
+            if (!strncmp(line, "Cap", 3)) fputs(line, stdout);
+        fclose(status);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "exit")) {
         puts("finished");
         return 37;
@@ -176,6 +185,33 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     options = ["--cgroup-manager", manager]
     if no_pivot:
         options.append("--no-pivot")
+    def masks(status):
+        return {name: int(value, 16) for name, value in
+                (line.split() for line in status.splitlines() if line.startswith("Cap"))}
+
+    empty = dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"), 0)
+    spec["process"]["args"] = ["/probe", "caps"]
+    path.write_text(json.dumps(spec))
+    defaults = {**empty, "CapBnd:": 0x20000420}
+    if not subids:
+        defaults.update({"CapEff:": 0x20000420, "CapPrm:": 0x20000420})
+    assert masks(run("run", *options, "demo")) == defaults
+    spec["process"].pop("capabilities", None)
+    path.write_text(json.dumps(spec))
+    assert masks(run("run", *options, "demo")) == empty
+    spec["process"]["capabilities"] = {"bounding": ["CAP_KILL"], "permitted": ["CAP_KILL"],
+                                       "effective": ["CAP_KILL"]}
+    path.write_text(json.dumps(spec))
+    kill = 1 << 5
+    partial = {**empty, "CapBnd:": kill}
+    if not subids:
+        partial.update({"CapEff:": kill, "CapPrm:": kill})
+    assert masks(run("run", *options, "demo")) == partial
+    # Include a capability in the upper word and a nonzero ambient set.
+    names = ["CAP_KILL", "CAP_AUDIT_READ"]
+    expected_caps = dict.fromkeys(empty, kill | (1 << 37))
+    spec["process"]["capabilities"] = dict.fromkeys(
+        ("bounding", "effective", "permitted", "ambient", "inheritable"), names)
     spec["process"].update(terminal=True, args=["/probe", "tty"])
     path.write_text(json.dumps(spec))
     command = [thorcon, "run", *options, "demo"]
@@ -244,6 +280,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
         proc = Path("/proc") / str(state["pid"])
+        assert masks((proc / "status").read_text()) == expected_caps
         if manager == "none" and not subids:
             # Reuse the donor's user namespace and its owned namespaces.
             joined = json.loads(path.read_text())
@@ -280,6 +317,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             assert json.loads(run("state", "demo"))["status"] == "created"
         # Exec must use the saved limits even after the bundle is edited.
         del spec["process"]["rlimits"]
+        del spec["process"]["capabilities"]
         path.write_text(json.dumps(spec))
         if no_pivot:
             assert (rootfs / ".oldroot").is_symlink()
@@ -329,6 +367,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             run("resume", "demo")
             assert (leaf / "cgroup.freeze").read_text().strip() == "0"
         assert json.loads(run("state", "demo"))["status"] == "running"
+        assert masks(run("exec", "demo", "/probe", "caps")) == expected_caps
+        assert masks(run("exec", "--user", "0:0", "demo", "/probe", "caps")) == empty
         pid, uid, gid, groups = map(int, run("exec", "demo", "/probe").split())
         assert pid > 1
         tty_output = run("exec", "-t", "demo", "/probe")

@@ -23,6 +23,8 @@ pub const InitConfig = struct {
     groups_locked: bool = false,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
+    capabilities: @import("capabilities.zig").Sets = .{},
+    no_new_privileges: bool = false,
     rlimits: []const rlimit.Limit = &.{},
 
     // Optional host console connection inherited from runtime.zig.
@@ -63,17 +65,19 @@ pub fn prepare(config: InitConfig) !void {
     try rlimit.apply(config.rlimits);
 
     // 3. Switch to the OCI process credentials.
-    if (config.rootless) {
+    if (config.rootless or config.no_new_privileges) {
         if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
             return error.NoNewPrivilegesFailed;
     }
+    try config.capabilities.prepare(config.credentials.uid);
     try credentials.applyMapped(config.credentials, config.groups_locked);
+    try config.capabilities.apply(config.credentials.uid);
 
     // 4. Set cwd under the requested credentials, reset signals,
     //    and protect all internal descriptors with CLOEXEC.
     try process.prepare(config.process);
 
-    // TODO: finalize capabilities, no_new_privs and seccomp.
+    // TODO: apply seccomp.
     // The runtime now reports created and waits for thorcon start.
 }
 

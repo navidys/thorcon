@@ -115,7 +115,7 @@ COMMANDS:
 | Rootless              | Running a container without root privileges           | ✅    |
 | Resource limits       | Process resource limit (rlimit)                       | ✅    |
 | Namespace join        | Joining existing namespaces during creation           | ✅    |
-| Capabilities          | Configure Linux capabilities                          |       |
+| Capabilities          | Configure Linux capabilities                          | ✅    |
 | Seccomp               | Filtering system calls                                |       |
 | Hooks                 | Add custom processing during container creation       |       |
 | Compliance            | Compliance with OCI Runtime Spec	                    |       |

@@ -530,6 +530,7 @@ const Launch = struct {
     ns: namespace.NamespaceConfig,
     manager: cgroup.Manager,
     limits: cgroup.ResourceConfig,
+    capabilities: @import("capabilities.zig").Sets,
 };
 
 fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
@@ -690,7 +691,12 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         if (c.fcntl(fd, c.F_GETFD) < 0)
             return error.LogSetupFailed;
     }
-    return .{ .ns = ns, .manager = manager, .limits = try config.spec.cgroupLimits() };
+    return .{
+        .ns = ns,
+        .manager = manager,
+        .limits = try config.spec.cgroupLimits(),
+        .capabilities = try @import("capabilities.zig").Sets.fromSpec(oci.process.?.capabilities),
+    };
 }
 
 fn launchLocked(
@@ -702,6 +708,7 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    rec.capabilities = launch.capabilities;
     rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
     const manager = launch.manager;
     const ns_config = launch.ns;
@@ -877,6 +884,8 @@ fn launchLocked(
                 },
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
+                .capabilities = launch.capabilities,
+                .no_new_privileges = config.spec.noNewPrivileges(),
                 .rootless = rootless or joined_user,
                 .groups_locked = child.groups_locked,
                 .shared_mount = shared_mount,

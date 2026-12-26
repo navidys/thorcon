@@ -48,7 +48,7 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
         .effective = &cap_common,
         .inheritable = &cap_empty,
         .permitted = &cap_common,
-        .ambient = &cap_common,
+        .ambient = &cap_empty,
     };
 
     // mounts
