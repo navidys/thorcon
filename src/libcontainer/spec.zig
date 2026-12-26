@@ -12,10 +12,8 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
 
     try config.validateString(bundle_dir);
 
-    if (rootless) return error.RootlessSpecUnsupported;
-
     const path = spec_file orelse
-        try config.joinPath(allocator, bundle_dir, config.config_spec_file);
+        try std.fs.path.join(allocator, &.{ bundle_dir, config.config_spec_file });
 
     defer if (spec_file == null) allocator.free(path);
 
@@ -49,8 +47,9 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
 
     // mounts
     var dev_options = [_][]const u8{ "nosuid", "strictatime", "mode=755", "size=65536k" };
-    // TODO dev pts option for rootless
     var dev_pts_options = [_][]const u8{ "nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5" };
+    const pts_options: [][]const u8 = if (rootless) dev_pts_options[0 .. dev_pts_options.len - 1] else &dev_pts_options;
+
     var dev_shm_options = [_][]const u8{ "nosuid", "noexec", "nodev", "mode=1777", "size=65536k" };
     var dev_mqueue_options = [_][]const u8{ "nosuid", "noexec", "nodev" };
     var sys_options = [_][]const u8{ "nosuid", "noexec", "nodev", "ro" };
@@ -58,23 +57,26 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
     var mounts = [_]ocispec.runtime.Mount{
         .{ .destination = "/proc", .type = "proc", .source = "proc" },
         .{ .destination = "/dev", .type = "tmpfs", .source = "tmpfs", .options = &dev_options },
-        .{ .destination = "/dev/pts", .type = "devpts", .source = "devpts", .options = &dev_pts_options },
+        .{ .destination = "/dev/pts", .type = "devpts", .source = "devpts", .options = pts_options },
         .{ .destination = "/dev/shm", .type = "tmpfs", .source = "shm", .options = &dev_shm_options },
         .{ .destination = "/dev/mqueue", .type = "mqueue", .source = "mqueue", .options = &dev_mqueue_options },
         .{ .destination = "/sys", .type = "sysfs", .source = "sysfs", .options = &sys_options },
-        .{ .destination = "/sys/fs/cgroup", .type = "syscgroupfs", .source = "cgroup", .options = &sysfs_cgroup_options },
+        .{ .destination = "/sys/fs/cgroup", .type = "cgroup", .source = "cgroup", .options = &sysfs_cgroup_options },
     };
 
     // linux namespace
     // TODO user namespace for rootless
-    var namespaces = [_]ocispec.runtime.LinuxNamespace{
+    var namespace_options = [_]ocispec.runtime.LinuxNamespace{
         .{ .type = .Pid },
         .{ .type = .Network },
         .{ .type = .Ipc },
         .{ .type = .Uts },
         .{ .type = .Cgroup },
         .{ .type = .Mount },
+        .{ .type = .User },
     };
+
+    const namespaces = if (rootless) &namespace_options else namespace_options[0 .. namespace_options.len - 1];
 
     // linux resources
     var resource_devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
@@ -120,7 +122,7 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
         .mounts = &mounts,
         .linux = .{
             .resources = .{ .devices = &resource_devices },
-            .namespaces = &namespaces,
+            .namespaces = namespaces,
             .readonlyPaths = &readonly_paths,
             .maskedPaths = &masked_paths,
         },
