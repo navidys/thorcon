@@ -17,6 +17,7 @@ const max_path = 4096;
 pub const CgroupError = error{
     InvalidContainerId,
     InvalidConfiguration,
+    MemoryLimitBelowUsage,
     PathTooLong,
     OutOfMemory,
     CreateFailed,
@@ -55,7 +56,16 @@ pub const ResourceConfig = struct {
     cpu_quota: ?u64 = null,
     cpu_period: u64 = 100_000,
     memory_max: ?u64 = null,
+    memory_min: ?u64 = null,
+    memory_low: ?u64 = null,
     memory_high: ?u64 = null,
+    memory_oom_group: ?bool = null,
+    memory_swap_high: ?u64 = null,
+    memory_max_unlimited: bool = false,
+    memory_high_unlimited: bool = false,
+    memory_swap_high_unlimited: bool = false,
+    memory_swap_unlimited: bool = false,
+    check_before_update: bool = false,
     memory_swap_max: ?u64 = null,
     pids_max: ?u64 = null,
     io_max: ?[]const u8 = null,
@@ -68,9 +78,16 @@ pub const ResourceConfig = struct {
         return self.cpus != null or self.mems != null;
     }
 
+    fn needsMemory(self: ResourceConfig) bool {
+        return self.memory_max != null or self.memory_min != null or self.memory_low != null or
+            self.memory_high != null or self.memory_oom_group != null or self.memory_swap_high != null or
+            self.memory_swap_max != null or self.memory_swap_unlimited or self.memory_max_unlimited or
+            self.memory_high_unlimited or self.memory_swap_high_unlimited;
+    }
+
     pub fn hasLimits(self: ResourceConfig) bool {
-        return self.needsCpu() or self.needsCpuset() or self.memory_max != null or
-            self.memory_high != null or self.memory_swap_max != null or self.pids_max != null or self.io_max != null;
+        return self.needsCpu() or self.needsCpuset() or self.needsMemory() or
+            self.pids_max != null or self.io_max != null;
     }
 };
 
@@ -100,6 +117,15 @@ pub const Cgroup = struct {
     ) CgroupError!void {
         var buffer: [128]u8 = undefined;
 
+        if (config.memory_max) |limit| {
+            if (config.check_before_update) {
+                const current = try self.readControl("memory.current", &buffer);
+                const usage = std.fmt.parseUnsigned(u64, std.mem.trim(u8, current, " \n"), 10) catch return error.ReadFailed;
+
+                if (limit < usage) return error.MemoryLimitBelowUsage;
+            }
+        }
+
         if (config.cpu_quota) |quota| {
             if (quota == 0 or config.cpu_period == 0)
                 return error.InvalidConfiguration;
@@ -123,37 +149,34 @@ pub const Cgroup = struct {
 
         if (config.cpus) |cpus| try self.writeSet("cpuset.cpus", cpus);
 
-        if (config.memory_max) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.memory_min) |limit| try self.writeNumber("memory.min", limit);
 
-            try self.writeControl("memory.max", value);
+        if (config.memory_low) |limit| try self.writeNumber("memory.low", limit);
+
+        if (config.memory_high_unlimited) {
+            try self.writeControl("memory.high", "max");
+        } else if (config.memory_high) |limit| {
+            try self.writeNumber("memory.high", limit);
         }
 
-        if (config.memory_high) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.memory_oom_group) |group| try self.writeNumber("memory.oom.group", @intFromBool(group));
 
-            try self.writeControl("memory.high", value);
+        if (config.memory_swap_high_unlimited) {
+            try self.writeControl("memory.swap.high", "max");
+        } else if (config.memory_swap_high) |limit| {
+            try self.writeNumber("memory.swap.high", limit);
         }
 
-        if (config.memory_swap_max) |limit| {
-            const value = std.fmt.bufPrint(
-                &buffer,
-                "{d}",
-                .{limit},
-            ) catch return error.InvalidConfiguration;
+        if (config.memory_swap_unlimited) {
+            try self.writeControl("memory.swap.max", "max");
+        } else if (config.memory_swap_max) |limit| {
+            try self.writeNumber("memory.swap.max", limit);
+        }
 
-            try self.writeControl(
-                "memory.swap.max",
-                value,
-            );
+        if (config.memory_max_unlimited) {
+            try self.writeControl("memory.max", "max");
+        } else if (config.memory_max) |limit| {
+            try self.writeNumber("memory.max", limit);
         }
 
         if (config.pids_max) |limit| {
@@ -477,7 +500,7 @@ pub fn enableDelegated(parent: []const u8, limits: ResourceConfig) !void {
     if (limits.needsCpuset()) try enableCpuset(parent);
 
     if (limits.needsCpu()) try writeFile(parent, "cgroup.subtree_control", "+cpu");
-    if (limits.memory_max != null) try writeFile(parent, "cgroup.subtree_control", "+memory");
+    if (limits.needsMemory()) try writeFile(parent, "cgroup.subtree_control", "+memory");
     if (limits.pids_max != null) try writeFile(parent, "cgroup.subtree_control", "+pids");
 }
 
@@ -794,6 +817,11 @@ test "resource configuration writes control values and rejects invalid CPU limit
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.cpus.effective", .data = "0-7\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cpuset.mems.effective", .data = "0\n" });
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpus = "8" }));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "memory.current", .data = "4096\n" });
+    try std.testing.expectError(error.MemoryLimitBelowUsage, group.configure(.{
+        .memory_max = 4095,
+        .check_before_update = true,
+    }));
     const names = [_][]const u8{ "cpu.max", "cpu.weight", "cpu.max.burst", "cpu.idle", "cpuset.cpus", "cpuset.mems", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
 
     for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
@@ -806,6 +834,7 @@ test "resource configuration writes control values and rejects invalid CPU limit
         .cpus = "1-3,5",
         .mems = "0",
         .memory_max = 4096,
+        .check_before_update = true,
         .memory_high = 2048,
         .memory_swap_max = 0,
         .pids_max = 12,

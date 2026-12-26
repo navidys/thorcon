@@ -114,7 +114,10 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     if manager == "systemd" or no_bus:
         spec["linux"]["resources"] = {
             "cpu": {"quota": 50000, "period": 100000, "shares": 1024, "burst": 5000, "idle": 0},
-            "memory": {"limit": 67108864},
+            "memory": {"limit": 67108864, "reservation": 16777216,
+                       "swap": 100663296, "checkBeforeUpdate": True},
+            "unified": {"memory.min": "4096", "memory.high": "50331648",
+                        "memory.swap.high": "25165824", "memory.oom.group": "1"},
             "pids": {"limit": 32},
         }
     path.write_text(json.dumps(spec))
@@ -128,12 +131,14 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
             assert result.returncode and expected in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
-        spec["linux"]["resources"] = {"cpu": {"shares": 1024}}
-        path.write_text(json.dumps(spec))
-        result = subprocess.run([thorcon, "create", "--cgroup-manager", "auto", "demo"],
-                                cwd=bundle, env=env, capture_output=True, text=True, timeout=10)
-        assert result.returncode and "UserManagerUnavailable" in result.stderr, result.stderr
-        assert not (bundle / "thorcon/demo").exists()
+        for single in ({"cpu": {"shares": 1024}}, {"memory": {"reservation": 4096}},
+                       {"unified": {"memory.oom.group": "1"}}):
+            spec["linux"]["resources"] = single
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([thorcon, "create", "--cgroup-manager", "auto", "demo"],
+                                    cwd=bundle, env=env, capture_output=True, text=True, timeout=10)
+            assert result.returncode and "UserManagerUnavailable" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/demo").exists()
         del spec["linux"]["resources"]
         path.write_text(json.dumps(spec))
     if no_pivot:
@@ -245,7 +250,10 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             if manager == "systemd":
                 for name, value in [("cpu.max", "50000 100000"), ("cpu.weight", "39"),
                                     ("cpu.max.burst", "5000"), ("cpu.idle", "0"),
-                                    ("memory.max", "67108864"), ("pids.max", "32")]:
+                                    ("memory.max", "67108864"), ("memory.low", "16777216"),
+                                    ("memory.min", "4096"), ("memory.high", "50331648"),
+                                    ("memory.swap.max", "33554432"), ("memory.swap.high", "25165824"),
+                                    ("memory.oom.group", "1"), ("pids.max", "32")]:
                     assert (leaf / name).read_text().strip() == value
         else:
             assert active == "none" and not saved.get("cgroup_path")

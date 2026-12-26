@@ -553,12 +553,9 @@ fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void 
                 return error.UnsupportedCpuLimit;
         }
 
-        if (resources.memory) |memory| {
-            var extra = memory;
-            extra.limit = null;
-
-            if (!std.meta.eql(extra, @as(@TypeOf(memory), .{}))) return error.UnsupportedMemoryLimit;
-        }
+        var limits: cgroup.ResourceConfig = .{};
+        try @import("resources.zig").applyMemory(&limits, resources);
+        remaining.unified = null;
         remaining.cpu = null;
         remaining.memory = null;
         remaining.pids = null;
@@ -1372,7 +1369,10 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     linux.resources.?.cpu.?.realtimeRuntime = 100;
     try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
     linux.resources.?.cpu = null;
-    linux.resources.?.memory.?.swap = 100;
+    linux.resources.?.memory.?.reservation = 4096;
+    linux.resources.?.memory.?.swap = 67108864;
+    _ = try validateConfig(cfg, .foreground);
+    linux.resources.?.memory.?.swappiness = 100;
     try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
