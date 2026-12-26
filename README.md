@@ -114,7 +114,7 @@ COMMANDS:
 | UID/GID mapping       | UIDs and GIDs are mapped to the host in rootless mode | ✅    |
 | Rootless              | Running a container without root privileges           | ✅    |
 | Resource limits       | Process resource limit (rlimit)                       | ✅    |
-| Namespace join        | Joining existing namespaces during creation           |       |
+| Namespace join        | Joining existing namespaces during creation           | ✅    |
 | Capabilities          | Configure Linux capabilities                          |       |
 | Seccomp               | Filtering system calls                                |       |
 | Hooks                 | Add custom processing during container creation       |       |

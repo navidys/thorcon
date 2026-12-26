@@ -45,6 +45,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "received %d %d %s", size.ws_row, size.ws_col, buf);
         return 37;
     }
+    if (argc > 1 && !strcmp(argv[1], "hold")) {
+        sleep(30);
+        return 0;
+    }
     if (argc > 1) {
         struct stat ns;
         struct timespec mono, boot;
@@ -160,14 +164,14 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     if no_pivot:
         # A dangling symlink makes the pivot_root staging directory unusable.
         (rootfs / ".oldroot").symlink_to("unused")
-    def cleanup():
-        if json.loads(run("state", "demo"))["status"] != "stopped":
-            run("kill", "demo", "KILL")
+    def cleanup(name="demo"):
+        if json.loads(run("state", name))["status"] != "stopped":
+            run("kill", name, "KILL")
             for _ in range(100):
-                if json.loads(run("state", "demo"))["status"] == "stopped":
+                if json.loads(run("state", name))["status"] == "stopped":
                     break
                 time.sleep(0.02)
-        run("delete", "demo")
+        run("delete", name)
 
     options = ["--cgroup-manager", manager]
     if no_pivot:
@@ -240,6 +244,40 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
         proc = Path("/proc") / str(state["pid"])
+        if manager == "none" and not subids:
+            # Reuse the donor's user namespace and its owned namespaces.
+            joined = json.loads(path.read_text())
+            for key in ("uidMappings", "gidMappings", "timeOffsets"):
+                joined["linux"].pop(key, None)
+            joined.pop("hostname", None)
+            joined["mounts"] = []
+            joined["process"]["args"] = ["/probe", "hold"]
+            names = {"network": "net", "mount": "mnt"}
+            for ns in joined["linux"]["namespaces"]:
+                ns["path"] = str(proc / "ns" / names.get(ns["type"], ns["type"]))
+            join_path = bundle / "join.json"
+            join_path.write_text(json.dumps(joined))
+            bad = json.loads(join_path.read_text())
+            network = next(ns for ns in bad["linux"]["namespaces"] if ns["type"] == "network")
+            network["path"] = str(proc / "ns/ipc")
+            join_path.write_text(json.dumps(bad))
+            result = subprocess.run([thorcon, "create", *options, "-f", str(join_path), "joined"],
+                                    cwd=bundle, env=env, text=True, capture_output=True, timeout=10)
+            assert result.returncode and "WrongNamespaceType" in result.stderr, result.stderr
+            assert not (bundle / "thorcon/joined").exists()
+            join_path.write_text(json.dumps(joined))
+            run("create", *options, "-f", str(join_path), "joined")
+            try:
+                other = json.loads(run("state", "joined"))
+                assert other["pid"] != state["pid"]
+                for ns in joined["linux"]["namespaces"]:
+                    target = Path(ns["path"])
+                    assert target.samefile(Path("/proc") / str(other["pid"]) / "ns" / target.name)
+                run("start", "joined")
+                assert int(run("exec", "joined", "/probe").split()[0]) > 1
+            finally:
+                cleanup("joined")
+            assert json.loads(run("state", "demo"))["status"] == "created"
         # Exec must use the saved limits even after the bundle is edited.
         del spec["process"]["rlimits"]
         path.write_text(json.dumps(spec))

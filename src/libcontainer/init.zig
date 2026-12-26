@@ -8,6 +8,7 @@ const terminal = @import("terminal.zig");
 
 const c = @cImport({
     @cInclude("unistd.h");
+    @cInclude("sys/statvfs.h");
     @cInclude("sys/prctl.h");
 });
 
@@ -17,6 +18,8 @@ pub const InitConfig = struct {
     readonly: bool,
     rootless: bool = false,
     no_pivot: bool = false,
+    shared_mount: bool = false,
+    host_pts: ?u64 = null,
     groups_locked: bool = false,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
@@ -35,18 +38,26 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // 1. Switch roots and apply the ordered OCI mount list.
-    try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
-        .readonly = config.readonly,
-        .rootless = config.rootless,
-        .no_pivot = config.no_pivot,
-    });
+    // A joined mount namespace already has its root and mount tree.
+    // Never pivot, remount or create device nodes in another container.
+    if (config.shared_mount) {
+        var fs: c.struct_statvfs = undefined;
+
+        if (c.chdir("/") != 0 or c.statvfs("/", &fs) != 0) return error.JoinedRootFailed;
+        if (config.readonly and (fs.f_flag & c.ST_RDONLY) == 0) return error.JoinedRootWritable;
+    } else {
+        try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
+            .readonly = config.readonly,
+            .rootless = config.rootless,
+            .no_pivot = config.no_pivot,
+        });
+    }
 
     // 2. Allocate PTY, bind its slave to /dev/console, establish
     //    the controlling terminal and pass the master to the host.
     //    Must occur before changing UID/GID or dropping capabilities.
     if (config.console) |console| {
-        try console.prepareInChild(consoleOwner(config.credentials));
+        try console.prepareInChild(consoleOwner(config.credentials), config.host_pts);
     }
 
     try rlimit.apply(config.rlimits);

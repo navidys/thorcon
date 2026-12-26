@@ -16,6 +16,12 @@ fn overlaps(a: u32, len: u32, b: u32, other_len: u32) bool {
 // Container root must be the caller, so the intermediate can access
 // the caller-owned bundle. The helpers authorize all additional ranges.
 pub fn validate(entries: []const Entry, caller: u32) !void {
+    try validateRanges(entries, caller);
+}
+
+// An existing namespace can map root to a different UID or a larger
+// range. Always check the ranges before translating process credentials.
+fn validateRanges(entries: []const Entry, caller: ?u32) !void {
     if (entries.len == 0 or entries.len > max_entries) return error.UnsupportedIdMapping;
     var root = false;
 
@@ -23,8 +29,8 @@ pub fn validate(entries: []const Entry, caller: u32) !void {
         if (entry.size == 0 or entry.containerID > std.math.maxInt(u32) - entry.size or
             entry.hostID > std.math.maxInt(u32) - entry.size) return error.UnsupportedIdMapping;
 
-        if (entry.containerID == 0) {
-            if (entry.hostID != caller or entry.size != 1) return error.UnsupportedIdMapping;
+        if (entry.containerID == 0 and caller != null) {
+            if (entry.hostID != caller.? or entry.size != 1) return error.UnsupportedIdMapping;
             root = true;
         }
 
@@ -34,7 +40,7 @@ pub fn validate(entries: []const Entry, caller: u32) !void {
         }
     }
 
-    if (!root) return error.UnsupportedIdMapping;
+    if (caller != null and !root) return error.UnsupportedIdMapping;
 }
 
 pub fn contains(entries: []const Entry, id: u32) bool {
@@ -54,7 +60,7 @@ pub fn containerId(entries: []const Entry, host: u32) !u32 {
     return error.UnmappedIdentity;
 }
 
-pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: u32) ![]Entry {
+pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: ?u32) ![]Entry {
     var entries: std.ArrayList(Entry) = .empty;
     defer entries.deinit(a);
     var lines = std.mem.tokenizeScalar(u8, data, '\n');
@@ -70,7 +76,7 @@ pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: u32) ![]Entry {
         if (fields.next() != null or entries.items.len == max_entries) return error.UnsupportedIdMapping;
         try entries.append(a, .{ .containerID = values[0], .hostID = values[1], .size = values[2] });
     }
-    try validate(entries.items, caller);
+    try validateRanges(entries.items, caller);
     return entries.toOwnedSlice(a);
 }
 

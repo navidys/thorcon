@@ -1,6 +1,6 @@
 // src/libcontainer/exec.zig — Linux exec, Zig 0.16.x, libc.
 // Foreground commands with optional input or PTY, and detached commands.
-// Inherit PID-1 environment and effective credentials.
+// Inherit the container process environment and effective credentials.
 const std = @import("std");
 const idmap = @import("idmap.zig");
 const linux = std.os.linux;
@@ -102,7 +102,7 @@ const Target = struct {
     procfd: c_int = -1,
     rootfd: c_int = -1,
     cgfd: c_int = -1,
-    rootless: bool = false,
+    mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
     gid_map: []const idmap.Entry = &.{},
     groups_locked: bool = false,
@@ -203,7 +203,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         defer target.deinit();
 
         if (user) |override| {
-            if (target.rootless and (!idmap.contains(target.uid_map, override.uid) or
+            if (target.mapped_user and (!idmap.contains(target.uid_map, override.uid) or
                 !idmap.contains(target.gid_map, override.gid orelse target.identity.gid)))
                 return error.UnsupportedRootlessCredentials;
             override.apply(&target.identity);
@@ -273,15 +273,16 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (t.procfd < 0) return failed("open container proc directory", error.ProcessNotFound);
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
-    t.rootless = c.geteuid() != 0;
+    const unprivileged = c.geteuid() != 0;
+    t.mapped_user = unprivileged or rec.joined_user;
     const same_user = try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user");
 
-    if (t.rootless == same_user) return error.UnsupportedUserNamespace;
+    if (t.mapped_user == same_user) return error.UnsupportedUserNamespace;
 
-    if (t.rootless) {
-        if (rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
-        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), c.geteuid());
-        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), c.getegid());
+    if (t.mapped_user) {
+        if (unprivileged and rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
+        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), if (rec.joined_user) null else c.geteuid());
+        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), if (rec.joined_user) null else c.getegid());
         const groups = try readProc(a, t.procfd, "setgroups");
         t.groups_locked = std.mem.eql(u8, std.mem.trim(u8, groups, "\n"), "deny");
         t.ns_flags |= c.CLONE_NEWUSER;
@@ -332,12 +333,12 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     while (numbers.next()) |number| last = number;
 
-    if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
+    if (!rec.joined_pid and !std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
-    if (!t.rootless) t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
+    if (!t.mapped_user) t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
 
-    if (t.rootless) {
+    if (t.mapped_user) {
         t.identity.uid = try idmap.containerId(t.uid_map, t.identity.uid);
         t.identity.gid = try idmap.containerId(t.gid_map, t.identity.gid);
 
@@ -346,7 +347,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         }
     }
 
-    if (!t.rootless or rec.cgroup_manager == .systemd) {
+    if (!unprivileged or rec.cgroup_manager == .systemd) {
         const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
         t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
 
@@ -400,14 +401,14 @@ fn stage(
     closeFd(&target.cgfd);
 
     // Join the verified namespaces atomically, including the user
-    // namespace that owns the rootless container's other namespaces.
+    // namespace that owns the container's other namespaces.
     if (c.setns(target.pidfd, target.ns_flags) != 0)
         childFail("setns(container pidfd)", 125);
     closeFd(&target.pidfd);
 
     // A mapped nonzero UID owns init's environ. Read through the pinned
     // proc directory once we have privileges in its user namespace.
-    if (target.rootless) {
+    if (target.mapped_user) {
         // The stage exits via _exit after supervising the command.
         var env_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const a = env_arena.allocator();

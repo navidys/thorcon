@@ -89,6 +89,17 @@ pub const Config = struct {
             oci_spec.root.path,
         );
 
+        var shared_mount = false;
+
+        if (oci_spec.linux) |linux| {
+            for (linux.namespaces orelse &.{}) |ns| {
+                if (ns.type == .Mount and ns.path != null) shared_mount = true;
+            }
+        }
+
+        if (shared_mount and oci_spec.mounts != null and oci_spec.mounts.?.len != 0)
+            return error.MountsInJoinedNamespace;
+
         const proc = oci_spec.process.?;
         const args = proc.args.?;
 
@@ -125,7 +136,7 @@ pub const Config = struct {
             .bundle_path = bundle,
             .config_path = runspec,
             .rootfs_path = rootfs_path,
-            .mounts = try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, proc.terminal orelse false),
+            .mounts = if (shared_mount) &.{} else try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, proc.terminal orelse false),
 
             .process_path = process_path,
             .cwd = cwd,
