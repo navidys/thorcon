@@ -23,6 +23,7 @@ pub const RootfsError = error{
     MkdirFailed,
     ChdirFailed,
     PivotRootFailed,
+    ChrootFailed,
     RemoveFailed,
     DeviceCreationFailed,
     SymlinkFailed,
@@ -181,7 +182,7 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
     return result;
 }
 
-// Clone host bind sources before pivot_root. Detached mount descriptors
+// Clone host bind sources before switching roots. Detached mount descriptors
 // remain usable after the old root has been unmounted.
 pub fn cloneBind(m: *MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
@@ -254,12 +255,23 @@ fn applyMount(m: MountConfig) !void {
     }
 }
 
+pub const SetupOptions = struct {
+    readonly: bool,
+    rootless: bool,
+    no_pivot: bool = false,
+};
+
 pub fn setup(
     rootfs_path: [*:0]const u8,
     mounts: []MountConfig,
     readonly: bool,
     rootless: bool,
 ) !void {
+    return setupWithOptions(rootfs_path, mounts, .{ .readonly = readonly, .rootless = rootless });
+}
+
+pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, options: SetupOptions) !void {
+    const rootless = options.rootless;
     std.log.debug(
         "setup rootfs: {s}",
         .{rootfs_path},
@@ -283,7 +295,7 @@ pub fn setup(
         if (m.filesystem == null) try cloneBind(m);
     }
 
-    // Pin host devices before pivot_root. User namespaces cannot mknod.
+    // Pin host devices before switching roots. User namespaces cannot mknod.
     var device_mounts = [_]MountConfig{.{ .target = "" }} ** devices.len;
     defer for (device_mounts) |m| {
         if (m.tree >= 0) _ = c.close(m.tree);
@@ -306,21 +318,29 @@ pub fn setup(
     // 3. Enter the new root filesystem.
     try changeDirectory(rootfs_path);
 
-    // 4. Prepare the old-root directory.
-    try makeDirectory(".oldroot", 0o700);
+    if (options.no_pivot) {
+        // Move the private bind mount over / before changing the process
+        // root. Both "." and the new root refer to the same mount.
+        try mountFilesystem(.{ .source = ".", .target = "/", .flags = c.MS_MOVE });
 
-    // 5. Switch to the container root filesystem.
-    if (pivot_root(".", ".oldroot") != 0) {
-        logErrno("pivot_root", rootfs_path);
-        return error.PivotRootFailed;
+        if (c.chroot(".") != 0) {
+            logErrno("chroot", rootfs_path);
+            return error.ChrootFailed;
+        }
+    } else {
+        try makeDirectory(".oldroot", 0o700);
+
+        if (pivot_root(".", ".oldroot") != 0) {
+            logErrno("pivot_root", rootfs_path);
+            return error.PivotRootFailed;
+        }
     }
 
-    // 6. Change working directory to the new root.
+    // chroot does not change the working directory.
     try changeDirectory("/");
 
-    // Linux checks for visible procfs and sysfs mounts when mounting
-    // them inside a user namespace. Keep the old tree until then.
-    if (!rootless) try detachOldRoot();
+    // User namespaces require visible procfs and sysfs mounts during setup.
+    if (!options.no_pivot and !rootless) try detachOldRoot();
 
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
@@ -341,8 +361,8 @@ pub fn setup(
         }
     }
 
-    if (rootless) try detachOldRoot();
-    if (readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
+    if (!options.no_pivot and rootless) try detachOldRoot();
+    if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
 }
 

@@ -8,6 +8,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
         \\-b, --bundle <str>  path to the root of the bundle dir
+        \\  --no-pivot        do not use pivot_root
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
         \\-f, --config <str>  override the config file name
@@ -55,6 +56,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         .cgroup_manager = std.meta.stringToEnum(libcontainer.cgroup.Manager, res.args.@"cgroup-manager" orelse "auto") orelse
             return error.InvalidCgroupManager,
         .spec = runtimeConfig,
+        .no_pivot = res.args.@"no-pivot" != 0,
         .state_root = root_dir,
         .console_socket = res.args.@"console-socket",
     };
@@ -70,6 +72,7 @@ fn usage(io: std.Io) !void {
         \\Usage: thorcon [OPTION...] create [OPTION...] CONTAINER
         \\
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
+        \\      --no-pivot               do not use pivot_root
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\      --cgroup-manager=MODE    auto (default), cgroupfs (root), systemd or none (rootless)
         \\  -f, --config=PATH            override the config file name

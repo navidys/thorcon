@@ -97,7 +97,7 @@ COMMANDS:
 
 | Feature               | Description                                           | State |
 | --------------------- | ----------------------------------------------------- | ----- |
-| chroot                | Run with special root directory                       |       |
+| chroot                | Use `create --no-pivot` to switch roots with chroot   | ✅    |
 | pivot_root            | Change the root directory                             | ✅    |
 | Mounts                | Mount files and directory to container                | ✅    |
 | Namespaces            | Isolation of various resources                        | ✅    |

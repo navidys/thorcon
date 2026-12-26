@@ -10,6 +10,8 @@ import time
 thorcon = Path(__file__).resolve().parents[1] / "zig-out/bin/thorcon"
 probe = r"""
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -30,6 +32,13 @@ int main(int argc, char **argv) {
         return 1;
     if (access("/.oldroot", F_OK) == 0 || access("/dev/null", W_OK))
         return 2;
+    struct stat root;
+    struct statvfs fs;
+    const char *expected = getenv("EXPECTED_ROOT_INODE");
+    if (!expected || stat("/", &root) || root.st_ino != strtoull(expected, NULL, 10))
+        return 4;
+    if (statvfs("/", &fs) || !(fs.f_flag & ST_RDONLY))
+        return 5;
     if (getpid() == 1)
         sleep(30);
     else
@@ -39,7 +48,7 @@ int main(int argc, char **argv) {
 """
 
 
-def test_rootless(bundle, subids, manager, no_bus, time_ns):
+def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     env = {**os.environ, "XDG_RUNTIME_DIR": str(bundle)}
     if no_bus:
         env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bundle / "missing-bus")
@@ -68,6 +77,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns):
             "boottime": {"secs": 240},
         }
     spec["process"].update(terminal=False, args=["/probe"])
+    spec["process"]["env"].append(f"EXPECTED_ROOT_INODE={rootfs.stat().st_ino}")
     if subids:
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
     if manager == "systemd" or no_bus:
@@ -89,11 +99,16 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns):
             assert not (bundle / "thorcon/demo").exists()
         del spec["linux"]["resources"]
         path.write_text(json.dumps(spec))
-    run("create", "--cgroup-manager", manager, "demo")
+    if no_pivot:
+        # A dangling symlink makes the pivot_root staging directory unusable.
+        (rootfs / ".oldroot").symlink_to("unused")
+    run("create", "--cgroup-manager", manager, *(["--no-pivot"] if no_pivot else []), "demo")
     try:
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
         proc = Path("/proc") / str(state["pid"])
+        if no_pivot:
+            assert (rootfs / ".oldroot").is_symlink()
         for kind, host in [("uid", os.geteuid()), ("gid", os.getegid())]:
             mappings = spec["linux"][kind + "Mappings"]
             assert len(mappings) == (2 if subids else 1)
@@ -174,9 +189,11 @@ if __name__ == "__main__":
                         help="test automatic fallback and rejected limits without a user bus")
     parser.add_argument("--time", action="store_true",
                         help="exercise OCI time namespaces and clock offsets")
+    parser.add_argument("--no-pivot", action="store_true",
+                        help="exercise chroot instead of pivot_root")
     args = parser.parse_args()
     if args.no_bus and args.manager != "auto":
         parser.error("--no-bus requires --manager auto")
     for subids in ([False, True] if args.subids else [False]):
         with tempfile.TemporaryDirectory() as directory:
-            test_rootless(Path(directory), subids, args.manager, args.no_bus, args.time)
+            test_rootless(Path(directory), subids, args.manager, args.no_bus, args.time, args.no_pivot)

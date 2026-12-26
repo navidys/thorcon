@@ -36,6 +36,7 @@ const c = @cImport({
 });
 
 pub const RuntimeConfig = struct {
+    no_pivot: bool = false,
     container_id: []const u8,
     cgroup_manager: cgroup.Manager = .auto,
     cgroup_parent: []const u8 = "/sys/fs/cgroup/thorcon",
@@ -586,7 +587,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
             return error.UnsupportedNamespace;
     }
 
-    // The current rootfs implementation pivots root, mounts proc and
+    // The rootfs setup switches roots, mounts proc and
     // creates an isolated /dev/mqueue. Require dedicated namespaces.
     if (!ns.new_mount or !ns.new_pid or !ns.new_ipc)
         return error.UnsupportedNamespace;
@@ -798,7 +799,7 @@ fn launchLocked(
     }
 
     // Save the original host mount namespace identity. Check after clone,
-    // before release: pivot_root must never run in the runtime namespace.
+    // before release: rootfs setup must never run in the runtime namespace.
     const host_mount = try namespaceIdentity("/proc/self/ns/mnt");
 
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
@@ -829,6 +830,7 @@ fn launchLocked(
 
             const init_config = init.InitConfig{
                 .rootfs_path = config.spec.rootfs_path,
+                .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
                 .readonly = config.spec.readonlyRootfs(),
                 .process = .{

@@ -15,6 +15,7 @@ pub const InitConfig = struct {
     mounts: []rootfs.MountConfig,
     readonly: bool,
     rootless: bool = false,
+    no_pivot: bool = false,
     groups_locked: bool = false,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
@@ -32,8 +33,12 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // 1. Pivot and apply the ordered OCI mount list.
-    try rootfs.setup(config.rootfs_path, config.mounts, config.readonly, config.rootless);
+    // 1. Switch roots and apply the ordered OCI mount list.
+    try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
+        .readonly = config.readonly,
+        .rootless = config.rootless,
+        .no_pivot = config.no_pivot,
+    });
 
     // 2. Allocate PTY, bind its slave to /dev/console, establish
     //    the controlling terminal and pass the master to the host.
