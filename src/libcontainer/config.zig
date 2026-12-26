@@ -194,9 +194,15 @@ pub const Config = struct {
         const resources = linux.resources orelse
             return limits;
 
+        if (resources.network != null) return error.UnsupportedNetworkLimit;
+        if (resources.intelRdt != null) return error.UnsupportedIntelRdtLimit;
+
         // CPU controller
         if (resources.cpu) |cpu| {
+            if (cpu.period != null and cpu.quota == null) return error.UnsupportedCpuLimit;
+
             if (cpu.quota) |quota| {
+                if (quota == 0) return error.InvalidCpuQuota;
                 limits.cpu_quota = try parseLimit(quota);
             }
 

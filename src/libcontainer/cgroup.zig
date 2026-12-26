@@ -46,7 +46,8 @@ pub const Manager = enum {
         return switch (self) {
             .auto => if (rootless) .systemd else .cgroupfs,
             .cgroupfs => if (rootless) error.InvalidCgroupManager else .cgroupfs,
-            .systemd, .none => if (rootless) self else error.InvalidCgroupManager,
+            .systemd => .systemd,
+            .none => if (rootless) .none else error.InvalidCgroupManager,
         };
     }
 };
@@ -636,7 +637,7 @@ test "manager selection preserves rootful ownership and rootless isolation" {
     try std.testing.expectEqual(Manager.none, try Manager.none.select(true));
     try std.testing.expectError(error.InvalidCgroupManager, Manager.cgroupfs.select(true));
     try std.testing.expectError(error.InvalidCgroupManager, Manager.none.select(false));
-    try std.testing.expectError(error.InvalidCgroupManager, Manager.systemd.select(false));
+    try std.testing.expectEqual(Manager.systemd, try Manager.systemd.select(false));
 }
 
 // Check controller availability.

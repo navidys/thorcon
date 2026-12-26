@@ -52,7 +52,7 @@ fn usage(io: std.Io) !void {
         \\Usage: thorcon [OPTION...] run [OPTION...] CONTAINER
         \\
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
-        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root), systemd or none (rootless)
+        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root only), systemd or none (rootless only)
         \\  -f, --config=PATH            override the config file name
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\  -d, --detach                 detach from the parent
