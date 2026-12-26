@@ -8,6 +8,7 @@ pub const mounts = @import("mounts.zig");
 pub const namespace = @import("namespace.zig");
 pub const process = @import("process.zig");
 pub const ps = @import("ps.zig");
+pub const rlimit = @import("rlimit.zig");
 pub const rootfs = @import("rootfs.zig");
 pub const runtime = @import("runtime.zig");
 pub const spec = @import("spec.zig");

@@ -611,10 +611,12 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, pid:
     errdefer _ = c.close(fd);
 
     var fs: c.struct_statfs = undefined;
+
     if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270)
         return error.InvalidFilesystem;
 
     const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
     if (procs < 0) return error.OpenFailed;
 
     const stream = c.fdopen(procs, "r") orelse {
@@ -624,8 +626,10 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, pid:
     defer _ = c.fclose(stream);
 
     var line: [32]u8 = undefined;
+
     while (c.fgets(&line, line.len, stream) != null) {
         const member = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n"), 10);
+
         if (member == pid) return fd;
     }
 
@@ -642,6 +646,7 @@ fn readAt(dir: c_int, name: [*:0]const u8, buf: []u8) ![]const u8 {
 
     while (true) {
         const n = c.read(fd, buf.ptr, buf.len);
+
         if (n > 0) return buf[0..@intCast(n)];
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         return error.ReadFailed;
@@ -673,6 +678,7 @@ pub fn requestFreeze(dir: c_int, frozen: bool) !void {
 
 pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
     var remaining = timeout_ms;
+
     while (true) {
         var buf: [512]u8 = undefined;
         const events = try readAt(dir, "cgroup.events", &buf);
@@ -729,10 +735,12 @@ test "resource configuration writes control values and rejects invalid CPU limit
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
 
     const names = [_][]const u8{ "cpu.max", "memory.max", "memory.high", "memory.swap.max", "pids.max" };
+
     for (names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
 
     try group.configure(.{ .cpu_quota = 50000, .memory_max = 4096, .memory_high = 2048, .memory_swap_max = 0, .pids_max = 12 });
     var buffer: [128]u8 = undefined;
+
     for (names, [_][]const u8{ "50000 100000", "4096", "2048", "0", "12" }) |name, expected| {
         try std.testing.expectEqualStrings(expected, try group.readControl(name, &buffer));
     }

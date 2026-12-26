@@ -151,6 +151,7 @@ fn resetSignalDispositions() ProcessError!void {
     // exec resets caught handlers but *preserves* ignored dispositions.
     // Reset both categories, including inherited SIGPIPE/SIGCHLD ignores.
     var sig: c_int = 1;
+
     while (sig < c.NSIG) : (sig += 1) {
         if (sig == c.SIGKILL or sig == c.SIGSTOP)
             continue;

@@ -4,6 +4,7 @@
 const std = @import("std");
 const idmap = @import("idmap.zig");
 const linux = std.os.linux;
+const rlimit = @import("rlimit.zig");
 const state = @import("state.zig");
 const process = @import("process.zig");
 const terminal = @import("terminal.zig");
@@ -62,6 +63,7 @@ const ExecUser = struct {
 
     fn parseId(comptime T: type, value: []const u8) !T {
         if (value.len == 0) return error.InvalidExecUser;
+
         for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidExecUser;
         const id = std.fmt.parseInt(T, value, 10) catch return error.InvalidExecUser;
         // Linux treats (uid_t)-1 and (gid_t)-1 as "leave unchanged".
@@ -106,6 +108,7 @@ const Target = struct {
     groups_locked: bool = false,
     ns_flags: c_int = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWIPC,
     identity: Identity = undefined,
+    rlimits: []const rlimit.Limit = &.{},
     envp: [*:null]?[*:0]u8 = undefined,
 
     fn deinit(self: *Target) void {
@@ -227,6 +230,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         // Verify that the PID1 pidfd is still live immediately before
         // placing the stage in the existing container cgroup.
         try ensureAlive(target.pidfd);
+
         if (target.cgfd >= 0) try attach(target.cgfd, pid);
         try ensureAlive(target.pidfd);
         try release(gate[1]);
@@ -251,7 +255,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 }
 
 fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment) !Target {
-    var t: Target = .{};
+    var t: Target = .{ .rlimits = rec.rlimits };
     errdefer t.deinit();
 
     const raw = linux.syscall2(.pidfd_open, @intCast(rec.pid), 0);
@@ -271,6 +275,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     t.rootless = c.geteuid() != 0;
     const same_user = try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user");
+
     if (t.rootless == same_user) return error.UnsupportedUserNamespace;
 
     if (t.rootless) {
@@ -324,6 +329,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     const ns_pids = try field(status, "NSpid:");
     var numbers = std.mem.tokenizeAny(u8, ns_pids, " \t");
     var last: []const u8 = "";
+
     while (numbers.next()) |number| last = number;
 
     if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
@@ -334,6 +340,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (t.rootless) {
         t.identity.uid = try idmap.containerId(t.uid_map, t.identity.uid);
         t.identity.gid = try idmap.containerId(t.gid_map, t.identity.gid);
+
         if (!t.groups_locked) {
             for (t.identity.groups) |*group| group.* = try idmap.containerId(t.gid_map, group.*);
         }
@@ -475,6 +482,8 @@ fn stage(
 }
 
 fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: c_int) noreturn {
+    rlimit.apply(target.rlimits) catch childFail("apply exec rlimits", 125);
+
     // Fail closed rather than add host privilege to an exec command.
     // Drop all bounding/ambient/permitted/effective capabilities.
     // This is intentionally stricter than normal OCI process capabilities.
@@ -535,6 +544,7 @@ fn sendStatus(fd: c_int, code: u8) void {
 // closes the writer on success or sends the failure status on return.
 fn detachedStatus(fd: c_int) !u8 {
     var ready = false;
+
     while (true) {
         var code: u8 = undefined;
         const n = c.read(fd, &code, 1);
@@ -566,6 +576,7 @@ fn parseIdentity(a: std.mem.Allocator, status: []const u8) !Identity {
     const gid = try effectiveId(c.gid_t, try field(status, "Gid:"));
     var groups: std.ArrayList(c.gid_t) = .empty;
     var tokens = std.mem.tokenizeAny(u8, try field(status, "Groups:"), " \t");
+
     while (tokens.next()) |value| {
         const g = try std.fmt.parseInt(c.gid_t, value, 10);
 
@@ -586,6 +597,7 @@ fn effectiveId(comptime T: type, bytes: []const u8) !T {
 
 fn field(status: []const u8, name: []const u8) ![]const u8 {
     var lines = std.mem.splitScalar(u8, status, '\n');
+
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, name))
             return std.mem.trim(u8, line[name.len..], " \t\r");
@@ -611,6 +623,7 @@ fn environmentOverrides(a: std.mem.Allocator, entries: []const []const u8) !Envi
 fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const Environment) ![*:null]?[*:0]u8 {
     var items: std.ArrayList(?[*:0]u8) = .empty;
     var it = std.mem.splitScalar(u8, bytes, 0);
+
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
         const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
@@ -634,6 +647,7 @@ fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
     defer _ = c.close(fd);
     var data: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
+
     while (true) {
         const n = c.read(fd, &buf, buf.len);
 
@@ -661,6 +675,7 @@ fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
     }
     defer _ = c.close(fd);
     var buf: [8192]u8 = undefined;
+
     while (true) {
         const n = c.read(fd, &buf, buf.len);
 
@@ -694,6 +709,7 @@ fn sameNamespace(dir: c_int, name: [*:0]const u8, self: [*:0]const u8) !bool {
 
 fn ensureAlive(fd: c_int) !void {
     var p: c.struct_pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+
     while (true) {
         const n = c.poll(&p, 1, 0);
 
@@ -711,6 +727,7 @@ fn attach(fd: c_int, pid: c_int) !void {
     defer _ = c.close(procs);
     var buf: [32]u8 = undefined;
     const value = try std.fmt.bufPrint(&buf, "{d}\n", .{pid});
+
     while (true) {
         const n = c.write(procs, value.ptr, value.len);
 
@@ -722,6 +739,7 @@ fn attach(fd: c_int, pid: c_int) !void {
 
 fn release(fd: c_int) !void {
     const token: u8 = 1;
+
     while (true) {
         const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
 
@@ -733,6 +751,7 @@ fn release(fd: c_int) !void {
 
 fn receiveRelease(fd: c_int) !void {
     var token: u8 = 0;
+
     while (true) {
         const n = c.read(fd, &token, 1);
 
@@ -765,6 +784,7 @@ const Signals = struct {
         var old: c.sigset_t = undefined;
 
         if (c.sigemptyset(&set) != 0) return error.SignalSetupFailed;
+
         for ([_]c_int{ c.SIGCHLD, c.SIGINT, c.SIGTERM, c.SIGHUP, c.SIGQUIT, c.SIGUSR1, c.SIGUSR2, c.SIGPIPE, c.SIGWINCH }) |sig| {
             if (c.sigaddset(&set, sig) != 0) return error.SignalSetupFailed;
         }
@@ -1018,6 +1038,7 @@ fn drainPty(master: *c_int, iterations: usize) !void {
         }
         const count: usize = @intCast(n);
         var offset: usize = 0;
+
         while (offset < count) {
             const written = c.write(1, buf[offset..count].ptr, count - offset);
 
@@ -1047,6 +1068,7 @@ fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
         }
         const size: usize = @intCast(n);
         var offset: usize = 0;
+
         while (offset < size) {
             const written = c.write(destination, buf[offset..size].ptr, size - offset);
 
@@ -1072,6 +1094,7 @@ fn prctl(option: usize, arg: usize) !void {
 
 fn dropBounding() !void {
     var cap: usize = 0;
+
     while (cap < 64) : (cap += 1) {
         const raw = linux.syscall5(.prctl, c.PR_CAPBSET_READ, cap, 0, 0, 0);
         const e = sysErrno(raw);
@@ -1102,6 +1125,7 @@ fn cancelAndReap(pid: c_int) void {
         if (std.c._errno().* != c.EINTR) return;
     }
     _ = c.kill(pid, c.SIGKILL);
+
     while (c.waitpid(pid, null, 0) < 0) {
         if (std.c._errno().* != c.EINTR) break;
     }

@@ -44,6 +44,7 @@ pub fn collect(arena: std.mem.Allocator, io: Io, root: []const u8, id: []const u
 fn snapshot(a: std.mem.Allocator, io: Io, proc: Io.Dir, ns: Io.File.INode) ![]Row {
     var rows: std.ArrayList(Row) = .empty;
     var iter = proc.iterate();
+
     while (try iter.next(io)) |entry| {
         const pid = std.fmt.parseInt(u32, entry.name, 10) catch continue;
         // Pin this /proc directory so PID reuse cannot change the process
@@ -74,6 +75,7 @@ fn readRow(a: std.mem.Allocator, io: Io, proc: Io.Dir, name: []const u8, pid: u3
 
 fn field(status: []const u8, key: []const u8) ![]const u8 {
     var lines = std.mem.splitScalar(u8, status, '\n');
+
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, key))
             return std.mem.trimStart(u8, line[key.len..], " \t");
@@ -87,6 +89,7 @@ fn parseStatus(a: std.mem.Allocator, host: u32, status: []const u8) !Row {
     const uid = try std.fmt.parseInt(u32, ids.next() orelse return error.InvalidProcStatus, 10);
     var pids = std.mem.tokenizeAny(u8, try field(status, "NSpid:"), " \t");
     var pid: u32 = 0;
+
     while (pids.next()) |value| pid = try std.fmt.parseInt(u32, value, 10);
     const st = try field(status, "State:");
 

@@ -97,7 +97,7 @@ COMMANDS:
 
 | Feature               | Description                                           | State |
 | --------------------- | ----------------------------------------------------- | ----- |
-| chroot                | Use `create --no-pivot` to switch roots with chroot   | ✅    |
+| chroot                | Use chroot instead of pivot_root                      | ✅    |
 | pivot_root            | Change the root directory                             | ✅    |
 | Mounts                | Mount files and directory to container                | ✅    |
 | Namespaces            | Isolation of various resources                        | ✅    |
@@ -105,7 +105,7 @@ COMMANDS:
 | Systemd cgroup driver | Setting up a cgroup using systemd                     | ✅    |
 | UID/GID mapping       | UIDs and GIDs are mapped to the host in rootless mode | ✅    |
 | Rootless              | Running a container without root privileges           | ✅    |
-| Resource limits       | Process resource limit (rlimit)                       |       |
+| Resource limits       | Process resource limit (rlimit)                       | ✅    |
 | Namespace join        | Joining existing namespaces during creation           |       |
 | Capabilities          | Configure Linux capabilities                          |       |
 | Seccomp               | Filtering system calls                                |       |

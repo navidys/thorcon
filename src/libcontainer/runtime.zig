@@ -521,23 +521,28 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
 fn validateRootlessResources(resources: anytype, manager: cgroup.Manager) !void {
     // Reject every unsupported field, including future OCI additions.
     var remaining = resources;
+
     if (manager == .systemd) {
         if (resources.cpu) |cpu| {
             var extra = cpu;
             extra.quota = null;
             extra.period = null;
+
             if (!std.meta.eql(extra, @as(@TypeOf(cpu), .{})) or (cpu.period != null and cpu.quota == null))
                 return error.UnsupportedCpuLimit;
         }
+
         if (resources.memory) |memory| {
             var extra = memory;
             extra.limit = null;
+
             if (!std.meta.eql(extra, @as(@TypeOf(memory), .{}))) return error.UnsupportedMemoryLimit;
         }
         remaining.cpu = null;
         remaining.memory = null;
         remaining.pids = null;
     }
+
     inline for (std.meta.fields(@TypeOf(remaining))) |field| {
         if (@field(remaining, field.name) != null) {
             std.log.warn("rootless {s} mode cannot enforce linux.resources.{s}", .{ @tagName(manager), field.name });
@@ -626,6 +631,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                 }
             }
         }
+
         if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
 
         if (ns.new_user) {
@@ -633,14 +639,17 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                 try idmap.validate(entries, c.geteuid());
                 ns.uid_map = entries;
             }
+
             if (linux.gidMappings) |entries| {
                 try idmap.validate(entries, c.getegid());
                 ns.gid_map = entries;
             }
 
             const creds = config.spec.credentials();
+
             if (!idmap.contains(ns.uid_map, creds.uid) or !idmap.contains(ns.gid_map, creds.gid))
                 return error.UnsupportedRootlessCredentials;
+
             for (creds.additional_gids) |gid| {
                 if (ns.gid_map.len <= 1 or !idmap.contains(ns.gid_map, gid))
                     return error.UnsupportedRootlessCredentials;
@@ -650,6 +659,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                 std.log.warn("rootless mode cannot use linux.cgroupsPath in {s}", .{config.spec.config_path});
                 return error.RootlessCgroupUnsupported;
             }
+
             if (linux.resources) |resources| try validateRootlessResources(resources, manager);
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
             return error.UnsupportedNamespace;
@@ -691,6 +701,7 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
     const manager = try config.cgroup_manager.select(ns_config.new_user);
     rec.cgroup_manager = manager;
 
@@ -840,6 +851,7 @@ fn launchLocked(
                     .cwd = config.spec.cwd,
                 },
                 .credentials = config.spec.credentials(),
+                .rlimits = rec.rlimits,
                 .rootless = ns_config.new_user,
                 .groups_locked = ns_config.new_user and ns_config.gid_map.len <= 1,
                 .console = if (console) |*con| con else null,
@@ -894,6 +906,7 @@ fn launchLocked(
                     rec.cgroup_manager = .none;
                     break :fallback null;
                 };
+
                 if (scope) |parent| {
                     cg_opt = try cgroup.create(allocator, parent, config.container_id);
                     const cg = &cg_opt.?;
@@ -1111,6 +1124,7 @@ fn cancelChild(pid: c_int) bool {
         std.log.err("cancel child failed: errno={d}", .{std.c._errno().*});
         return false;
     }
+
     while (true) {
         if (c.waitpid(pid, null, 0) == pid) return true;
         const err = std.c._errno().*;
@@ -1122,6 +1136,7 @@ fn cancelChild(pid: c_int) bool {
 
 fn releaseChild(fd: c_int) !void {
     const token: u8 = 1;
+
     while (true) {
         const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
 

@@ -104,6 +104,7 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, ac
 
 fn wait(pid: c_int) !void {
     var status: c_int = 0;
+
     while (c.waitpid(pid, &status, 0) < 0) {
         if (std.c._errno().* != c.EINTR) return error.WaitFailed;
     }
@@ -217,6 +218,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
     var buf: [4096]u8 = undefined;
     var parts = std.mem.splitScalar(u8, std.mem.span(item.target)[1..], '/');
     var name = try std.fmt.bufPrintZ(&buf, "{s}", .{parts.first()});
+
     while (parts.next()) |next| {
         const fd = try openEntry(parent, name.ptr, action == .add, false, root_id);
         _ = c.close(parent);

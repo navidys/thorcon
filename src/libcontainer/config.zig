@@ -253,6 +253,8 @@ fn validate(spec: *const Spec) !void {
     const proc = spec.process orelse
         return error.MissingProcess;
 
+    try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
+
     const args = proc.args orelse
         return error.MissingProcessArgs;
 
