@@ -37,7 +37,7 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
 
     var cap_empty = [_]ocispec.runtime.Capability{};
 
-    const capablities = ocispec.runtime.LinuxCapabilities{
+    const capabilities = ocispec.runtime.LinuxCapabilities{
         .bounding = &cap_common,
         .effective = &cap_common,
         .inheritable = &cap_empty,
@@ -115,7 +115,7 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
             .env = &env,
             .noNewPrivileges = true,
             .rlimits = &rlimits,
-            .capabilities = capablities,
+            .capabilities = capabilities,
         },
         .root = .{},
         .hostname = "thorcon",
