@@ -116,8 +116,8 @@ COMMANDS:
 | Resource limits       | Process resource limit (rlimit)                       | ✅    |
 | Namespace join        | Joining existing namespaces during creation           | ✅    |
 | Capabilities          | Configure Linux capabilities                          | ✅    |
-| Seccomp               | Filtering system calls                                |       |
 | Hooks                 | Add custom processing during container creation       |       |
+| Seccomp               | Filtering system calls                                |       |
 | Compliance            | Compliance with OCI Runtime Spec	                    |       |
 | CRIU Integration      | Functionality to checkpoint/restore containers        |       |
 | Podman                | Running via Podman                                    |       |
