@@ -5,10 +5,12 @@
 [![awesome](https://awesome.re/mentioned-badge.svg)](https://github.com/zigcc/awesome-zig)
 
 # thorcon
-Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig
+Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig.
+The project is inspired from [crun](https://github.com/containers/crun) and [youki](https://github.com/youki-dev/youki)
 
 `NOTE:` we are in early phase of development and feel free to contribute.
 check available [commands](#commands) and [features](#features) (feel free to contribute)
+
 
 ## Design and implementation
 <p align="center">
@@ -39,10 +41,13 @@ $ podman export $(podman create busybox) | tar -C rootfs -xvf -
 $ cd $OLDPWD
 ```
 
-2. prepare container config file
+2. generate and prepare container config file
 
-Copy sample [config.json](docs/config.json) under /tmp/busybox01/
-Edit config.json and modify process section to run sleep 30
+```
+./bin/thorcon spec -b /tmp/busybox01/
+```
+
+edit /tmp/busybox01/config.json and modify process section to run sleep 30
 ```
   "process": {
     ...
@@ -75,6 +80,7 @@ COMMANDS:
         pause    - freeze all processes in a container
         ps       - show processes in a container
         resume   - resume all processes in a paused container
+        spec     - generate a configuration file
         start    - start a container
         state    - output the state of a container
 
@@ -95,12 +101,12 @@ COMMANDS:
 | Namespaces            | Isolation of various resources                  | ✅    |
 | Cgroups v2            | Improved version of v1                          | 🔶    |
 | Systemd cgroup driver | Setting up a cgroup using systemd               |       |
-| User namespaces       |                                                 |       |
-| UID/GID mapping       |                                                 |       |
+| User namespaces       |                                                 | 🔶    |
+| UID/GID mapping       |                                                 | 🔶    |
 | Joining existing namespaces during |                                    |       |
 | Time namespaces       |                                                 |       |
 | Resource limits (rlimits) |                                             |       |
-| Capabilities configuration |                                            | 🔶    |
+| Capabilities configuration |                                            |       |
 | Seccomp               | Filtering system calls                          |       |
 | Hooks                 | Add custom processing during container creation |       |
 | Rootless              | Running a container without root privileges     |       |

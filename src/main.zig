@@ -11,6 +11,7 @@ const mounts = @import("cli/mounts.zig");
 const exec = @import("cli/exec.zig");
 const pause = @import("cli/pause.zig");
 const ps = @import("cli/ps.zig");
+const spec = @import("cli/spec.zig");
 
 const VERSION: []const u8 = "0.1.0-dev";
 
@@ -27,6 +28,7 @@ const SubCommands = enum {
     pause,
     @"resume",
     ps,
+    spec,
 };
 
 const main_parsers = .{
@@ -91,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
             const exit_code = try exec.exec(init, &iter, res);
             std.process.exit(exit_code);
         },
+        .spec => try spec.exec(init, &iter, res),
     }
 }
 
@@ -108,6 +111,7 @@ fn usage(io: std.Io) !void {
         \\        pause    - freeze all processes in a container
         \\        ps       - show processes in a container
         \\        resume   - resume all processes in a paused container
+        \\        spec     - generate a configuration file
         \\        start    - start a container
         \\        state    - output the state of a container
         \\
