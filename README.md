@@ -66,10 +66,6 @@ edit /tmp/busybox01/config.json and modify process section to run sleep 30
 ./bin/thorcon run -b /tmp/busybox01 cnt01
 ```
 
-`run` returns the container’s exit code and removes its state on exit. Use `--keep` to retain the stopped state or `--detach` to return after startup. In both cases, use `thorcon delete cnt01` after the container stops.
-
-For an interactive BusyBox shell, set `process.terminal` to `true` and `process.args` to `["/bin/sh"]` in `config.json`. Run the same foreground command. Thorcon allocates a PTY, forwards input and output, tracks terminal size changes, and restores your terminal on exit. With `--console-socket`, the external receiver handles the PTY instead. Detached terminal containers require this receiver.
-
 You can also create and start the container separately.
 
 ```
