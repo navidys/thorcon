@@ -50,6 +50,7 @@ $ cd $OLDPWD
 edit /tmp/busybox01/config.json and modify process section to run sleep 30
 ```
   "process": {
+    "terminal": false,
     ...
     "args": [
       "sleep", "30"
