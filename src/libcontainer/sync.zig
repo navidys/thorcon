@@ -104,6 +104,7 @@ const Deadline = struct {
     fn remaining(self: Deadline) SyncError!c_int {
         const end = self.end_ms orelse return -1;
         const now = try nowMs();
+
         if (now >= end) return 0;
         return @intCast(@min(end - now, @as(u64, std.math.maxInt(c_int))));
     }
@@ -116,6 +117,7 @@ const Deadline = struct {
 
 fn nowMs() SyncError!u64 {
     var ts: c.struct_timespec = undefined;
+
     if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0)
         return fail("clock_gettime", std.c._errno().*, error.ClockFailed);
     return @as(u64, @intCast(ts.tv_sec)) * 1000 +
@@ -132,13 +134,17 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
     while (true) {
         var pfd: c.struct_pollfd = .{ .fd = fd, .events = events, .revents = 0 };
         const timeout = try deadline.remaining();
+
         if (timeout == 0) return error.Timeout;
         const rc = c.poll(&pfd, 1, timeout);
+
         if (rc < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR) continue;
             return fail("poll sync socket", err, error.PollFailed);
         }
+
         if (rc == 0) return error.Timeout;
         if ((pfd.revents & @as(c_short, c.POLLNVAL)) != 0)
             return error.InvalidDescriptor;
@@ -156,13 +162,16 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
         const n = c.send(fd, &bytes, bytes.len, c.MSG_NOSIGNAL);
+
         if (n < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK) continue;
             if (err == c.EPIPE or err == c.ECONNRESET or err == c.ENOTCONN)
                 return error.PeerDisconnected;
             return fail("send sync packet", err, error.SendFailed);
         }
+
         if (n != packet_size) return error.ProtocolError;
         return;
     }
@@ -174,13 +183,16 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
         try waitEvent(fd, @as(c_short, c.POLLIN), deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
         const n = c.recv(fd, &bytes, bytes.len, c.MSG_TRUNC);
+
         if (n < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK) continue;
             if (err == c.ECONNRESET or err == c.ENOTCONN)
                 return error.PeerDisconnected;
             return fail("recv sync packet", err, error.ReceiveFailed);
         }
+
         if (n == 0) return null;
         if (n != packet_size) return error.ProtocolError;
 
@@ -194,6 +206,7 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
             else => return error.ProtocolError,
         };
         const detail = std.mem.readInt(i32, bytes[1..5], .little);
+
         if (kind != .create_failed and kind != .exec_failed and detail != 0)
             return error.ProtocolError;
         return .{ .kind = kind, .detail = detail };
@@ -216,6 +229,7 @@ pub const ReadyPair = struct {
 
     pub fn init() SyncError!ReadyPair {
         var fds: [2]c_int = undefined;
+
         if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds) != 0)
             return fail("socketpair readiness", std.c._errno().*, error.SocketFailed);
         return .{ .parent_fd = fds[0], .child_fd = fds[1] };
@@ -265,6 +279,7 @@ pub const ReadyPair = struct {
         try sendPacket(self.child_fd, .{ .kind = .ready }, deadline);
         const packet = (try recvPacket(self.child_fd, deadline)) orelse
             return error.PeerClosed;
+
         if (packet.kind != .commit) return error.ProtocolError;
     }
 };
@@ -312,6 +327,7 @@ pub const StartGate = struct {
 
         if (libc.bind(fd, &addr, addressLength()) != 0) {
             const err = std.c._errno().*;
+
             if (err == c.EADDRINUSE) return error.SocketExists;
             return fail("bind start socket", err, error.BindFailed);
         }
@@ -347,8 +363,10 @@ pub const StartGate = struct {
                 null,
                 c.SOCK_CLOEXEC | c.SOCK_NONBLOCK,
             );
+
             if (peer < 0) {
                 const err = std.c._errno().*;
+
                 if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK or
                     err == c.ECONNABORTED) continue;
                 return fail("accept start socket", err, error.AcceptFailed);
@@ -366,6 +384,7 @@ pub const StartGate = struct {
             };
 
             const packet = packet_or_eof orelse continue;
+
             if (packet.kind != .start) continue;
 
             // ACK is sent before committing to exec. A client that has already
@@ -399,6 +418,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
         std.log.err("start acknowledgement uncertain: {s}", .{@errorName(err)});
         return error.StartOutcomeUnknown;
     }) orelse return error.StartOutcomeUnknown;
+
     if (ack.kind != .accepted) return error.StartOutcomeUnknown;
 
     // Wait for the CLOEXEC closure, or an explicit exec failure packet.
@@ -418,6 +438,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
 
 fn makeSocket() SyncError!c_int {
     const fd = c.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
+
     if (fd < 0)
         return fail("socket", std.c._errno().*, error.SocketFailed);
     return fd;
@@ -455,6 +476,7 @@ fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadlin
     try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
     var socket_err: c_int = 0;
     var len: c.socklen_t = @intCast(@sizeOf(c_int));
+
     if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, &socket_err, &len) != 0)
         return fail("getsockopt SO_ERROR", std.c._errno().*, error.ConnectFailed);
 
@@ -477,17 +499,21 @@ pub fn removeSocket(path: []const u8) SyncError!void {
         return error.PathTooLong;
 
     var info: c.struct_stat = undefined;
+
     if (c.lstat(path_z.ptr, &info) != 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT) return;
         return fail("lstat start socket", err, error.RemoveFailed);
     }
+
     if ((info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT))) !=
         @as(c.mode_t, @intCast(c.S_IFSOCK)))
         return error.NotSocket;
 
     if (c.unlink(path_z.ptr) != 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT) return;
         return fail("unlink start socket", err, error.RemoveFailed);
     }
@@ -554,6 +580,7 @@ test "readiness timeout" {
 fn testStartGate(exec_success: bool) !void {
     // mkdtemp creates a private directory, avoiding global socket collisions.
     var dir = "/tmp/thorcon-sync-XXXXXX".*;
+
     if (c.mkdtemp(&dir) == null) return error.TestDirectoryFailed;
     defer _ = c.rmdir(&dir);
 
@@ -564,9 +591,11 @@ fn testStartGate(exec_success: bool) !void {
     defer removeSocket(path) catch {};
 
     const pid = c.fork();
+
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
         var ticket = gate.waitForStart(3000) catch c._exit(1);
+
         if (exec_success) {
             // No explicit success message. exec closes the inherited ticket.
             var arg0 = "/bin/true".*;

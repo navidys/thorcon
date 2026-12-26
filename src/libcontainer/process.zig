@@ -65,6 +65,7 @@ pub fn prepare(config: ProcessConfig) ProcessError!void {
     // Mark all other inherited descriptors CLOEXEC, without closing the
     // create readiness socket or the start-gate listener prematurely.
     const fd_errno = protectDescriptors();
+
     if (fd_errno != 0) {
         std.log.err("close_range(CLOEXEC) failed: errno={d}", .{fd_errno});
         return error.FileDescriptorSetupFailed;
@@ -84,6 +85,7 @@ pub fn execAfterStart(
     // The accepted ticket must remain open until exec or explicit error.
     // Reapply CLOEXEC in case any new descriptors were opened during setup.
     const fd_errno = protectDescriptors();
+
     if (fd_errno != 0) {
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
     }
@@ -139,6 +141,7 @@ fn protectDescriptors() c_int {
         close_range_cloexec,
     );
     const signed: isize = @bitCast(result);
+
     if (signed < 0 and signed >= -4095)
         return @intCast(-signed);
     return 0;

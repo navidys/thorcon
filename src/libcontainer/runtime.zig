@@ -144,22 +144,26 @@ fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, pau
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     const rec = &parsed.value;
+
     if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
 
     const path = rec.cgroup_path orelse return error.MissingCgroup;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.pid);
     defer _ = c.close(fd);
+
     if (try rec.refresh()) return error.ContainerNotRunning;
 
     // Remember the local request separately from the effective frozen state,
     // which can also reflect an ancestor cgroup.
     const before = try cgroup.freezeRequested(fd);
+
     if (before != paused) try cgroup.requestFreeze(fd, paused);
     errdefer if (before != paused) {
         cgroup.requestFreeze(fd, before) catch |err|
             std.log.err("restore cgroup.freeze: {s}", .{@errorName(err)});
     };
     try cgroup.waitFrozen(fd, paused, 5000);
+
     if (try rec.refresh()) return error.ContainerNotRunning;
     rec.status = if (paused) .paused else .running;
     try dir.save(rec);
@@ -274,6 +278,7 @@ pub fn killAt(
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
     const rec = &parsed.value;
+
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
@@ -286,8 +291,10 @@ pub fn killAt(
         @as(c_int, @intCast(rec.pid)),
         @as(c_uint, 0),
     );
+
     if (opened < 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOSYS) return error.PidfdUnavailable;
         if (err == c.ESRCH) return error.ProcessNotFound;
         return errnoReported("pidfd_open", err, error.SignalFailed);
@@ -308,8 +315,10 @@ pub fn killAt(
         @as(?*const anyopaque, null),
         @as(c_uint, 0),
     );
+
     if (rc != 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOSYS) return error.PidfdUnavailable;
         if (err == c.ESRCH) return error.ProcessNotFound;
         return errnoReported("pidfd_send_signal", err, error.SignalFailed);
@@ -355,6 +364,7 @@ pub fn collect(
     }
 
     const clean_root = std.mem.trimEnd(u8, root_dir, "/");
+
     if (clean_root.len == 0)
         return error.InvalidStateRoot;
 
@@ -368,6 +378,7 @@ pub fn collect(
 
     if (root_fd < 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT)
             return rows.toOwnedSlice(allocator);
         return collectFailed("open state root", err, error.OpenStateFailed);
@@ -382,8 +393,10 @@ pub fn collect(
 
     // Match StateDir.open()'s private root ownership policy.
     var root_stat: c.struct_stat = undefined;
+
     if (c.fstat(root_fd, &root_stat) != 0)
         return collectFailed("fstat state root", std.c._errno().*, error.OpenStateFailed);
+
     if (root_stat.st_uid != c.geteuid() or
         (root_stat.st_mode & 0o077) != 0)
     {
@@ -391,6 +404,7 @@ pub fn collect(
     }
 
     const stream = c.fdopendir(root_fd);
+
     if (stream == null)
         return collectFailed("fdopendir state root", std.c._errno().*, error.ReadDirectoryFailed);
     own_fd = false;
@@ -402,6 +416,7 @@ pub fn collect(
         const entry_or_null: ?*c.struct_dirent = c.readdir(stream);
         const entry = entry_or_null orelse {
             const err = std.c._errno().*;
+
             if (err != 0)
                 return collectFailed("readdir state root", err, error.ReadDirectoryFailed);
             break;
@@ -418,14 +433,17 @@ pub fn collect(
         // Do not rely on d_type (which may be DT_UNKNOWN). Never follow
         // symlinks, and ignore ordinary files under the runtime root.
         var info: c.struct_stat = undefined;
+
         if (c.fstatat(root_fd, name_z, &info, c.AT_SYMLINK_NOFOLLOW) != 0) {
             const err = std.c._errno().*;
+
             if (err == c.ENOENT)
                 continue;
             return collectFailed("fstatat container directory", err, error.ReadDirectoryFailed);
         }
 
         const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
+
         if (kind != @as(c.mode_t, @intCast(c.S_IFDIR)))
             continue;
 
@@ -495,11 +513,13 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
     if (config.cgroup_parent.len == 0 or config.cgroup_parent[0] != '/' or
         std.mem.indexOfScalar(u8, config.cgroup_parent, 0) != null)
         return error.InvalidConfiguration;
+
     if (config.create_timeout_ms == 0 or config.start_timeout_ms == 0)
         return error.InvalidConfiguration;
 
     // Ensure the persistent AF_UNIX pathname fits Linux sun_path.
     const root = std.mem.trimEnd(u8, config.state_root, "/");
+
     if (root.len == 0 or root[0] != '/' or
         std.mem.indexOfScalar(u8, root, 0) != null or
         root.len + config.container_id.len + sync.socket_name.len + 2 >= 108)
@@ -522,6 +542,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
         @hasDecl(runconfig.Config, "domainname"))
     {
         ns.domainname = config.spec.domainname();
+
         if (!ns.new_uts and config.spec.domainname() != null)
             return error.UnsupportedNamespace;
     }
@@ -530,6 +551,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
     // creates an isolated /dev/mqueue. Require dedicated namespaces.
     if (!ns.new_mount or !ns.new_pid or !ns.new_ipc)
         return error.UnsupportedNamespace;
+
     if (!ns.new_uts and config.spec.hostname() != null)
         return error.UnsupportedNamespace;
     // Detached terminal mode needs an independent receiver to retain
@@ -549,6 +571,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
     // by the boolean namespace API. Reject them, rather than silently
     // creating a different namespace.
     const oci = config.spec.spec();
+
     if (oci.linux) |linux| {
         if (linux.namespaces) |entries| {
             for (entries) |entry| {
@@ -560,6 +583,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
                         // that implement the post-attachment cgroup namespace.
                         if (comptime @hasField(namespace.NamespaceConfig, "new_cgroup")) {
                             const tag = @tagName(entry.type);
+
                             if (std.mem.eql(u8, tag, "Cgroup") or
                                 std.mem.eql(u8, tag, "CGroup"))
                             {
@@ -578,11 +602,13 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !namespace.NamespaceConfig 
             if (linux.cgroupsPath) |configured| {
                 const mount_prefix = "/sys/fs/cgroup";
                 const parent = std.mem.trimEnd(u8, config.cgroup_parent, "/");
+
                 if (!std.mem.startsWith(u8, parent, mount_prefix) or
                     (parent.len > mount_prefix.len and parent[mount_prefix.len] != '/'))
                     return error.InvalidConfiguration;
                 var path_buffer: [4096]u8 = undefined;
                 const actual = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ parent[mount_prefix.len..], config.container_id });
+
                 if (!std.mem.eql(u8, configured, actual) and
                     !std.mem.eql(u8, configured, actual[1..]))
                     return error.InvalidConfiguration;
@@ -617,8 +643,10 @@ fn launchLocked(
     defer {
         if (!keep) {
             const stopped = if (child_pid) |pid| cancelChild(pid) else true;
+
             if (stopped) {
                 rec.markStopped(null);
+
                 if (cg_opt) |*cg| {
                     if (cg.destroy()) |_| {
                         rec.cgroup_path = null;
@@ -630,6 +658,7 @@ fn launchLocked(
                 dir.save(&rec) catch |err| {
                     std.log.err("cannot save rollback state: {s}", .{@errorName(err)});
                 };
+
                 if (rec.cgroup_path == null) {
                     deleteLocked(allocator, dir, &rec) catch |err| {
                         std.log.err("state rollback failed: {s}", .{@errorName(err)});
@@ -671,6 +700,7 @@ fn launchLocked(
     // A Unix socketpair behaves like a pipe for read(), but send() with
     // MSG_NOSIGNAL avoids SIGPIPE if the child exits before release.
     var release: [2]c_int = undefined;
+
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release) != 0)
         return errnoReported("cgroup release socketpair", std.c._errno().*, error.PipeFailed);
     defer closeFd(&release[0]);
@@ -681,11 +711,14 @@ fn launchLocked(
     defer closeFd(&log_fd);
     var null_fd: c_int = -1;
     defer closeFd(&null_fd);
+
     if (mode == .detached) {
         log_fd = c.openat(dir.fd, log_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+
         if (log_fd < 0)
             return errnoReported("open container log", std.c._errno().*, error.LogSetupFailed);
         null_fd = c.open("/dev/null", c.O_RDONLY | c.O_CLOEXEC);
+
         if (null_fd < 0)
             return errnoReported("open /dev/null", std.c._errno().*, error.LogSetupFailed);
     }
@@ -728,6 +761,7 @@ fn launchLocked(
             if (mode == .detached) {
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
+
                 if (c.dup2(null_fd, 0) < 0 or c.dup2(log_fd, 1) < 0 or
                     c.dup2(log_fd, 2) < 0)
                     childError(&ready, "redirect stdio", 103);
@@ -830,8 +864,10 @@ fn startLocked(
     // Persist an intent marker BEFORE attempting start. If acknowledgement
     // is lost or state saving fails after exec, do not allow a blind retry.
     const intent = c.openat(dir.fd, pending_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+
     if (intent < 0) {
         const err = std.c._errno().*;
+
         if (err == c.EEXIST) return error.StartOutcomeUnknown;
         return errnoReported("create start intent", err, error.CleanupFailed);
     }
@@ -936,13 +972,16 @@ fn removeCgroup(
     defer allocator.free(path_z);
 
     const fd = c.open(path_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
     if (fd < 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT) return;
         return errnoReported("open container cgroup", err, error.CleanupFailed);
     }
     defer _ = c.close(fd);
     var fs: c.struct_statfs = undefined;
+
     if (c.fstatfs(fd, &fs) != 0)
         return errnoReported("fstatfs cgroup", std.c._errno().*, error.CleanupFailed);
     // CGROUP2_SUPER_MAGIC.
@@ -951,6 +990,7 @@ fn removeCgroup(
 
     if (c.rmdir(path_z.ptr) != 0) {
         const err = std.c._errno().*;
+
         if (err == c.ENOENT) return;
         if (err == c.EBUSY or err == c.ENOTEMPTY)
             return errnoReported("cgroup still populated or contains child cgroups", err, error.CgroupBusy);
@@ -961,6 +1001,7 @@ fn removeCgroup(
 fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
     if (c.unlinkat(fd, name, 0) != 0) {
         const err = std.c._errno().*;
+
         if (err != c.ENOENT)
             return errnoReported("unlink state artifact", err, error.CleanupFailed);
     }
@@ -971,14 +1012,17 @@ fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
 fn cancelChild(pid: c_int) bool {
     while (true) {
         const rc = c.waitpid(pid, null, c.WNOHANG);
+
         if (rc == pid) return true;
         if (rc == 0) break;
         const err = std.c._errno().*;
+
         if (err == c.EINTR) continue;
         if (err == c.ECHILD) return true;
         std.log.err("waitpid before cancellation failed: errno={d}", .{err});
         return false;
     }
+
     if (c.kill(pid, c.SIGKILL) != 0 and std.c._errno().* != c.ESRCH) {
         std.log.err("cancel child failed: errno={d}", .{std.c._errno().*});
         return false;
@@ -986,6 +1030,7 @@ fn cancelChild(pid: c_int) bool {
     while (true) {
         if (c.waitpid(pid, null, 0) == pid) return true;
         const err = std.c._errno().*;
+
         if (err == c.EINTR) continue;
         return err == c.ECHILD;
     }
@@ -995,6 +1040,7 @@ fn releaseChild(fd: c_int) !void {
     const token: u8 = 1;
     while (true) {
         const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
+
         if (n == 1) return;
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         return errnoReported("release cgroup-attached child", std.c._errno().*, error.ChildReleaseFailed);
@@ -1015,6 +1061,7 @@ fn closeFd(fd: *c_int) void {
 fn lockDir(fd: c_int) !void {
     while (c.flock(fd, c.LOCK_EX) != 0) {
         const err = std.c._errno().*;
+
         if (err != c.EINTR)
             return errnoReported("lock state directory", err, error.CleanupFailed);
     }
@@ -1042,16 +1089,19 @@ fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
 fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
     if (pid <= 0) return error.NamespaceCreationFailed;
     const current = try namespaceIdentity("/proc/self/ns/mnt");
+
     if (!sameNamespace(original_mount, current))
         return error.HostNamespaceChanged;
 
     var buffer: [128]u8 = undefined;
     const child_mount = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/mnt", .{pid});
+
     if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)))
         return error.MountNamespaceNotIsolated;
 
     const host_pid = try namespaceIdentity("/proc/self/ns/pid");
     const child_pid = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/pid", .{pid});
+
     if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)))
         return error.PidNamespaceNotIsolated;
 }
@@ -1104,9 +1154,11 @@ test "state queries and sorted container listing reflect only saved records" {
     const empty = try collect(a, root);
     defer freeRows(a, empty);
     try std.testing.expectEqual(0, empty.len);
+
     for ([_][]const u8{ "zulu", "alpha", "pending" }) |id| {
         var dir = try state.StateDir.reserve(a, root, id);
         defer dir.deinit();
+
         if (std.mem.eql(u8, id, "pending")) continue;
         var rec = try state.Record.init(id, "/bundle");
         rec.markStopped(0);
@@ -1132,8 +1184,10 @@ test "state queries and sorted container listing reflect only saved records" {
 
 test "invalid state roots and signals fail before lookup" {
     const a = std.testing.allocator;
+
     for ([_][]const u8{ "", "relative", "///", "/bad\x00root" }) |path|
         try std.testing.expectError(error.InvalidStateRoot, collect(a, path));
+
     for ([_]c_int{ -1, 0, c.NSIG }) |sig|
         try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
 }

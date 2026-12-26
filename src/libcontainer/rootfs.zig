@@ -85,6 +85,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     try validateTarget(m.destination);
     const kind = m.type orelse "bind";
     const source = m.source orelse kind;
+
     if (!validString(source) or !validString(kind)) return error.InvalidMount;
     var result = MountConfig{ .target = (try a.dupeZ(u8, m.destination)).ptr };
     var bind = eq(kind, "bind");
@@ -98,42 +99,52 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
             result.recursive = eq(opt, "rbind");
             continue;
         }
+
         for (flags) |flag| {
             if (eq(opt, flag.set)) {
                 result.flags |= flag.mask;
                 continue :options;
             }
+
             if (eq(opt, flag.clear)) {
                 result.flags &= ~flag.mask;
                 continue :options;
             }
         }
+
         if (eq(opt, "strictatime") or eq(opt, "relatime") or eq(opt, "noatime") or eq(opt, "atime")) {
             result.flags &= ~@as(c_ulong, c.MS_STRICTATIME | c.MS_RELATIME | c.MS_NOATIME);
+
             if (eq(opt, "strictatime")) result.flags |= c.MS_STRICTATIME;
             if (eq(opt, "relatime")) result.flags |= c.MS_RELATIME;
             if (eq(opt, "noatime")) result.flags |= c.MS_NOATIME;
             continue;
         }
+
         if (eq(opt, "newinstance")) private_pts = true;
         if (data.items.len != 0) try data.append(a, ',');
         try data.appendSlice(a, opt);
     }
+
     if (bind) {
         if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY) != 0)
             return error.UnsupportedBindMount;
         result.source = if (source[0] == '/') (try a.dupeZ(u8, source)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
         const fs = if (eq(kind, "cgroup")) "cgroup2" else kind;
+
         if (!eq(fs, "tmpfs") and !eq(fs, "proc") and !eq(fs, "sysfs") and !eq(fs, "devpts") and !eq(fs, "mqueue") and !eq(fs, "cgroup2"))
             return error.UnsupportedFilesystem;
+
         if (eq(fs, "devpts") and !private_pts) return error.PrivateDevptsRequired;
         if (eq(fs, "proc")) result.flags |= restricted;
         if (eq(fs, "sysfs") or eq(fs, "cgroup2")) result.flags |= restricted | c.MS_RDONLY;
         result.source = (try a.dupeZ(u8, source)).ptr;
         result.filesystem = (try a.dupeZ(u8, fs)).ptr;
+
         if (data.items.len != 0) result.data = (try a.dupeZ(u8, data.items)).ptr;
     }
+
     if (eq(m.destination, "/dev") and (bind or !eq(kind, "tmpfs") or result.flags & (c.MS_NODEV | c.MS_RDONLY) != 0))
         return error.PrivateDevRequired;
     return result;
@@ -145,20 +156,25 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
     const result = try a.alloc(MountConfig, entries.len);
     var dev = false;
     var pts = false;
+
     for (entries, 0..) |entry, i| {
         const dest = entry.destination;
         result[i] = try parseMount(a, bundle, entry);
+
         for (result[0..i]) |prev| {
             const parent = std.mem.span(prev.target);
+
             if (eq(dest, parent)) return error.DuplicateMount;
             // Never create mount points inside a host bind.
             if (prev.filesystem == null and std.mem.startsWith(u8, dest, parent) and dest.len > parent.len and dest[parent.len] == '/')
                 return error.NestedBindTarget;
         }
+
         if (eq(dest, "/dev")) dev = true;
         if (eq(dest, "/dev/pts")) pts = dev and result[i].filesystem != null and eq(std.mem.span(result[i].filesystem.?), "devpts");
         if (console and eq(dest, "/dev/console")) return error.InvalidMountPoint;
     }
+
     if (console and !pts) return error.PrivateDevptsRequired;
     return result;
 }
@@ -167,13 +183,16 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
 // remain usable after the old root has been unmounted.
 pub fn cloneBind(m: *MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
+
     if (m.recursive) opts |= c.AT_RECURSIVE;
     const fd = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), m.source.?, opts);
+
     if (fd < 0) {
         logErrno("open_tree", m.source.?);
         return error.BindSourceFailed;
     }
     m.tree = @intCast(fd);
+
     if (m.flags != 0) {
         // Linux MS_{RDONLY,NOSUID,NODEV,NOEXEC} share their low four
         // bits with MOUNT_ATTR_*. Preserve inherited restrictions.
@@ -185,6 +204,7 @@ pub fn cloneBind(m: *MountConfig) !void {
 fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
     var attr = std.mem.zeroes(c.struct_mount_attr);
     attr.attr_set = mask;
+
     if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
         logErrno("mount_setattr", path);
         return error.MountFailed;
@@ -193,8 +213,10 @@ fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void 
 
 fn applyMount(m: MountConfig) !void {
     var file = false;
+
     if (m.tree >= 0) {
         var stat: c.struct_stat = undefined;
+
         if (c.fstat(m.tree, &stat) != 0) return error.BindSourceFailed;
         file = stat.st_mode & c.S_IFMT != c.S_IFDIR;
     }
@@ -202,22 +224,27 @@ fn applyMount(m: MountConfig) !void {
     var path: [4096]u8 = undefined;
     const dest = std.mem.span(m.target);
     @memcpy(path[0..dest.len], dest);
+
     for (1..dest.len) |i| {
         if (path[i] != '/') continue;
         path[i] = 0;
         try makeDirectory(path[0..i :0].ptr, 0o755);
         path[i] = '/';
     }
+
     if (file) {
         const fd = c.open(m.target, c.O_CREAT | c.O_EXCL | c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o644));
+
         if (fd >= 0) {
             _ = c.close(fd);
         } else {
             var st: c.struct_stat = undefined;
+
             if (std.c._errno().* != c.EEXIST or c.lstat(m.target, &st) != 0 or st.st_mode & c.S_IFMT != c.S_IFREG)
                 return error.InvalidMountPoint;
         }
     } else try makeDirectory(m.target, 0o755);
+
     if (m.tree < 0) return mountFilesystem(m);
     if (c.syscall(c.SYS_move_mount, m.tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
         logErrno("move_mount", m.target);
@@ -245,6 +272,7 @@ pub fn setup(
         if (m.tree >= 0) _ = c.close(m.tree);
         m.tree = -1;
     };
+
     for (mounts) |*m| {
         if (m.filesystem == null) try cloneBind(m);
     }
@@ -290,13 +318,16 @@ pub fn setup(
             break;
         }
     }
+
     for (mounts) |m| {
         try applyMount(m);
+
         if (eq(std.mem.span(m.target), "/dev")) {
             try createDevices();
             try createDeviceLinks();
         }
     }
+
     if (readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
 }
@@ -307,6 +338,7 @@ fn makeDirectory(
 ) RootfsError!void {
     // A parent mount such as /sys can already be read-only.
     var info: c.struct_stat = undefined;
+
     if (c.lstat(path, &info) == 0) {
         if ((info.st_mode & c.S_IFMT) != c.S_IFDIR)
             return error.InvalidMountPoint;
@@ -318,6 +350,7 @@ fn makeDirectory(
         logErrno("lstat", path);
         return error.MkdirFailed;
     }
+
     if (c.mkdir(path, mode) == 0) return;
     logErrno("mkdir", path);
     return error.MkdirFailed;
@@ -527,6 +560,7 @@ test "sample OCI configuration retains mount order, flags and filesystem data" {
     defer parsed.deinit();
     const mounts = try plan(a, "/bundle", parsed.value.mounts, true);
     try std.testing.expectEqual(parsed.value.mounts.?.len, mounts.len);
+
     for (parsed.value.mounts.?, mounts) |entry, m| {
         try std.testing.expectEqualStrings(entry.destination, std.mem.span(m.target));
     }
@@ -556,6 +590,7 @@ test "bundle relative binds and unsafe mount targets" {
     try std.testing.expect(m.recursive);
     try std.testing.expectEqual(c.MS_RDONLY | c.MS_NOSUID, m.flags);
     try std.testing.expectError(error.NestedBindTarget, plan(a, "/", &.{ bind, .{ .type = "tmpfs", .destination = "/data/sub" } }, false));
+
     for ([_][]const u8{ "/", "relative", "/dev/../tmp", "/a/./b", "/a//b", "/a\x00b" }) |path| {
         try std.testing.expectError(error.InvalidMountPoint, validateTarget(path));
     }

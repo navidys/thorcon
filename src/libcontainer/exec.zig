@@ -54,6 +54,7 @@ const ExecUser = struct {
         var parts = std.mem.splitScalar(u8, value, ':');
         const uid = try parseId(c.uid_t, parts.first());
         const gid = if (parts.next()) |part| try parseId(c.gid_t, part) else null;
+
         if (parts.next() != null) return error.InvalidExecUser;
         return .{ .uid = uid, .gid = gid };
     }
@@ -69,6 +70,7 @@ const ExecUser = struct {
 
     fn apply(self: ExecUser, identity: *Identity) void {
         identity.uid = self.uid;
+
         if (self.gid) |gid| identity.gid = gid;
         identity.groups = identity.groups[0..0];
     }
@@ -113,15 +115,18 @@ const Target = struct {
 pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     if (config.argv[0] == null or config.argv[0].?[0] == 0 or config.cwd[0] != '/')
         return error.InvalidExecConfiguration;
+
     if (config.detach and (config.interactive or config.tty))
         return error.DetachIncompatibleWithInteractiveOrTty;
     var overrides = try environmentOverrides(allocator, config.env);
     defer overrides.deinit(allocator);
     const user = if (config.user) |value| try ExecUser.parse(value) else null;
+
     if (c.geteuid() != 0) return error.RootRequired;
     for ([_]c_int{ 0, 1, 2 }) |fd| {
         if (c.fcntl(fd, c.F_GETFD) < 0) return error.InvalidStdio;
     }
+
     if (config.tty and config.interactive and c.isatty(0) != 1)
         return error.ExecTtyInputRequiresTerminal;
 
@@ -130,8 +135,10 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         // Do not pass a host directory, device or socket into the
         // workload. Only explicitly requested pipe/file input is accepted.
         var info: c.struct_stat = undefined;
+
         if (c.fstat(0, &info) != 0) return error.InvalidStdio;
         const kind = info.st_mode & c.S_IFMT;
+
         if (kind != c.S_IFIFO and kind != c.S_IFREG)
             return error.ExecInputNotSupported;
     }
@@ -150,6 +157,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     defer closePair(&output);
     var errors: [2]c_int = if (config.detach) .{ -1, -1 } else try makePipe();
     defer closePair(&errors);
+
     if (!config.detach) {
         try nonblocking(output[0]);
         try nonblocking(errors[0]);
@@ -157,6 +165,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
     // Socketpair avoids SIGPIPE if the stage dies before release.
     var gate: [2]c_int = .{ -1, -1 };
+
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &gate) != 0)
         return failed("exec release socketpair", error.PipeFailed);
     defer closePair(&gate);
@@ -166,6 +175,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     defer closePair(&tty_channel);
     const tty_size = terminal.hostWindowSize();
     const host_devpts: ?u64 = if (config.tty) try terminal.hostDevptsDevice() else null;
+
     if (config.tty and c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel) != 0)
         return failed("exec PTY socketpair", error.PipeFailed);
     const host_pid = c.getpid();
@@ -178,13 +188,16 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         var parsed = try dir.loadFresh();
         defer parsed.deinit();
         const rec = &parsed.value;
+
         if (rec.status != .running) return error.ContainerNotRunning;
 
         var target = try openTarget(a, rec, &overrides);
         defer target.deinit();
+
         if (user) |override| override.apply(&target.identity);
 
         const pid = c.fork();
+
         if (pid < 0) return failed("fork exec stage", error.ForkFailed);
         if (pid == 0) {
             dir.closeInChild();
@@ -212,6 +225,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
     if (config.detach) {
         const status = try detachedStatus(output[0]);
+
         if (status == 0) stage_pid = null; // The stage now supervises independently.
         if (status == 126 or status == 127)
             std.log.err("cannot execute {s} (status {d})", .{ config.argv[0].?, status });
@@ -231,25 +245,30 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     errdefer t.deinit();
 
     const raw = linux.syscall2(.pidfd_open, @intCast(rec.pid), 0);
+
     if (sysErrno(raw) != 0) return rawFailed("pidfd_open", raw, error.ProcessNotFound);
     t.pidfd = @intCast(raw);
     try ensureAlive(t.pidfd);
+
     if (try rec.refresh()) return error.ContainerNotRunning;
 
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}", .{rec.pid});
     t.procfd = c.open(path.ptr, c.O_PATH | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
     if (t.procfd < 0) return failed("open container proc directory", error.ProcessNotFound);
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
     // Thorcon currently supports rootful containers, not userns remapping.
     if (!try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user"))
         return error.UnsupportedUserNamespace;
+
     if (try sameNamespace(t.procfd, "ns/mnt", "/proc/self/ns/mnt") or
         try sameNamespace(t.procfd, "ns/pid", "/proc/self/ns/pid"))
         return error.NamespaceNotIsolated;
 
     t.rootfd = c.openat(t.procfd, "root", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
+
     if (t.rootfd < 0) return failed("open container root", error.OpenRootFailed);
 
     const status = try readProc(a, t.procfd, "status");
@@ -261,10 +280,12 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     // This first implementation cannot reconstruct an OCI LSM transition.
     // Reject a visibly different security label instead of bypassing it.
     const host_proc = c.open("/proc/self", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
+
     if (host_proc < 0) return error.ReadTargetFailed;
     defer _ = c.close(host_proc);
     const host_label = try readLabel(a, host_proc);
     const target_label = try readLabel(a, t.procfd);
+
     if (host_label) |label| {
         if (target_label == null or !std.mem.eql(u8, label, target_label.?))
             return error.ExecLsmUnsupported;
@@ -276,6 +297,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     var numbers = std.mem.tokenizeAny(u8, ns_pids, " \t");
     var last: []const u8 = "";
     while (numbers.next()) |number| last = number;
+
     if (!std.mem.eql(u8, last, "1")) return error.InvalidContainerInit;
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
@@ -283,6 +305,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
     t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
+
     if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
 
     if (try rec.refresh()) return error.ContainerNotRunning;
@@ -304,6 +327,7 @@ fn stage(
     // This process never executes user code. It remains outside the
     // target PID namespace and supervises the actual exec child.
     prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("stage parent death signal", 125);
+
     if (c.getppid() != host_pid) c._exit(125);
     if (c.setsid() < 0) childFail("setsid exec stage", 125);
 
@@ -318,11 +342,13 @@ fn stage(
     if (!config.interactive or config.tty) {
         const mode: c_int = if (config.detach) c.O_RDWR else c.O_RDONLY;
         const fd = c.open("/dev/null", mode | c.O_CLOEXEC);
+
         if (fd < 0 or c.dup2(fd, 0) < 0) childFail("exec stdin", 125);
         _ = c.close(fd);
     }
     receiveRelease(gate) catch childFail("exec cgroup release", 125);
     _ = c.close(gate);
+
     if (config.detach)
         prctl(c.PR_SET_PDEATHSIG, 0) catch childFail("detach exec stage", 125);
     closeFd(&target.cgfd);
@@ -332,6 +358,7 @@ fn stage(
     // cgroup membership already inherited from parent attachment.
     const flags = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWUTS |
         c.CLONE_NEWIPC | c.CLONE_NEWNET | c.CLONE_NEWCGROUP;
+
     if (c.setns(target.pidfd, flags) != 0)
         childFail("setns(container pidfd)", 125);
     closeFd(&target.pidfd);
@@ -344,6 +371,7 @@ fn stage(
     // Allocate in the container's devpts, never the host's. Unlike
     // create, exec does not bind-mount the new slave over /dev/console.
     var pty: ?terminal.PtyPair = null;
+
     if (config.tty) {
         pty = terminal.PtyPair.open(.{
             .uid = target.identity.uid,
@@ -357,6 +385,7 @@ fn stage(
     var signals = Signals.init() catch childFail("exec stage signal monitor", 125);
     var life = makePipe() catch childFail("exec lifecycle pipe", 125);
     const pid = c.fork();
+
     if (pid < 0) childFail("fork command in PID namespace", 125);
     if (pid == 0) {
         signals.closeInChild();
@@ -371,9 +400,11 @@ fn stage(
             pair.redirectStdio() catch childFail("exec PTY redirect", 125);
             pair.deinit();
         }
+
         if (tty_socket >= 0) _ = c.close(tty_socket);
         workload(config, target, life[0], if (config.detach) out else -1);
     }
+
     if (config.detach) _ = c.close(out);
     // The supervisor owns neither end of the PTY nor the handoff socket.
     // Keeping a slave open here would suppress the master's EOF.
@@ -403,6 +434,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     // This is intentionally stricter than normal OCI process capabilities.
     dropBounding() catch childFail("drop exec capability bounding set", 125);
     const id = target.identity;
+
     if (c.setgroups(id.groups.len, id.groups.ptr) != 0 or
         c.setresgid(id.gid, id.gid, id.gid) != 0 or
         c.setresuid(id.uid, id.uid, id.uid) != 0)
@@ -415,6 +447,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     // lifeline pipe to detect death between fork and this prctl call.
     prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("exec parent death signal", 125);
     var pfd: c.struct_pollfd = .{ .fd = life_fd, .events = c.POLLIN, .revents = 0 };
+
     if (c.poll(&pfd, 1, 0) != 0) c._exit(125);
     _ = c.close(life_fd);
 
@@ -432,6 +465,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     // Set a conservative terminal type only if PID1 did not specify one.
     if (config.tty and c.setenv("TERM", "xterm", 0) != 0)
         childFail("setenv(TERM)", 125);
+
     if (config.detach) {
         // Keep host stderr for setup diagnostics only. stdin is already /dev/null.
         if (c.dup2(0, 1) < 0 or c.dup2(0, 2) < 0) childFail("detach stdio", 125);
@@ -439,6 +473,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     }
     _ = libc.execvp(proc.path, proc.argv);
     const e = std.c._errno().*;
+
     if (config.detach) sendStatus(startup, if (e == c.ENOENT) 127 else 126);
     std.log.err("execvp({s}): errno={d}", .{ proc.path, e });
     c._exit(if (e == c.ENOENT) 127 else 126);
@@ -457,10 +492,12 @@ fn detachedStatus(fd: c_int) !u8 {
     while (true) {
         var code: u8 = undefined;
         const n = c.read(fd, &code, 1);
+
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             return error.ReadExecStatusFailed;
         }
+
         if (n == 0) return if (ready) 0 else 125;
         if (code != 0) return code;
         ready = true;
@@ -471,6 +508,7 @@ test "detached startup distinguishes setup failure, exec success and exec failur
     for ([_][]const u8{ &.{}, &.{0}, &.{ 0, 126 }, &.{ 0, 127 } }, [_]u8{ 125, 0, 126, 127 }) |bytes, expected| {
         var pipe = try makePipe();
         defer closePair(&pipe);
+
         for (bytes) |byte| sendStatus(pipe[1], byte);
         closeFd(&pipe[1]);
         try std.testing.expectEqual(expected, try detachedStatus(pipe[0]));
@@ -484,6 +522,7 @@ fn parseIdentity(a: std.mem.Allocator, status: []const u8) !Identity {
     var tokens = std.mem.tokenizeAny(u8, try field(status, "Groups:"), " \t");
     while (tokens.next()) |value| {
         const g = try std.fmt.parseInt(c.gid_t, value, 10);
+
         if (g == std.math.maxInt(c.gid_t)) return error.InvalidProcIdentity;
         try groups.append(a, g);
     }
@@ -494,6 +533,7 @@ fn effectiveId(comptime T: type, bytes: []const u8) !T {
     var tokens = std.mem.tokenizeAny(u8, bytes, " \t");
     _ = tokens.next() orelse return error.InvalidProcIdentity;
     const effective = try std.fmt.parseInt(T, tokens.next() orelse return error.InvalidProcIdentity, 10);
+
     if (effective == std.math.maxInt(T)) return error.InvalidProcIdentity;
     return effective;
 }
@@ -512,8 +552,10 @@ const Environment = std.StringArrayHashMapUnmanaged([]const u8);
 fn environmentOverrides(a: std.mem.Allocator, entries: []const []const u8) !Environment {
     var result: Environment = .empty;
     errdefer result.deinit(a);
+
     for (entries) |entry| {
         const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
+
         if (sep == 0 or std.mem.indexOfScalar(u8, entry, 0) != null) return error.InvalidEnvironment;
         try result.put(a, entry[0..sep], entry);
     }
@@ -530,6 +572,7 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
         if (overrides.contains(entry[0..sep])) continue;
         try items.append(a, (try a.dupeZ(u8, entry)).ptr);
     }
+
     for (overrides.values()) |entry| {
         try items.append(a, (try a.dupeZ(u8, entry)).ptr);
     }
@@ -540,18 +583,21 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
 
 fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
     const fd = c.openat(dir, name, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
     if (fd < 0) return failed("open proc/cgroup file", error.ReadTargetFailed);
     defer _ = c.close(fd);
     var data: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = c.read(fd, &buf, buf.len);
+
         if (n == 0) break;
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             return failed("read proc/cgroup file", error.ReadTargetFailed);
         }
         const len: usize = @intCast(n);
+
         if (data.items.len + len > 1024 * 1024) return error.TargetDataTooLarge;
         try data.appendSlice(a, buf[0..len]);
     }
@@ -560,8 +606,10 @@ fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
 
 fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
     const fd = c.openat(dir, "attr/current", c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
     if (fd < 0) {
         const e = std.c._errno().*;
+
         if (e == c.ENOENT or e == c.EINVAL or e == c.EOPNOTSUPP) return null;
         return error.ReadTargetFailed;
     }
@@ -569,12 +617,15 @@ fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
     var buf: [8192]u8 = undefined;
     while (true) {
         const n = c.read(fd, &buf, buf.len);
+
         if (n < 0) {
             const e = std.c._errno().*;
+
             if (e == c.EINTR) continue;
             if (e == c.EINVAL or e == c.EOPNOTSUPP) return null;
             return error.ReadTargetFailed;
         }
+
         if (n == @as(isize, buf.len)) return error.TargetDataTooLarge;
         return try a.dupe(u8, buf[0..@intCast(n)]);
     }
@@ -582,12 +633,14 @@ fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
 
 fn checkFs(fd: c_int, magic: c_long) !void {
     var fs: c.struct_statfs = undefined;
+
     if (c.fstatfs(fd, &fs) != 0 or fs.f_type != magic) return error.InvalidFilesystem;
 }
 
 fn sameNamespace(dir: c_int, name: [*:0]const u8, self: [*:0]const u8) !bool {
     var lhs: c.struct_stat = undefined;
     var rhs: c.struct_stat = undefined;
+
     if (c.fstatat(dir, name, &lhs, 0) != 0 or c.stat(self, &rhs) != 0)
         return failed("stat namespace", error.ReadTargetFailed);
     return lhs.st_dev == rhs.st_dev and lhs.st_ino == rhs.st_ino;
@@ -597,6 +650,7 @@ fn ensureAlive(fd: c_int) !void {
     var p: c.struct_pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
     while (true) {
         const n = c.poll(&p, 1, 0);
+
         if (n == 0) return;
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         if (n < 0) return failed("poll pidfd", error.ReadTargetFailed);
@@ -606,12 +660,14 @@ fn ensureAlive(fd: c_int) !void {
 
 fn attach(fd: c_int, pid: c_int) !void {
     const procs = c.openat(fd, "cgroup.procs", c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
     if (procs < 0) return failed("open cgroup.procs", error.CgroupAttachFailed);
     defer _ = c.close(procs);
     var buf: [32]u8 = undefined;
     const value = try std.fmt.bufPrint(&buf, "{d}\n", .{pid});
     while (true) {
         const n = c.write(procs, value.ptr, value.len);
+
         if (n == @as(isize, @intCast(value.len))) return;
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         return failed("write cgroup.procs", error.CgroupAttachFailed);
@@ -622,6 +678,7 @@ fn release(fd: c_int) !void {
     const token: u8 = 1;
     while (true) {
         const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
+
         if (n == 1) return;
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         return error.ChildReleaseFailed;
@@ -632,6 +689,7 @@ fn receiveRelease(fd: c_int) !void {
     var token: u8 = 0;
     while (true) {
         const n = c.read(fd, &token, 1);
+
         if (n == 1 and token == 1) return;
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
         return error.ChildReleaseFailed;
@@ -640,12 +698,14 @@ fn receiveRelease(fd: c_int) !void {
 
 fn makePipe() ![2]c_int {
     var fds: [2]c_int = undefined;
+
     if (c.pipe2(&fds, c.O_CLOEXEC) != 0) return failed("pipe2", error.PipeFailed);
     return fds;
 }
 
 fn nonblocking(fd: c_int) !void {
     const flags = c.fcntl(fd, c.F_GETFL);
+
     if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
         return failed("fcntl O_NONBLOCK", error.PipeFailed);
 }
@@ -657,13 +717,16 @@ const Signals = struct {
     fn init() !Signals {
         var set: c.sigset_t = undefined;
         var old: c.sigset_t = undefined;
+
         if (c.sigemptyset(&set) != 0) return error.SignalSetupFailed;
         for ([_]c_int{ c.SIGCHLD, c.SIGINT, c.SIGTERM, c.SIGHUP, c.SIGQUIT, c.SIGUSR1, c.SIGUSR2, c.SIGPIPE, c.SIGWINCH }) |sig| {
             if (c.sigaddset(&set, sig) != 0) return error.SignalSetupFailed;
         }
+
         if (c.sigprocmask(c.SIG_BLOCK, &set, &old) != 0) return error.SignalSetupFailed;
         errdefer _ = c.sigprocmask(c.SIG_SETMASK, &old, null);
         const fd = c.signalfd(-1, &set, c.SFD_CLOEXEC | c.SFD_NONBLOCK);
+
         if (fd < 0) return failed("signalfd", error.SignalSetupFailed);
         return .{ .fd = fd, .old = old };
     }
@@ -682,13 +745,16 @@ const Signals = struct {
         while (true) {
             var info: c.struct_signalfd_siginfo = undefined;
             const n = c.read(self.fd, &info, @sizeOf(c.struct_signalfd_siginfo));
+
             if (n < 0) {
                 if (std.c._errno().* == c.EINTR) continue;
                 if (std.c._errno().* == c.EAGAIN) return;
                 return error.SignalReadFailed;
             }
+
             if (n != @sizeOf(c.struct_signalfd_siginfo)) return error.SignalReadFailed;
             const sig: c_int = @intCast(info.ssi_signo);
+
             if (sig == c.SIGCHLD or sig == c.SIGPIPE) continue;
             if (sig == c.SIGWINCH) {
                 // TIOCSWINSZ generates SIGWINCH for the actual foreground
@@ -708,6 +774,7 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
     while (true) {
         var status: c_int = 0;
         const n = c.waitpid(pid, &status, c.WNOHANG);
+
         if (n == pid) {
             owned.* = null;
             // Do not wait indefinitely for descendants that inherited
@@ -716,6 +783,7 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
             try drain(errout, 2, 64);
             return decodeStatus(status);
         }
+
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             if (std.c._errno().* == c.ECHILD) owned.* = null;
@@ -727,10 +795,12 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
             .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
         };
         const ready = c.poll(&fds, fds.len, 100);
+
         if (ready < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             return failed("poll exec", error.WaitFailed);
         }
+
         if (fds[0].revents != 0) try signals.forward(pid, -1);
         if (fds[1].revents != 0) try drain(out, 1, 16);
         if (fds[2].revents != 0) try drain(errout, 2, 16);
@@ -763,6 +833,7 @@ fn superviseTty(
     while (true) {
         var status: c_int = 0;
         const n = c.waitpid(pid, &status, c.WNOHANG);
+
         if (n == pid) {
             owned.* = null;
             // Fast commands may exit before the host reads SCM_RIGHTS.
@@ -773,6 +844,7 @@ fn superviseTty(
             try drainPty(&master, 64);
             return decodeStatus(status);
         }
+
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             if (std.c._errno().* == c.ECHILD) owned.* = null;
@@ -790,6 +862,7 @@ fn superviseTty(
             .{ .fd = master, .events = master_events, .revents = 0 },
             .{ .fd = if (can_read) 0 else -1, .events = c.POLLIN, .revents = 0 },
         };
+
         if (c.poll(&fds, fds.len, 100) < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             return failed("poll interactive exec", error.WaitFailed);
@@ -801,6 +874,7 @@ fn superviseTty(
 
         if (fds[3].revents != 0) {
             try acceptPty(handoff, &master);
+
             if (master >= 0) {
                 if (interactive) try raw.activate();
                 // The host may have resized between fork and handoff.
@@ -810,6 +884,7 @@ fn superviseTty(
 
         if (master >= 0 and (fds[4].revents & (c.POLLIN | c.POLLHUP | c.POLLERR)) != 0)
             try drainPty(&master, 16);
+
         if (master >= 0 and (fds[4].revents & c.POLLNVAL) != 0)
             return error.InvalidPtyDescriptor;
 
@@ -818,21 +893,26 @@ fn superviseTty(
                 (fds[5].revents & c.POLLIN) == 0)
                 return error.HostTerminalClosed;
             const count = c.read(0, &input, input.len);
+
             if (count == 0) return error.HostTerminalClosed;
             if (count < 0) {
                 const e = std.c._errno().*;
+
                 if (e != c.EINTR and e != c.EAGAIN) return error.ReadInputFailed;
             } else {
                 first = 0;
                 end = @intCast(count);
             }
         }
+
         if (master >= 0 and first < end) {
             const count = c.write(master, input[first..end].ptr, end - first);
+
             if (count > 0) {
                 first += @intCast(count);
             } else if (count < 0) {
                 const e = std.c._errno().*;
+
                 if (e == c.EIO) {
                     closeFd(&master);
                     first = end;
@@ -854,6 +934,7 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
         else => return err,
     };
     closeFd(handoff);
+
     if (received) |fd| {
         if (master.* >= 0) {
             _ = c.close(fd);
@@ -869,14 +950,18 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
 fn drainPty(master: *c_int, iterations: usize) !void {
     if (master.* < 0) return;
     var buf: [8192]u8 = undefined;
+
     for (0..iterations) |_| {
         const n = c.read(master.*, &buf, buf.len);
+
         if (n == 0) {
             closeFd(master);
             return;
         }
+
         if (n < 0) {
             const e = std.c._errno().*;
+
             if (e == c.EINTR) continue;
             if (e == c.EAGAIN) return;
             if (e == c.EIO) {
@@ -889,6 +974,7 @@ fn drainPty(master: *c_int, iterations: usize) !void {
         var offset: usize = 0;
         while (offset < count) {
             const written = c.write(1, buf[offset..count].ptr, count - offset);
+
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
             if (written <= 0) return error.WriteOutputFailed;
             offset += @intCast(written);
@@ -899,12 +985,15 @@ fn drainPty(master: *c_int, iterations: usize) !void {
 fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
     if (fd.* < 0) return;
     var buf: [8192]u8 = undefined;
+
     for (0..iterations) |_| {
         const n = c.read(fd.*, &buf, buf.len);
+
         if (n == 0) {
             closeFd(fd);
             return;
         }
+
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
             if (std.c._errno().* == c.EAGAIN) return;
@@ -914,6 +1003,7 @@ fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
         var offset: usize = 0;
         while (offset < size) {
             const written = c.write(destination, buf[offset..size].ptr, size - offset);
+
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
             if (written <= 0) return error.WriteOutputFailed;
             offset += @intCast(written);
@@ -923,12 +1013,14 @@ fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
 
 fn decodeStatus(status: c_int) u8 {
     const sig = status & 0x7f;
+
     if (sig == 0) return @intCast((status >> 8) & 0xff);
     return @intCast(128 + sig);
 }
 
 fn prctl(option: usize, arg: usize) !void {
     const raw = linux.syscall5(.prctl, option, arg, 0, 0, 0);
+
     if (sysErrno(raw) != 0) return rawFailed("prctl", raw, error.CapabilityFailed);
 }
 
@@ -937,6 +1029,7 @@ fn dropBounding() !void {
     while (cap < 64) : (cap += 1) {
         const raw = linux.syscall5(.prctl, c.PR_CAPBSET_READ, cap, 0, 0, 0);
         const e = sysErrno(raw);
+
         if (e == c.EINVAL) break;
         if (e != 0) return rawFailed("PR_CAPBSET_READ", raw, error.CapabilityFailed);
         if (raw != 0) try prctl(c.PR_CAPBSET_DROP, cap);
@@ -949,6 +1042,7 @@ fn clearCapabilities() !void {
     var header: Header = .{ .version = 0x20080522, .pid = 0 };
     var data: [2]Data = @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 });
     const raw = linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&data));
+
     if (sysErrno(raw) != 0) return rawFailed("capset", raw, error.CapabilityFailed);
 }
 
@@ -956,6 +1050,7 @@ fn cancelAndReap(pid: c_int) void {
     // Only call for a child whose wait status has not been consumed.
     while (true) {
         const n = c.waitpid(pid, null, c.WNOHANG);
+
         if (n == pid) return;
         if (n == 0) break;
         if (std.c._errno().* != c.EINTR) return;
@@ -978,6 +1073,7 @@ fn closePair(fds: *[2]c_int) void {
 
 fn sysErrno(raw: usize) c_int {
     const signed: isize = @bitCast(raw);
+
     if (signed < 0 and signed >= -4095) return @intCast(-signed);
     return 0;
 }
@@ -1017,6 +1113,7 @@ test "exec environment replaces duplicates and preserves empty values and equals
     const overrides = try environmentOverrides(a, &.{ "PATH=/first", "EMPTY=", "PATH=/last", "TOKEN=a=b" });
     const env = try parseEnvironment(a, "PATH=/bin\x00PATH_EXT=keep\x00PATH=/other\x00", &overrides);
     const expected = [_][]const u8{ "PATH_EXT=keep", "PATH=/last", "EMPTY=", "TOKEN=a=b" };
+
     for (expected, 0..) |entry, i| try std.testing.expectEqualStrings(entry, std.mem.span(env[i].?));
     try std.testing.expect(env[expected.len] == null);
 }
@@ -1029,6 +1126,7 @@ test "exec environment requires a nonempty key and explicit value" {
 
 test "exec rejects incomplete identities and reserved group IDs" {
     const a = std.testing.allocator;
+
     for ([_][]const u8{
         "Uid: 0\nGid: 0 0\nGroups:",
         "Uid: 0 0\nGroups:",
