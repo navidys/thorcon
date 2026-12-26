@@ -7,6 +7,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
+        \\-f, --force         kill container init before deleting
         \\-h, --help          display help and exit.
         \\<str>
         \\
@@ -35,17 +36,19 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
-    try libcontainer.runtime.delete(
+    try libcontainer.runtime.deleteWithForce(
         allocator,
         root_dir,
         container_name,
+        res.args.force != 0,
     );
 }
 
 fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\Usage: thorcon [OPTION...] delete CONTAINER
+        \\Usage: thorcon [OPTION...] delete [OPTION...] CONTAINER
         \\
+        \\  -f, --force            delete the container even if it is still running
         \\  -h, --help             display help and exit
         \\
     );

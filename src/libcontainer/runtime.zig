@@ -26,6 +26,7 @@ const c = @cImport({
     @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("signal.h");
+    @cInclude("poll.h");
     @cInclude("sys/socket.h");
     @cInclude("sys/stat.h");
     @cInclude("sys/file.h");
@@ -297,8 +298,10 @@ pub fn killAt(
 
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
-    const rec = &parsed.value;
+    try signalLocked(&dir, &parsed.value, signal_number, false);
+}
 
+fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, wait: bool) !void {
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
@@ -343,6 +346,16 @@ pub fn killAt(
         if (err == c.ESRCH) return error.ProcessNotFound;
         return errnoReported("pidfd_send_signal", err, error.SignalFailed);
     }
+
+    if (wait) {
+        // Detached init is not our child. Wait on the same verified pidfd.
+        var event = c.struct_pollfd{ .fd = pidfd, .events = c.POLLIN };
+        const result = c.poll(&event, 1, 5000);
+
+        if (result < 0) return errnoReported("poll pidfd", std.c._errno().*, error.SignalFailed);
+        if (result == 0) return error.ContainerStopTimeout;
+        if (event.revents & (c.POLLIN | c.POLLHUP) == 0) return error.SignalFailed;
+    }
 }
 
 // Deliberately stopped-only: do not kill live containers implicitly.
@@ -355,10 +368,30 @@ pub fn deleteAt(
     state_root: []const u8,
     container_id: []const u8,
 ) !void {
+    return deleteWithForce(allocator, state_root, container_id, false);
+}
+
+pub fn deleteWithForce(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    force: bool,
+) !void {
     var dir = try state.StateDir.open(allocator, state_root, container_id);
     defer dir.deinit();
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
+
+    // Keep the state lock across signal, exit confirmation and removal.
+    if (force and parsed.value.status != .stopped) {
+        signalLocked(&dir, &parsed.value, c.SIGKILL, true) catch |err| switch (err) {
+            error.ProcessNotFound => {},
+            else => return err,
+        };
+
+        if (try parsed.value.refresh()) try dir.save(&parsed.value);
+    }
+
     try deleteLocked(allocator, &dir, &parsed.value);
 }
 
@@ -1489,4 +1522,38 @@ test "network namespace paths replace creation and duplicate entries are rejecte
     try std.testing.expectEqualStrings("/run/netns/demo", ns.join.get(.Network).?);
     linux.namespaces = &entries;
     try std.testing.expectError(error.DuplicateNamespace, validateConfig(cfg, .foreground));
+}
+
+test "only forced deletion terminates a created init and removes its state" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    const root = try std.fs.path.join(a, &.{ path[0..len], "state" });
+    defer a.free(root);
+
+    const pid = c.fork();
+
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.pause();
+        c._exit(1);
+    }
+    defer _ = cancelChild(pid);
+
+    {
+        var dir = try state.StateDir.reserve(a, root, "demo");
+        defer dir.deinit();
+        var rec = try state.Record.init("demo", "/bundle");
+        try rec.markCreated(pid);
+        try dir.save(&rec);
+    }
+
+    try std.testing.expectError(error.InvalidContainerState, delete(a, root, "demo"));
+    try deleteWithForce(a, root, "demo", true);
+    try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "demo"));
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, c.waitpid(pid, &status, c.WNOHANG));
+    try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
 }
