@@ -2,6 +2,7 @@ const std = @import("std");
 
 const rootfs = @import("rootfs.zig");
 const process = @import("process.zig");
+const rlimit = @import("rlimit.zig");
 const credentials = @import("credentials.zig");
 const terminal = @import("terminal.zig");
 
@@ -19,6 +20,7 @@ pub const InitConfig = struct {
     groups_locked: bool = false,
     process: process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
+    rlimits: []const rlimit.Limit = &.{},
 
     // Optional host console connection inherited from runtime.zig.
     // Null preserves the existing non-terminal stdio path.
@@ -47,7 +49,7 @@ pub fn prepare(config: InitConfig) !void {
         try console.prepareInChild(consoleOwner(config.credentials));
     }
 
-    // TODO: apply rlimits and prepare capabilities.
+    try rlimit.apply(config.rlimits);
 
     // 3. Switch to the OCI process credentials.
     if (config.rootless) {

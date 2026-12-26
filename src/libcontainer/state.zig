@@ -61,6 +61,8 @@ pub const Record = struct {
     pid_start_time: ?u64 = null,
     cgroup_path: ?[]const u8 = null,
     cgroup_manager: ?@import("cgroup.zig").Manager = null,
+    // Preserve create-time limits for exec, including custom config paths.
+    rlimits: []const @import("rlimit.zig").Limit = &.{},
     exit_code: ?u8 = null,
 
     pub fn init(id: []const u8, bundle: []const u8) !Record {
@@ -454,6 +456,7 @@ fn parseProcStat(bytes: []const u8) !ProcIdentity {
     if (process_state.len != 1) return error.InvalidProcStat;
 
     var field: usize = 4;
+
     while (field < 22) : (field += 1) {
         _ = tokens.next() orelse return error.InvalidProcStat;
     }
@@ -481,6 +484,7 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
 
     var buffer: [4096]u8 = undefined;
     var offset: usize = 0;
+
     while (offset < buffer.len) {
         const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
 
@@ -503,6 +507,7 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
 
 fn readInto(fd: c_int, buffer: []u8) ![]u8 {
     var offset: usize = 0;
+
     while (offset < buffer.len) {
         const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
 
@@ -521,6 +526,7 @@ fn readInto(fd: c_int, buffer: []u8) ![]u8 {
 
 fn writeAll(fd: c_int, bytes: []const u8) !void {
     var offset: usize = 0;
+
     while (offset < bytes.len) {
         const n = c.write(fd, bytes[offset..].ptr, bytes.len - offset);
 

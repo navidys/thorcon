@@ -156,6 +156,7 @@ pub const ChildConsole = struct {
         message.msg_controllen = control.len;
 
         const deadline = try Deadline.init(self.timeout_ms);
+
         while (true) {
             try waitWritable(self.fd, deadline);
             const n = c.sendmsg(self.fd, &message, c.MSG_NOSIGNAL);
@@ -355,6 +356,7 @@ pub const RawTerminal = struct {
             return error.HostTerminalFailed;
         var raw = current;
         c.cfmakeraw(&raw);
+
         while (c.tcsetattr(0, c.TCSANOW, &raw) != 0) {
             if (std.c._errno().* == c.EINTR) continue;
             return failed("tcsetattr(raw)", error.HostTerminalFailed);

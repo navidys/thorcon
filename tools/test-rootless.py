@@ -14,10 +14,15 @@ probe = r"""
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 
 int main(int argc, char **argv) {
+    struct rlimit files, core;
+    if (getrlimit(RLIMIT_NOFILE, &files) || files.rlim_cur != 128 || files.rlim_max != 256 ||
+        getrlimit(RLIMIT_CORE, &core) || core.rlim_cur || core.rlim_max)
+        return 6;
     if (argc > 1) {
         struct stat ns;
         struct timespec mono, boot;
@@ -77,6 +82,10 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             "boottime": {"secs": 240},
         }
     spec["process"].update(terminal=False, args=["/probe"])
+    spec["process"]["rlimits"] = [
+        {"type": "RLIMIT_NOFILE", "soft": 128, "hard": 256},
+        {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
+    ]
     spec["process"]["env"].append(f"EXPECTED_ROOT_INODE={rootfs.stat().st_ino}")
     if subids:
         spec["process"]["user"] = {"uid": 10, "gid": 11, "additionalGids": [12, 13]}
@@ -107,6 +116,9 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
         proc = Path("/proc") / str(state["pid"])
+        # Exec must use the saved limits even after the bundle is edited.
+        del spec["process"]["rlimits"]
+        path.write_text(json.dumps(spec))
         if no_pivot:
             assert (rootfs / ".oldroot").is_symlink()
         for kind, host in [("uid", os.geteuid()), ("gid", os.getegid())]:

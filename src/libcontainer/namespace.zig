@@ -38,9 +38,11 @@ pub const TimeNamespace = struct {
             const name = entry.key_ptr.*;
             const value = entry.value_ptr.*;
             const nanos = value.nanosecs orelse 0;
+
             if (nanos < 0 or nanos >= std.time.ns_per_s) return error.InvalidTimeOffset;
 
             const offset = Offset{ .secs = value.secs orelse 0, .nanosecs = @intCast(nanos) };
+
             if (std.mem.eql(u8, name, "monotonic")) {
                 result.monotonic = offset;
             } else if (std.mem.eql(u8, name, "boottime")) {
@@ -56,6 +58,7 @@ pub const TimeNamespace = struct {
         if (c.unshare(c.CLONE_NEWTIME) != 0) return error.TimeNamespaceFailed;
 
         var buf: [80]u8 = undefined;
+
         inline for (.{ "monotonic", "boottime" }) |clock| {
             if (@field(self, clock)) |offset| {
                 const line = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ clock, offset.secs, offset.nanosecs });
@@ -223,6 +226,7 @@ fn namespaceFlags(config: NamespaceConfig) usize {
 
 fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
     const fd = c.open(path, c.O_WRONLY | c.O_CLOEXEC);
+
     if (fd < 0) return error.OpenProcFileFailed;
     defer _ = c.close(fd);
 
@@ -231,6 +235,7 @@ fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
 
 fn signalMapping(fd: c_int) !void {
     const token: u8 = 1;
+
     if (c.send(fd, &token, 1, c.MSG_NOSIGNAL) != 1) return error.MappingSyncFailed;
 }
 
@@ -241,8 +246,10 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
     if (c.unshare(c.CLONE_NEWUSER) != 0) return error.UserNamespaceFailed;
 
     var buf: [64]u8 = undefined;
+
     if (config.uid_map.len <= 1)
         try writeProcFile("/proc/self/uid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{uid}));
+
     if (config.gid_map.len <= 1) {
         try writeProcFile("/proc/self/setgroups", "deny");
         try writeProcFile("/proc/self/gid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{gid}));
@@ -257,6 +264,7 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
 fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
     defer _ = c.close(fd);
     var token: u8 = 0;
+
     if (c.read(fd, &token, 1) != 1 or token != 1) return error.MappingSyncFailed;
 
     if (config.uid_map.len > 1) try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
@@ -277,6 +285,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
     const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
 
     var channel = [2]c_int{ -1, -1 };
+
     if (config.new_user and (config.uid_map.len > 1 or config.gid_map.len > 1)) {
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel) != 0)
             return error.IntermediateSetupFailed;
@@ -290,6 +299,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
         };
         return error.IntermediateSetupFailed;
     }
+
     if (intermediate == 0) {
         if (channel[0] >= 0) _ = c.close(channel[0]);
         if (config.new_user) enterUserNamespace(config, channel[1]) catch |err| {
@@ -297,6 +307,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig) NamespaceError!c.
             init_pid.* = -1;
             c._exit(setup_failure_exit);
         };
+
         if (config.time) |time| time.prepare() catch |err| {
             std.log.err("time namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
             init_pid.* = -2;

@@ -47,9 +47,11 @@ fn startScope(unit: [*:0]const u8, pid: c.pid_t) !void {
     }
 
     var status: c_int = undefined;
+
     while (c.waitpid(child, &status, 0) < 0) {
         if (std.c._errno().* != c.EINTR) return error.ScopeHelperWaitFailed;
     }
+
     if (status != 0) return error.UserManagerUnavailable;
 }
 
@@ -57,11 +59,14 @@ fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}/cgroup", .{pid});
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+
     if (fd < 0) return error.ReadMembershipFailed;
     defer _ = c.close(fd);
     const n = c.read(fd, buf.ptr, buf.len);
+
     if (n <= 0 or n == buf.len) return error.ReadMembershipFailed;
     var lines = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
+
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "0::/")) return line[3..];
     }
@@ -71,6 +76,7 @@ fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
 fn scopePath(path: []const u8, unit: []const u8) bool {
     if (path.len == 0 or path[0] != '/') return false;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
+
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
     }
@@ -94,11 +100,14 @@ pub fn delegate(pid: c.pid_t, buffer: []u8) ![:0]const u8 {
     // touching the subtree, never infer the manager's prefix from a UID.
     for (0..500) |_| {
         const path = try membership(pid, &current);
+
         if (scopePath(path, unit)) {
             const dir = try std.fmt.bufPrintZ(buffer, "/sys/fs/cgroup{s}", .{path});
             var info: c.struct_statfs = undefined;
+
             if (c.statfs(dir.ptr, &info) != 0 or info.f_type != 0x63677270)
                 return error.CgroupV2Required;
+
             if (c.access(dir.ptr, c.W_OK) == 0) return dir;
         }
         _ = c.usleep(10_000);

@@ -131,6 +131,7 @@ fn closeFd(fd: *c_int) void {
 
 fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
     if (fd < 0) return error.InvalidDescriptor;
+
     while (true) {
         var pfd: c.struct_pollfd = .{ .fd = fd, .events = events, .revents = 0 };
         const timeout = try deadline.remaining();
@@ -179,6 +180,7 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
 
 fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
     var bytes: [packet_size]u8 = undefined;
+
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLIN), deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
@@ -614,6 +616,7 @@ fn testStartGate(exec_success: bool) !void {
     defer {
         if (!reaped) {
             _ = c.kill(pid, c.SIGKILL);
+
             while (c.waitpid(pid, null, 0) < 0 and std.c._errno().* == c.EINTR) {}
         }
     }
@@ -627,6 +630,7 @@ fn testStartGate(exec_success: bool) !void {
         .exec_channel_closed => try std.testing.expect(exec_success),
     }
     var status: c_int = 0;
+
     while (true) {
         if (c.waitpid(pid, &status, 0) == pid) break;
         if (std.c._errno().* != c.EINTR) return error.WaitFailed;

@@ -75,6 +75,7 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
     var gid_map: [2]idmap.Entry = undefined;
     uid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.geteuid(), .size = 1 };
     gid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.getegid(), .size = 1 };
+
     if (subids) {
         uid_map[1] = try idmap.subordinate(io, allocator, "/etc/subuid");
         gid_map[1] = try idmap.subordinate(io, allocator, "/etc/subgid");

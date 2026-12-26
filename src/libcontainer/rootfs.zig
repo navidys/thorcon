@@ -68,6 +68,7 @@ pub fn validateTarget(path: []const u8) !void {
     if (!validString(path) or path[0] != '/' or path.len >= 4096) return error.InvalidMountPoint;
     if (eq(path, "/.oldroot") or std.mem.startsWith(u8, path, "/.oldroot/")) return error.InvalidMountPoint;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
+
     while (parts.next()) |part| {
         if (part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidMountPoint;
     }
@@ -292,6 +293,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         if (m.default_devpts) {
             m.data = if (rootless) "newinstance,ptmxmode=0666,mode=0620" else "newinstance,ptmxmode=0666,mode=0620,gid=5";
         }
+
         if (m.filesystem == null) try cloneBind(m);
     }
 
@@ -300,8 +302,10 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     defer for (device_mounts) |m| {
         if (m.tree >= 0) _ = c.close(m.tree);
     };
+
     if (rootless) for (mounts) |mount| {
         if (!eq(std.mem.span(mount.target), "/dev")) continue;
+
         for (devices, &device_mounts) |device, *m| {
             m.* = .{ .source = device.path, .target = device.path };
             try cloneBind(m);

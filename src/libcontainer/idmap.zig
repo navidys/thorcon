@@ -39,6 +39,7 @@ pub fn validate(entries: []const Entry, caller: u32) !void {
 
 pub fn contains(entries: []const Entry, id: u32) bool {
     if (entries.len == 0) return id == 0;
+
     for (entries) |entry| {
         if (id >= entry.containerID and id - entry.containerID < entry.size) return true;
     }
@@ -61,9 +62,11 @@ pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: u32) ![]Entry {
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t");
         var values: [3]u32 = undefined;
+
         for (&values) |*value| {
             value.* = try std.fmt.parseInt(u32, fields.next() orelse return error.UnsupportedIdMapping, 10);
         }
+
         if (fields.next() != null or entries.items.len == max_entries) return error.UnsupportedIdMapping;
         try entries.append(a, .{ .containerID = values[0], .hostID = values[1], .size = values[2] });
     }
@@ -82,13 +85,16 @@ pub fn subordinate(io: std.Io, a: std.mem.Allocator, path: []const u8) !Entry {
 
 fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
     var lines = std.mem.tokenizeAny(u8, data, "\r\n");
+
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ':');
         const owner = fields.first();
+
         if (!std.mem.eql(u8, owner, username) and !std.mem.eql(u8, owner, uid)) continue;
 
         const start = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidSubid, 10);
         const count = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidSubid, 10);
+
         if (fields.next() != null) return error.InvalidSubid;
         return .{ .containerID = 1, .hostID = start, .size = count };
     }
@@ -104,6 +110,7 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     argv[0] = helper;
     argv[1] = (try std.fmt.bufPrintZ(&storage[0], "{d}", .{pid})).ptr;
     var n: usize = 2;
+
     for (entries) |entry| {
         for ([_]u32{ entry.containerID, entry.hostID, entry.size }) |value| {
             argv[n] = (try std.fmt.bufPrintZ(&storage[n - 1], "{d}", .{value})).ptr;
@@ -113,6 +120,7 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     argv[n] = null;
 
     const child = c.fork();
+
     if (child < 0) return error.MappingHelperForkFailed;
     if (child == 0) {
         _ = c.execv(helper, @ptrCast(&argv));
@@ -120,9 +128,11 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     }
 
     var status: c_int = undefined;
+
     while (c.waitpid(child, &status, 0) < 0) {
         if (std.c._errno().* != c.EINTR) return error.MappingHelperWaitFailed;
     }
+
     if (status != 0) return error.MappingHelperFailed;
 }
 
@@ -133,6 +143,7 @@ test "validate and translate kernel ID maps" {
     try std.testing.expectEqual(65536, try containerId(entries, 165535));
     try std.testing.expect(!contains(entries, 65537));
     try std.testing.expectError(error.UnmappedIdentity, containerId(entries, 165536));
+
     for ([_][]const u8{ "0 1001 1", "0 1000 1\n1 1000 2", "0 1000 1\n1 2000 0", "0 1000 1\n1 4294967294 2", "0 1000 1\n1 2000 2\n2 4000 1" }) |bad| {
         try std.testing.expectError(error.UnsupportedIdMapping, parseProc(a, bad, 1000));
     }
