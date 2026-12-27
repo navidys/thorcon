@@ -107,6 +107,30 @@ If you specify a manager more than once, the values must agree.
 
 Use `--preserve-fds=N` after `create`, `run`, or `exec` to pass N consecutive open file descriptors starting at FD 3. The default is zero. For example, `thorcon run --preserve-fds=1 demo 3<input.txt` makes the file available on FD 3. For a separate `create` and `start`, supply the descriptors at creation.
 
+### Rootless Podman and device filters
+
+Use Podman's systemd manager when available.
+
+```sh
+podman --cgroup-manager=systemd --runtime "$PWD/bin/thorcon" run --rm -it busybox /bin/sh
+```
+
+Rootless Podman also works with cgroupfs without an extra runtime flag.
+
+```sh
+podman --cgroup-manager=cgroupfs --runtime "$PWD/bin/thorcon" run --rm -it busybox /bin/sh
+```
+
+Thorcon attempts to install the eBPF filter first. If the kernel denies permission
+in rootless mode and the sole device rule is `{"allow":false,"access":"rwm"}`,
+Thorcon logs a warning and continues with the parent cgroup's device restrictions.
+Podman may capture the warning.
+
+**This can allow access to additional devices.** OCI does not identify the rule's
+origin, so the same fallback applies to an identical rule supplied by another caller.
+Rootful containers, targeted denials, and multi-rule policies containing denials
+still require enforcement. Other filter errors stop startup.
+
 ## Features and roadmap
 
 | Feature               | Description                                           | State |

@@ -249,13 +249,22 @@ pub const Cgroup = struct {
     }
 
     pub fn configureDevices(self: *Self, rules: []const oci.LinuxDeviceCgroup) CgroupError!void {
+        return self.configureDevicesWithFallback(rules, false);
+    }
+
+    pub fn configureDevicesWithFallback(self: *Self, rules: []const oci.LinuxDeviceCgroup, rootless: bool) CgroupError!void {
         if (rules.len == 0) return;
 
         const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
         if (fd < 0) return error.OpenFailed;
         defer _ = c.close(fd);
-        @import("devices.zig").attach(fd, rules) catch |err| {
+        const devices = @import("devices.zig");
+        devices.attach(fd, rules) catch |err| {
+            if (devices.canInherit(rootless, rules, err)) {
+                std.log.warn("rootless BPF permission denied: skipping the OCI blanket device deny rule, only inherited device restrictions apply", .{});
+                return;
+            }
             std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
 
             if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
