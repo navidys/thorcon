@@ -21,7 +21,7 @@ pub const InitConfig = struct {
     shared_mount: bool = false,
     host_pts: ?u64 = null,
     groups_locked: bool = false,
-    process: process.ProcessConfig,
+    process: ?process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
     capabilities: @import("capabilities.zig").Sets = .{},
     no_new_privileges: bool = false,
@@ -75,7 +75,11 @@ pub fn prepare(config: InitConfig) !void {
 
     // 4. Set cwd under the requested credentials, reset signals,
     //    and protect all internal descriptors with CLOEXEC.
-    try process.prepare(config.process);
+    if (config.process) |proc| {
+        try process.prepare(proc);
+    } else {
+        try process.prepareContext("/");
+    }
 
     // TODO: apply seccomp.
     // The runtime now reports created and waits for thorcon start.
@@ -86,7 +90,7 @@ pub fn prepare(config: InitConfig) !void {
 /// process.execAfterStart() in runtime.zig.
 pub fn run(config: InitConfig) noreturn {
     std.log.debug("container execution: pid={d}", .{c.getpid()});
-    process.run(config.process);
+    process.run(config.process orelse c._exit(125));
 }
 
 test "console ownership uses the process UID and primary GID" {

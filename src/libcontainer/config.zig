@@ -95,34 +95,14 @@ pub const Config = struct {
         if (shared_mount and oci_spec.mounts != null and oci_spec.mounts.?.len != 0)
             return error.MountsInJoinedNamespace;
 
-        const proc = oci_spec.process.?;
-        const args = proc.args.?;
-
-        const argv = try makeCStringArray(
-            allocator,
-            args,
-        );
-
-        const env: []const []const u8 =
-            if (proc.env) |entries|
-                entries
-            else
-                &.{};
-
-        const envp = try makeCStringArray(
-            allocator,
-            env,
-        );
-
-        const process_path = try allocator.dupeZ(
-            u8,
-            args[0],
-        );
-
-        const cwd = try allocator.dupeZ(
-            u8,
-            proc.cwd,
-        );
+        const proc = oci_spec.process;
+        const args: []const []const u8 = if (proc) |entry| entry.args.? else &.{};
+        const env: []const []const u8 = if (proc) |entry| entry.env orelse &.{} else &.{};
+        const argv = try makeCStringArray(allocator, args);
+        const envp = try makeCStringArray(allocator, env);
+        const process_path = try allocator.dupeZ(u8, if (proc != null) args[0] else "");
+        const cwd = try allocator.dupeZ(u8, if (proc) |entry| entry.cwd else "/");
+        const terminal_enabled = if (proc) |entry| entry.terminal orelse false else false;
 
         return .{
             .arena = allocator,
@@ -131,7 +111,7 @@ pub const Config = struct {
             .bundle_path = bundle,
             .config_path = runspec,
             .rootfs_path = rootfs_path,
-            .mounts = if (shared_mount) &.{} else try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, proc.terminal orelse false),
+            .mounts = if (shared_mount) &.{} else try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, terminal_enabled),
 
             .process_path = process_path,
             .cwd = cwd,
@@ -262,7 +242,8 @@ pub const Config = struct {
     pub fn credentials(
         self: *const Self,
     ) creds.CredentialsConfig {
-        const user = self.spec().process.?.user;
+        const proc = self.spec().process orelse return .{};
+        const user = proc.user;
 
         return .{
             .uid = user.uid,
@@ -286,6 +267,28 @@ fn loadSpec(allocator: Allocator, path: []const u8) !std.json.Parsed(Spec) {
     defer threaded.deinit();
     const data = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .unlimited);
     defer allocator.free(data);
+    return parseSpec(allocator, data);
+}
+
+fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
+    var parsed = try parseOciSpec(allocator, data);
+    errdefer parsed.deinit();
+
+    // ocispec 0.5.0 defaults root.readonly to true. Only an explicit
+    // true in the original OCI document should request a read-only root.
+    if (parsed.value.root.readonly orelse false) {
+        const RootOptions = struct {
+            root: struct { readonly: bool = false },
+        };
+        const options = try std.json.parseFromSlice(RootOptions, allocator, data, .{ .ignore_unknown_fields = true });
+        defer options.deinit();
+        parsed.value.root.readonly = options.value.root.readonly;
+    }
+
+    return parsed;
+}
+
+fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
     return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
         if (err != error.MissingField) return err;
@@ -318,8 +321,10 @@ fn validate(spec: *const Spec) !void {
 
     try validateString(spec.root.path);
 
-    const proc = spec.process orelse
-        return error.MissingProcess;
+    if (spec.hostname) |name| try validateString(name);
+
+    // A process is optional until start. Validate it whenever supplied.
+    const proc = spec.process orelse return;
 
     try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
 
@@ -359,10 +364,6 @@ fn validate(spec: *const Spec) !void {
             if (separator == 0)
                 return error.InvalidEnvironment;
         }
-    }
-
-    if (spec.hostname) |name| {
-        try validateString(name);
     }
 }
 
@@ -518,7 +519,7 @@ test "invalid bundle paths, process settings and resource limits" {
     spec.process.?.args = null;
     try std.testing.expectError(error.MissingProcessArgs, validate(&spec));
     spec.process = null;
-    try std.testing.expectError(error.MissingProcess, validate(&spec));
+    try validate(&spec);
 }
 
 test "memory reservation, combined swap budgets and cgroup v2 validation" {
@@ -580,4 +581,18 @@ test "unified memory settings reject conflicts and invalid keys" {
     unified.map.clearRetainingCapacity();
     try unified.map.put(a, "../memory.max", "0");
     try std.testing.expectError(error.UnsupportedUnifiedControl, resource.applyMemory(&limits, .{ .unified = unified }));
+}
+
+test "OCI root is writable by default and respects explicit readonly settings" {
+    const cases = [_]struct { json: []const u8, readonly: bool }{
+        .{ .json = "{\"root\":{\"path\":\"rootfs\"}}", .readonly = false },
+        .{ .json = "{\"root\":{\"path\":\"rootfs\",\"readonly\":false}}", .readonly = false },
+        .{ .json = "{\"root\":{\"path\":\"rootfs\",\"readonly\":true}}", .readonly = true },
+    };
+
+    for (cases) |case| {
+        const parsed = try parseSpec(std.testing.allocator, case.json);
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.readonly, parsed.value.root.readonly.?);
+    }
 }

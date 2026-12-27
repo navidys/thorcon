@@ -37,6 +37,8 @@ const c = @cImport({
 });
 
 pub const RuntimeConfig = struct {
+    // Host path relative to the caller, independent of the OCI bundle.
+    pid_file: ?[]const u8 = null,
     no_pivot: bool = false,
     // run only. Detached runs retain state for explicit deletion.
     detach: bool = false,
@@ -88,6 +90,7 @@ pub const RuntimeError = error{
     HostNamespaceChanged,
     ConsoleSocketRequired,
     LogSetupFailed,
+    PidFileFailed,
     ContainerInitializationFailed,
     ContainerExecutionFailed,
     CleanupFailed,
@@ -578,6 +581,11 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
 
+    if (config.pid_file) |path| {
+        if (path.len == 0) return error.InvalidConfiguration;
+        try runconfig.validateString(path);
+    }
+
     if (config.cgroup_parent.len == 0 or config.cgroup_parent[0] != '/' or
         std.mem.indexOfScalar(u8, config.cgroup_parent, 0) != null)
         return error.InvalidConfiguration;
@@ -594,6 +602,9 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         return error.InvalidConfiguration;
 
     const oci = config.spec.spec();
+
+    if (mode != .create and oci.process == null) return error.MissingProcess;
+
     var ns = namespace.NamespaceConfig{
         .new_uts = false,
         .new_ipc = false,
@@ -728,7 +739,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         .ns = ns,
         .manager = manager,
         .limits = try config.spec.cgroupLimits(),
-        .capabilities = try @import("capabilities.zig").Sets.fromSpec(oci.process.?.capabilities),
+        .capabilities = try @import("capabilities.zig").Sets.fromSpec(if (oci.process) |proc| proc.capabilities else null),
     };
 }
 
@@ -742,7 +753,9 @@ fn launchLocked(
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
     rec.capabilities = launch.capabilities;
-    rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
+
+    if (config.spec.spec().process) |proc| rec.rlimits = proc.rlimits orelse &.{};
+
     const manager = launch.manager;
     const ns_config = launch.ns;
     const joined_user = ns_config.join.get(.User) != null;
@@ -909,12 +922,12 @@ fn launchLocked(
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
                 .readonly = config.spec.readonlyRootfs(),
-                .process = .{
+                .process = if (config.spec.spec().process != null) .{
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
                     .envp = config.spec.envp,
                     .cwd = config.spec.cwd,
-                },
+                } else null,
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
                 .capabilities = launch.capabilities,
@@ -946,7 +959,11 @@ fn launchLocked(
 
             std.log.debug("Start command received", .{});
 
-            process.execAfterStart(init_config.process, &ticket);
+            const payload = init_config.process orelse {
+                ticket.reportMissingProcess() catch c._exit(125);
+                c._exit(125);
+            };
+            process.execAfterStart(payload, &ticket);
         },
         .parent => |pid| {
             // createPaused already closed the parent's read endpoint.
@@ -1011,12 +1028,46 @@ fn launchLocked(
             try ready.commit(config.create_timeout_ms);
             ready.deinit();
 
+            const pid_path = if (config.pid_file) |path| try allocator.dupeZ(u8, path) else null;
+            defer if (pid_path) |path| allocator.free(path);
+
+            if (pid_path) |path| try writePidFile(allocator, path, pid);
+            errdefer if (pid_path) |path| {
+                _ = c.unlink(path.ptr);
+            };
+
             if (mode != .create)
                 try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
             keep = true;
             return pid;
         },
+    }
+}
+
+// Publish only a complete decimal PID. Linking a temporary file in the
+// same directory avoids overwriting an existing file or following a symlink.
+fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
+    const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
+    defer allocator.free(tmp);
+    const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);
+
+    if (fd < 0) return errnoReported("create PID file", std.c._errno().*, error.PidFileFailed);
+    defer _ = c.unlink(tmp.ptr);
+    defer _ = c.close(fd);
+
+    var buf: [16]u8 = undefined;
+    const digits = try std.fmt.bufPrint(&buf, "{d}", .{pid});
+    const written = c.write(fd, digits.ptr, digits.len);
+
+    if (written < 0) return errnoReported("write PID file", std.c._errno().*, error.PidFileFailed);
+    if (written != digits.len) return error.PidFileFailed;
+
+    if (c.link(tmp.ptr, path.ptr) != 0) {
+        const err = std.c._errno().*;
+
+        if (err == c.EEXIST) return error.PidFileAlreadyExists;
+        return errnoReported("publish PID file", err, error.PidFileFailed);
     }
 }
 
@@ -1061,6 +1112,10 @@ fn startLocked(
             try dir.save(rec);
             try sync.removeSocket(path);
             try unlinkKnown(dir.fd, pending_name);
+        },
+        .missing_process => {
+            try sync.removeSocket(path);
+            return error.MissingProcess;
         },
         .exec_failed => |err| {
             std.log.err("execve failed: errno={d}", .{err});
@@ -1556,4 +1611,20 @@ test "only forced deletion terminates a created init and removes its state" {
     var status: c_int = 0;
     try std.testing.expectEqual(pid, c.waitpid(pid, &status, c.WNOHANG));
     try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
+}
+
+test "PID file contains only decimal digits and preserves an existing file" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/init.pid", .{path[0..len]}, 0);
+    defer a.free(file);
+
+    try writePidFile(a, file, 12345);
+    try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
+    const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
+    defer a.free(contents);
+    try std.testing.expectEqualStrings("12345", contents);
 }

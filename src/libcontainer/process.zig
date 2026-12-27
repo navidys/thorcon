@@ -52,12 +52,15 @@ const exit_not_found: c_int = 127;
 /// so the create readiness protocol can report initialization errors.
 pub fn prepare(config: ProcessConfig) ProcessError!void {
     try validate(config);
+    try prepareContext(config.cwd);
+}
 
+pub fn prepareContext(cwd: [*:0]const u8) ProcessError!void {
     // Run this after pivot_root and dropping to the requested UID/GID
     // so relative paths and directory permissions are container-local.
-    if (c.chdir(config.cwd) != 0) {
+    if (c.chdir(cwd) != 0) {
         const err = std.c._errno().*;
-        std.log.err("chdir({s}) failed: errno={d}", .{ config.cwd, err });
+        std.log.err("chdir({s}) failed: errno={d}", .{ cwd, err });
         return error.ChangeDirectoryFailed;
     }
 

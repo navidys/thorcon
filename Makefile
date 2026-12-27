@@ -11,7 +11,7 @@ PKG_MANAGER ?= $(shell command -v dnf yum|head -n1)
 PRE_COMMIT = $(shell command -v bin/venv/bin/pre-commit ~/.local/bin/pre-commit pre-commit | head -n1)
 SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo -Z)
 DESTDIR = /usr/bin
-RELEASE_MODE =
+RELEASE_MODE = -Doptimize=ReleaseSafe
 
 .PHONY: build
 build: ## Build binary
