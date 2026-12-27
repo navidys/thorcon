@@ -730,7 +730,15 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             return error.UnsupportedNamespace;
         }
 
-        if (rootless and linux.cgroupsPath != null) return error.RootlessCgroupUnsupported;
+        if (linux.cgroupsPath) |path| {
+            if (rootless and manager != .systemd) return error.RootlessCgroupUnsupported;
+            if (manager == .systemd) {
+                scope = systemd.Scope.parse(path) catch |err| {
+                    if (rootless) return error.RootlessCgroupUnsupported;
+                    return err;
+                };
+            }
+        }
 
         if (manager == .none) {
             if (linux.resources) |resources| {
@@ -741,10 +749,6 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
                     }
                 }
             }
-        }
-
-        if (manager == .systemd) {
-            if (linux.cgroupsPath) |path| scope = try systemd.Scope.parse(path);
         }
 
         if (manager == .cgroupfs) {
@@ -1041,7 +1045,7 @@ fn launchLocked(
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
-                        limits.hasLimits()) return err;
+                        launch.scope != null or limits.hasLimits()) return err;
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -1486,6 +1490,26 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     try std.testing.expect(!inherited.new_pid and !inherited.new_mount and !inherited.new_ipc);
     cfg.spec.parsed.value.hostname = "forbidden";
     try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .create));
+}
+
+test "rootless Podman requests a user scope and a PID limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "demo",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    const linux = &cfg.spec.parsed.value.linux.?;
+    linux.cgroupsPath = "user.slice:libpod:demo";
+    linux.resources = .{ .pids = .{ .limit = 2048 } };
+    const launch = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expectEqual(cgroup.Manager.systemd, launch.manager);
+    try std.testing.expectEqualStrings("user.slice", launch.scope.?.slice);
+    try std.testing.expectEqualStrings("libpod", launch.scope.?.prefix);
+    try std.testing.expectEqualStrings("demo", launch.scope.?.name);
+    try std.testing.expectEqual(2048, launch.limits.pids_max.?);
+    cfg.cgroup_manager = .none;
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .mapped_root));
 }
 
 test "rootful managers share resource validation and respect scope ownership" {
