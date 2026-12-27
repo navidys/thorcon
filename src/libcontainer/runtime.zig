@@ -1083,7 +1083,9 @@ fn launchLocked(
 
             // Init needs mknod for the standard /dev nodes. At READY it is
             // blocked on COMMIT and cannot execute the workload yet.
-            if (cg_opt) |*cg| try cg.configureDevices(limits.device_rules);
+            if (cg_opt) |*cg| {
+                try cg.configureDevicesWithFallback(limits.device_rules, rootless);
+            }
 
             try rec.markCreated(pid);
             try dir.save(&rec);

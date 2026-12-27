@@ -284,8 +284,9 @@ pub fn controller(key: []const u8) ![]const u8 {
 
 pub fn applyUnified(limits: anytype, resources: oci.LinuxResources) !void {
     const rules = resources.devices orelse &.{};
-    try @import("devices.zig").validate(rules);
-    limits.device_rules = rules;
+    const devices = @import("devices.zig");
+    try devices.validate(rules);
+    limits.device_rules = if (devices.requiresFilter(rules)) rules else &.{};
     const unified = resources.unified orelse return;
     var it = unified.map.iterator();
 

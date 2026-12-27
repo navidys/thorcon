@@ -20,6 +20,43 @@ pub const defaults = [_]Rule{
     .{ .allow = true, .type = .C, .major = 10, .minor = 200, .access = "rwm" }, // tun
 };
 
+// The filter starts with zero denied bits. Allow rules alone cannot
+// restrict access or override a filter inherited from an ancestor.
+pub fn requiresFilter(rules: []const Rule) bool {
+    for (rules) |rule| if (!rule.allow) return true;
+    return false;
+}
+
+test "only policies containing a denial need a local device filter" {
+    try std.testing.expect(!requiresFilter(&.{}));
+    try std.testing.expect(!requiresFilter(&defaults));
+    try std.testing.expect(requiresFilter(&.{.{ .allow = false, .access = "rwm" }}));
+    try std.testing.expect(requiresFilter(&.{
+        .{ .allow = true, .type = .C, .access = "m" },
+        .{ .allow = false, .type = .C, .major = 1, .minor = 3, .access = "w" },
+    }));
+}
+
+// Only the single unqualified rule emitted by rootless Podman qualifies.
+// OCI does not identify which caller supplied an identical rule.
+pub fn canInherit(rootless: bool, rules: []const Rule, err: anyerror) bool {
+    if (!rootless or err != error.PermissionDenied or rules.len != 1) return false;
+    const rule = rules[0];
+    return !rule.allow and rule.type == null and rule.major == null and rule.minor == null and
+        std.mem.eql(u8, rule.access orelse return false, "rwm");
+}
+
+test "device inheritance excludes targeted policies and other BPF failures" {
+    const deny: Rule = .{ .allow = false, .access = "rwm" };
+    try std.testing.expect(!canInherit(false, &.{deny}, error.PermissionDenied));
+    try std.testing.expect(canInherit(true, &.{deny}, error.PermissionDenied));
+    try std.testing.expect(!canInherit(true, &.{deny}, error.InvalidProgram));
+    try std.testing.expect(!canInherit(true, &.{ deny, defaults[0] }, error.PermissionDenied));
+    try std.testing.expect(!canInherit(true, &.{.{ .allow = false, .access = "rw" }}, error.PermissionDenied));
+    try std.testing.expect(!canInherit(true, &.{.{ .allow = false, .type = .C, .access = "rwm" }}, error.PermissionDenied));
+    try std.testing.expect(!canInherit(true, &.{.{ .allow = false, .major = 1, .access = "rwm" }}, error.PermissionDenied));
+}
+
 fn blanketDeny(rule: Rule) bool {
     return !rule.allow and (rule.type orelse .A) == .A and
         (rule.major orelse -1) == -1 and (rule.minor orelse -1) == -1 and
