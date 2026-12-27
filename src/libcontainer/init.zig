@@ -23,6 +23,7 @@ pub const InitConfig = struct {
     new_user: bool = false,
     no_pivot: bool = false,
     shared_mount: bool = false,
+    inherit_mount: bool = false,
     host_pts: ?u64 = null,
     groups_locked: bool = false,
     process: ?process.ProcessConfig,
@@ -44,9 +45,12 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // A joined mount namespace already has its root and mount tree.
-    // Never pivot, remount or create device nodes in another container.
-    if (config.shared_mount) {
+    // Joined roots are already selected. Inherited mounts need a local
+    // root change only. Neither case may alter the shared mount table.
+    if (config.shared_mount or config.inherit_mount) {
+        if (config.inherit_mount and c.chroot(config.rootfs_path) != 0)
+            return error.ChrootFailed;
+
         var fs: c.struct_statvfs = undefined;
 
         if (c.chdir("/") != 0 or c.statvfs("/", &fs) != 0) return error.JoinedRootFailed;

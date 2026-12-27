@@ -2,9 +2,9 @@
 
 | Validation                                    | State |
 | --------------------------------------------  | ----- |
-| config_updates_without_affect                 |       |
+| config_updates_without_affect                 | ✅    |
 | create                                        | ✅    |
-| default                                       |       |
+| default                                       | ✅    |
 | delete                                        | ✅    |
 | delete_only_create_resources                  |       |
 | delete_resources                              |       |
@@ -28,13 +28,13 @@
 | linux_cgroups_relative_memory                 |       |
 | linux_cgroups_relative_network                |       |
 | linux_cgroups_relative_pids                   |       |
-| linux_devices                                 |       |
+| linux_devices                                 | ✅    |
 | linux_masked_paths                            | ✅    |
-| linux_mount_label                             |       |
-| linux_ns_itype                                |       |
-| linux_ns_nopath                               |       |
-| linux_ns_path                                 |       |
-| linux_ns_path_type                            |       |
+| linux_mount_label                             | ✅    |
+| linux_ns_itype                                | ✅    |
+| linux_ns_nopath                               | ✅    |
+| linux_ns_path                                 | ✅    |
+| linux_ns_path_type                            | ✅    |
 | linux_process_apparmor_profile                |       |
 | linux_readonly_paths                          | ✅    |
 | linux_rootfs_propagation                      | ✅    |

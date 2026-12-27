@@ -93,9 +93,6 @@ pub const Config = struct {
             }
         }
 
-        if (shared_mount and oci_spec.mounts != null and oci_spec.mounts.?.len != 0)
-            return error.MountsInJoinedNamespace;
-
         if (shared_mount and (rootfsPropagation(oci_spec) != null or
             maskedPaths(oci_spec).len != 0 or readonlyPaths(oci_spec).len != 0))
             return error.MountsInJoinedNamespace;

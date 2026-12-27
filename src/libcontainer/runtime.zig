@@ -576,6 +576,24 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     return launch;
 }
 
+fn isVirtualMount(kind: []const u8, destination: []const u8) bool {
+    const virtual = [_][2][]const u8{
+        .{ "proc", "/proc" },
+        .{ "sysfs", "/sys" },
+        .{ "tmpfs", "/dev" },
+        .{ "devpts", "/dev/pts" },
+        .{ "tmpfs", "/dev/shm" },
+        .{ "mqueue", "/dev/mqueue" },
+        .{ "cgroup", "/sys/fs/cgroup" },
+        .{ "cgroup2", "/sys/fs/cgroup" },
+    };
+
+    for (virtual) |entry| {
+        if (std.mem.eql(u8, kind, entry[0]) and std.mem.eql(u8, destination, entry[1])) return true;
+    }
+    return false;
+}
+
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     return validateConfigFor(config, mode, c.geteuid() != 0);
 }
@@ -645,14 +663,31 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
         if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
     }
 
-    if (!seen.contains(.Mount) or !seen.contains(.Pid) or !seen.contains(.Ipc))
-        return error.UnsupportedNamespace;
+    // Inherited and joined mount namespaces share a mount table. Only a
+    // process-local chroot is safe here. Never mount over host paths.
+    if (!ns.new_mount) {
+        if (runconfig.rootfsPropagation(oci) != null or runconfig.maskedPaths(oci).len != 0 or
+            runconfig.readonlyPaths(oci).len != 0 or (!seen.contains(.Mount) and config.spec.terminal()))
+            return error.MountNamespaceRequired;
+
+        if (oci.mounts) |mounts| {
+            for (mounts) |mount| {
+                const kind = mount.type orelse return error.MountNamespaceRequired;
+
+                if (!isVirtualMount(kind, mount.destination)) return error.MountNamespaceRequired;
+            }
+
+            if (mounts.len != 0)
+                std.log.warn("shared mount namespace, skipping standard virtual mounts", .{});
+        }
+    }
 
     if (ns.new_uts) {
         ns.hostname = config.spec.hostname() orelse "thorcon";
         ns.domainname = config.spec.domainname();
     } else if (config.spec.hostname() != null or config.spec.domainname() != null) {
-        return error.UnsupportedNamespace;
+        if (ns.join.get(.Uts) == null) return error.UnsupportedNamespace;
+        std.log.warn("preserving hostname and domain name of joined UTS namespace", .{});
     }
 
     // Detached terminal mode needs an independent receiver to retain
@@ -763,7 +798,7 @@ fn launchLocked(
     const ns_config = launch.ns;
     const joined_user = ns_config.join.get(.User) != null;
     const rootless = c.geteuid() != 0;
-    rec.joined_pid = ns_config.join.get(.Pid) != null;
+    rec.joined_pid = !ns_config.new_pid;
     rec.joined_user = joined_user;
     rec.new_user = ns_config.new_user;
     const limits = launch.limits;
@@ -924,7 +959,15 @@ fn launchLocked(
             if (expected_root) |root| {
                 const actual = namespaceIdentity("/") catch childError(&ready, "joined root", 105);
 
-                if (!sameNamespace(root, actual)) childError(&ready, "joined root does not match OCI root", 105);
+                if (!sameNamespace(root, actual)) {
+                    // A joined namespace may still expose the bundle under its original path.
+                    if (c.chroot(config.spec.rootfs_path) != 0 or c.chdir("/") != 0)
+                        childError(&ready, "select joined root", 105);
+
+                    const selected = namespaceIdentity("/") catch childError(&ready, "verify joined root", 105);
+
+                    if (!sameNamespace(root, selected)) childError(&ready, "joined root does not match OCI root", 105);
+                }
             }
 
             const init_config = init.InitConfig{
@@ -949,6 +992,7 @@ fn launchLocked(
                 .new_user = ns_config.new_user,
                 .groups_locked = child.groups_locked,
                 .shared_mount = shared_mount,
+                .inherit_mount = !ns_config.new_mount and !shared_mount,
                 .host_pts = host_pts,
                 .console = if (console) |*con| con else null,
             };
@@ -993,7 +1037,7 @@ fn launchLocked(
             closeFd(&null_fd);
             closeFd(&log_fd);
 
-            try verifyIsolation(pid, host_mount);
+            try verifyIsolation(pid, host_mount, ns_config);
 
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
@@ -1330,7 +1374,7 @@ fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
     return a.device == b.device and a.inode == b.inode;
 }
 
-fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
+fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.NamespaceConfig) !void {
     if (pid <= 0) return error.NamespaceCreationFailed;
     const current = try namespaceIdentity("/proc/self/ns/mnt");
 
@@ -1340,13 +1384,17 @@ fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
     var buffer: [128]u8 = undefined;
     const child_mount = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/mnt", .{pid});
 
-    if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)))
+    const inherit_mount = !ns.new_mount and ns.join.get(.Mount) == null;
+
+    if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)) != inherit_mount)
         return error.MountNamespaceNotIsolated;
 
     const host_pid = try namespaceIdentity("/proc/self/ns/pid");
     const child_pid = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/pid", .{pid});
 
-    if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)))
+    const inherit_pid = !ns.new_pid and ns.join.get(.Pid) == null;
+
+    if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)) != inherit_pid)
         return error.PidNamespaceNotIsolated;
 }
 
@@ -1362,8 +1410,10 @@ fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) Runtim
 
 test "isolation check rejects a process in the runtime mount namespace" {
     const host = try namespaceIdentity("/proc/self/ns/mnt");
-    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host));
-    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host));
+    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{}));
+    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host, .{}));
+    try std.testing.expectError(error.PidNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{ .new_mount = false }));
+    try verifyIsolation(c.getpid(), host, .{ .new_mount = false, .new_pid = false });
 }
 
 test "runtime validation requires isolation, timeouts and a detached console" {
@@ -1383,7 +1433,14 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     try std.testing.expectError(error.InvalidConfiguration, validateConfig(cfg, .foreground));
     cfg.start_timeout_ms = 1000;
     cfg.spec.parsed.value.linux.?.namespaces = null;
-    try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.MountNamespaceRequired, validateConfig(cfg, .foreground));
+    cfg.spec.parsed.value.process.?.terminal = false;
+    cfg.console_socket = null;
+    cfg.spec.parsed.value.mounts = null;
+    const inherited = (try validateConfig(cfg, .create)).ns;
+    try std.testing.expect(!inherited.new_pid and !inherited.new_mount and !inherited.new_ipc);
+    cfg.spec.parsed.value.hostname = "forbidden";
+    try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .create));
 }
 
 test "rootful managers share resource validation and respect scope ownership" {
@@ -1594,7 +1651,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     try std.testing.expectError(error.DuplicateTimeNamespace, validateConfig(cfg, .foreground));
 }
 
-test "network namespace paths replace creation and duplicate entries are rejected" {
+test "namespace paths replace creation and duplicate entries are rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1614,6 +1671,13 @@ test "network namespace paths replace creation and duplicate entries are rejecte
     const ns = (try validateConfig(cfg, .foreground)).ns;
     try std.testing.expect(!ns.new_network);
     try std.testing.expectEqualStrings("/run/netns/demo", ns.join.get(.Network).?);
+    entries[1].path = "/proc/123/ns/mnt";
+    entries[3].path = "/proc/123/ns/uts";
+    cfg.spec.parsed.value.hostname = "ignored";
+    const joined = (try validateConfig(cfg, .foreground)).ns;
+    try std.testing.expect(!joined.new_mount and !joined.new_uts);
+    try std.testing.expectEqualStrings(entries[1].path.?, joined.join.get(.Mount).?);
+    try std.testing.expectEqualStrings(entries[3].path.?, joined.join.get(.Uts).?);
     linux.namespaces = &entries;
     try std.testing.expectError(error.DuplicateNamespace, validateConfig(cfg, .foreground));
 }
