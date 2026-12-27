@@ -6,8 +6,8 @@
 | create                                        | ✅    |
 | default                                       | ✅    |
 | delete                                        | ✅    |
-| delete_only_create_resources                  |       |
-| delete_resources                              |       |
+| delete_only_create_resources                  | ✅    |
+| delete_resources                              | ✅    |
 | hooks                                         |       |
 | hooks_stding                                  |       |
 | hostname                                      | ✅    |
