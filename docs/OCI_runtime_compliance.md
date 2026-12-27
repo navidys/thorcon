@@ -35,7 +35,7 @@
 | linux_ns_nopath                               | ✅    |
 | linux_ns_path                                 | ✅    |
 | linux_ns_path_type                            | ✅    |
-| linux_process_apparmor_profile                |       |
+| linux_process_apparmor_profile                | ✅    |
 | linux_readonly_paths                          | ✅    |
 | linux_rootfs_propagation                      | ✅    |
 | linux_seccomp                                 |       |
@@ -54,9 +54,9 @@
 | process_capabilities                          | ✅    |
 | process_capabilities_fail                     | ✅    |
 | process_oom_score_adj                         |       |
-| process_rlimits                               |       |
-| process_rlimits_fail                          |       |
+| process_rlimits                               | ✅    |
+| process_rlimits_fail                          | ✅    |
 | process_user                                  |       |
-| root_readonly_true                            |       |
+| root_readonly_true                            | ✅    |
 | start                                         | ✅    |
 | state                                         | ✅    |
