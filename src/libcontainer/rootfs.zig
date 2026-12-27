@@ -322,6 +322,16 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // 3. Enter the new root filesystem.
     try changeDirectory(rootfs_path);
 
+    // A mapped root may have no write access to the supplied rootfs.
+    // Stack the old mount on the new root and retain it until proc/sys setup.
+    const old_root = if (rootless and !options.no_pivot)
+        c.open("/", c.O_DIRECTORY | c.O_PATH | c.O_CLOEXEC)
+    else
+        -1;
+    defer if (old_root >= 0) {
+        _ = c.close(old_root);
+    };
+
     if (options.no_pivot) {
         // Move the private bind mount over / before changing the process
         // root. Both "." and the new root refer to the same mount.
@@ -331,6 +341,8 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
             logErrno("chroot", rootfs_path);
             return error.ChrootFailed;
         }
+    } else if (rootless) {
+        if (old_root < 0 or pivot_root(".", ".") != 0) return error.PivotRootFailed;
     } else {
         try makeDirectory(".oldroot", 0o700);
 
@@ -349,7 +361,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
         if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
-            try setupMtab();
+            if (!rootless or c.access("/etc", c.W_OK) == 0) try setupMtab();
             break;
         }
     }
@@ -365,7 +377,11 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         }
     }
 
-    if (!options.no_pivot and rootless) try detachOldRoot();
+    if (old_root >= 0) {
+        if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)
+            return error.UnmountFailed;
+        try changeDirectory("/");
+    }
     if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
 }

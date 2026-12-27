@@ -17,6 +17,7 @@ pub const InitConfig = struct {
     mounts: []rootfs.MountConfig,
     readonly: bool,
     rootless: bool = false,
+    new_user: bool = false,
     no_pivot: bool = false,
     shared_mount: bool = false,
     host_pts: ?u64 = null,
@@ -50,7 +51,7 @@ pub fn prepare(config: InitConfig) !void {
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
             .readonly = config.readonly,
-            .rootless = config.rootless,
+            .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
         });
     }

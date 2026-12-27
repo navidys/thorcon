@@ -40,7 +40,7 @@
 | linux_rootfs_propagation                      | ✅    |
 | linux_seccomp                                 |       |
 | linux_sysctl                                  |       |
-| linux_uid_mappings                            |       |
+| linux_uid_mappings                            | ✅    |
 | misc_props                                    | ✅    |
 | mounts                                        |       |
 | pidfile                                       | ✅    |

@@ -19,6 +19,7 @@ const c = @cImport({
     @cInclude("sys/mman.h");
     @cInclude("sys/wait.h");
     @cInclude("unistd.h");
+    @cInclude("grp.h");
     @cInclude("signal.h");
     @cInclude("sys/types.h");
     @cInclude("errno.h");
@@ -244,7 +245,7 @@ pub fn createPaused(
         return error.InvalidSynchronizationDescriptors;
     }
 
-    var locked = config.new_user and config.gid_map.len <= 1;
+    var locked = config.new_user and c.geteuid() != 0 and config.gid_map.len <= 1;
     const pid = try spawnViaIntermediate(namespaceFlags(config), config, &locked);
 
     if (pid != 0) {
@@ -353,10 +354,10 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
 
     var buf: [64]u8 = undefined;
 
-    if (config.uid_map.len <= 1)
+    if (uid != 0 and config.uid_map.len <= 1)
         try writeProcFile("/proc/self/uid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{uid}));
 
-    if (config.gid_map.len <= 1) {
+    if (uid != 0 and config.gid_map.len <= 1) {
         try writeProcFile("/proc/self/setgroups", "deny");
         try writeProcFile("/proc/self/gid_map", try std.fmt.bufPrint(&buf, "0 {d} 1\n", .{gid}));
     }
@@ -365,6 +366,31 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
         try signalMapping(fd);
         try waitForParent(fd);
     }
+
+    // A privileged launcher may itself be outside the installed ranges.
+    // Enter mapped root before touching the bundle or creating tmpfs nodes.
+    if (uid == 0) {
+        if (c.setgroups(0, null) != 0 or c.setresgid(0, 0, 0) != 0 or c.setresuid(0, 0, 0) != 0)
+            return error.UserNamespaceFailed;
+    }
+}
+
+// The privileged parent writes each complete map in one procfs write.
+fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fallback: u32) !void {
+    var path: [64]u8 = undefined;
+    const target = try std.fmt.bufPrintZ(&path, "/proc/{d}/{s}", .{ pid, name });
+    var data: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&data);
+
+    if (entries.len == 0) {
+        try writer.print("0 {d} 1\n", .{fallback});
+    } else {
+        for (entries) |entry| {
+            try writer.print("{d} {d} {d}\n", .{ entry.containerID, entry.hostID, entry.size });
+        }
+    }
+
+    try writeProcFile(target, writer.buffered());
 }
 
 fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
@@ -372,6 +398,12 @@ fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
     var token: u8 = 0;
 
     if (c.read(fd, &token, 1) != 1 or token != 1) return error.MappingSyncFailed;
+
+    if (c.geteuid() == 0) {
+        try writeIdMap(pid, "uid_map", config.uid_map, c.geteuid());
+        try writeIdMap(pid, "gid_map", config.gid_map, c.getegid());
+        return signalMapping(fd);
+    }
 
     if (config.uid_map.len > 1) try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
     if (config.gid_map.len > 1) try idmap.install("/usr/bin/newgidmap", pid, config.gid_map);
@@ -392,7 +424,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
 
     var channel = [2]c_int{ -1, -1 };
 
-    if (config.new_user and (config.uid_map.len > 1 or config.gid_map.len > 1)) {
+    if (config.new_user and (c.geteuid() == 0 or config.uid_map.len > 1 or config.gid_map.len > 1)) {
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel) != 0)
             return error.IntermediateSetupFailed;
     }

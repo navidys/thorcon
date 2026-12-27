@@ -573,11 +573,14 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     const launch = try validateConfig(config, mode);
 
     if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
-    if (launch.ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
     return launch;
 }
 
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
+    return validateConfigFor(config, mode, c.geteuid() != 0);
+}
+
+fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
 
@@ -665,18 +668,18 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     if (config.console_size != null and config.console_socket == null)
         return error.InvalidConfiguration;
 
-    const rootless = ns.new_user or (ns.join.get(.User) != null and c.geteuid() != 0);
+    const rootless = unprivileged and (ns.new_user or ns.join.get(.User) != null);
     const manager = try config.cgroup_manager.select(rootless);
 
     if (oci.linux) |linux| {
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
-                try idmap.validate(entries, c.geteuid());
+                try idmap.validateRanges(entries, if (rootless) c.geteuid() else null);
                 ns.uid_map = entries;
             }
 
             if (linux.gidMappings) |entries| {
-                try idmap.validate(entries, c.getegid());
+                try idmap.validateRanges(entries, if (rootless) c.getegid() else null);
                 ns.gid_map = entries;
             }
 
@@ -686,7 +689,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
                 return error.UnsupportedRootlessCredentials;
 
             for (creds.additional_gids) |gid| {
-                if (ns.gid_map.len <= 1 or !idmap.contains(ns.gid_map, gid))
+                if ((rootless and ns.gid_map.len <= 1) or !idmap.contains(ns.gid_map, gid))
                     return error.UnsupportedRootlessCredentials;
             }
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
@@ -762,6 +765,7 @@ fn launchLocked(
     const rootless = c.geteuid() != 0;
     rec.joined_pid = ns_config.join.get(.Pid) != null;
     rec.joined_user = joined_user;
+    rec.new_user = ns_config.new_user;
     const limits = launch.limits;
     rec.cgroup_manager = manager;
 
@@ -904,7 +908,13 @@ fn launchLocked(
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
 
-                if (c.dup2(null_fd, 0) < 0 or c.dup2(log_fd, 1) < 0 or
+                // Keep explicit file redirection for create callers that
+                // collect workload output after the start command returns.
+                var stdout_stat: c.struct_stat = undefined;
+                const redirected = mode == .create and c.fstat(1, &stdout_stat) == 0 and
+                    stdout_stat.st_mode & c.S_IFMT == c.S_IFREG;
+
+                if (c.dup2(null_fd, 0) < 0 or (!redirected and c.dup2(log_fd, 1) < 0) or
                     c.dup2(log_fd, 2) < 0)
                     childError(&ready, "redirect stdio", 103);
                 closeFd(&null_fd);
@@ -933,6 +943,7 @@ fn launchLocked(
                 .capabilities = launch.capabilities,
                 .no_new_privileges = config.spec.noNewPrivileges(),
                 .rootless = rootless or joined_user,
+                .new_user = ns_config.new_user,
                 .groups_locked = child.groups_locked,
                 .shared_mount = shared_mount,
                 .host_pts = host_pts,
@@ -1459,6 +1470,31 @@ test "invalid state roots and signals fail before lookup" {
         try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
 }
 
+test "privileged user namespaces accept shifted UID and GID ranges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "mapped",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    const linux = &cfg.spec.parsed.value.linux.?;
+    var namespaces = [_]ocispec.runtime.LinuxNamespace{
+        .{ .type = .User }, .{ .type = .Pid }, .{ .type = .Mount }, .{ .type = .Ipc }, .{ .type = .Uts },
+    };
+    linux.namespaces = &namespaces;
+    var uid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 2000 }};
+    var gid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 3000 }};
+    linux.uidMappings = &uid;
+    linux.gidMappings = &gid;
+    const launch = try validateConfigFor(cfg, .foreground, false);
+    try std.testing.expectEqual(cgroup.Manager.cgroupfs, launch.manager);
+    try std.testing.expectEqual(2000, launch.ns.uid_map[0].size);
+    try std.testing.expectEqual(3000, launch.ns.gid_map[0].size);
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
+    uid[0].size = 0;
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, false));
+}
+
 test "rootless spec maps only the caller and rejects unsupported requests" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1474,42 +1510,42 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
         .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
     };
     defer cfg.spec.parsed.deinit();
-    const ns = (try validateConfig(cfg, .foreground)).ns;
+    const ns = (try validateConfigFor(cfg, .foreground, true)).ns;
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
     try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
     try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
     linux.uidMappings.?[0].size = 2;
-    try std.testing.expectError(error.UnsupportedIdMapping, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
     linux.uidMappings.?[0].size = 1;
     linux.cgroupsPath = "/other";
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
     linux.resources = .{ .devices = &devices };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources = .{
         .cpu = .{ .quota = 50000, .period = 100000 },
         .memory = .{ .limit = 67108864 },
         .pids = .{ .limit = 32 },
     };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     cfg.cgroup_manager = .none;
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
     cfg.cgroup_manager = .systemd;
     linux.resources.?.cpu = .{ .shares = 100, .burst = 0, .idle = 1, .cpus = "0", .mems = "0" };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources.?.cpu.?.realtimeRuntime = 100;
-    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfigFor(cfg, .foreground, true));
     linux.resources.?.cpu = null;
     linux.resources.?.memory.?.reservation = 4096;
     linux.resources.?.memory.?.swap = 67108864;
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources.?.memory.?.swappiness = 100;
-    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfigFor(cfg, .foreground, true));
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
-    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfigFor(cfg, .foreground, true));
 }
 
 test "OCI time isolation is opt-in and offsets require a new time namespace" {
