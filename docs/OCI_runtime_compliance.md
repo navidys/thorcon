@@ -15,19 +15,19 @@
 | kill_no_effect                                | ✅    |
 | killsig                                       | ✅    |
 | linux_cgroups_blkio                           | ✅    |
-| linux_cgroups_cpus                            |       |
-| linux_cgroups_devices                         |       |
-| linux_cgroups_hugelb                          |       |
-| linux_cgroups_memory                          |       |
-| linux_cgroups_network                         |       |
-| linux_cgroups_pids                            |       |
-| linux_cgroups_relative_blkio                  |       |
-| linux_cgroups_relative_cpus                   |       |
-| linux_cgroups_relative_devices                |       |
-| linux_cgroups_relative_hugelb                 |       |
-| linux_cgroups_relative_memory                 |       |
-| linux_cgroups_relative_network                |       |
-| linux_cgroups_relative_pids                   |       |
+| linux_cgroups_cpus                            | ✅    |
+| linux_cgroups_devices                         | ✅    |
+| linux_cgroups_hugelb                          | ✅    |
+| linux_cgroups_memory                          | ✅    |
+| linux_cgroups_network                         | ✅    |
+| linux_cgroups_pids                            | ✅    |
+| linux_cgroups_relative_blkio                  | ✅    |
+| linux_cgroups_relative_cpus                   | ✅    |
+| linux_cgroups_relative_devices                | ✅    |
+| linux_cgroups_relative_hugelb                 | ✅    |
+| linux_cgroups_relative_memory                 | ✅    |
+| linux_cgroups_relative_network                | ✅    |
+| linux_cgroups_relative_pids                   | ✅    |
 | linux_devices                                 | ✅    |
 | linux_masked_paths                            | ✅    |
 | linux_mount_label                             | ✅    |
