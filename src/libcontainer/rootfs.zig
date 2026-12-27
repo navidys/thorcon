@@ -257,8 +257,21 @@ fn applyMount(m: MountConfig) !void {
     }
 }
 
+pub const Propagation = @import("ocispec").runtime.LinuxRootfsPropagationType;
+
+fn propagationFlag(mode: Propagation) c_ulong {
+    return switch (mode) {
+        .Private => c.MS_PRIVATE,
+        .Slave => c.MS_SLAVE,
+        .Shared => c.MS_SHARED,
+        .Unbindable => c.MS_UNBINDABLE,
+    };
+}
+
 pub const SetupOptions = struct {
+    propagation: Propagation = .Private,
     masked_paths: []const []const u8 = &.{},
+    readonly_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool,
     no_pivot: bool = false,
@@ -280,10 +293,12 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         .{rootfs_path},
     );
 
-    // 1. Prevent mount propagation to the host.
+    // Block outward propagation before changing any mounts. A slave must
+    // retain its upstream relationship, which MS_PRIVATE would sever.
+    const initial: Propagation = if (options.propagation == .Slave) .Slave else .Private;
     try mountFilesystem(.{
         .target = "/",
-        .flags = c.MS_REC | c.MS_PRIVATE,
+        .flags = @as(c_ulong, c.MS_REC) | propagationFlag(initial),
     });
 
     defer for (mounts) |*m| {
@@ -409,9 +424,15 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         try changeDirectory("/");
     }
 
-    for (options.masked_paths, masks) |path, mask| try maskPath(path, mask);
+    for (options.masked_paths, masks) |path, mask| try protectPath(path, .{ .mask = mask });
+
+    for (options.readonly_paths) |path| try protectPath(path, .readonly);
 
     if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
+
+    // Apply only to the final root, after pivot_root or MS_MOVE. A shared
+    // root now forms a peer group independent of the host.
+    try mountFilesystem(.{ .target = "/", .flags = propagationFlag(options.propagation) });
     std.log.debug("container rootfs ready", .{});
 }
 
@@ -441,7 +462,23 @@ fn emptyDirectoryMount() !c_int {
     return @intCast(tree);
 }
 
-fn maskPath(path: []const u8, null_fd: c_int) !void {
+const PathProtection = union(enum) { mask: c_int, readonly };
+
+fn readonlyMount(fd: c_int, directory: bool) !c_int {
+    // Restrict a detached clone, including nested mounts, before attaching
+    // it. Never change the attributes of the containing filesystem.
+    const scope: c_uint = if (directory) c.AT_RECURSIVE else 0;
+    const opts = @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH) | scope;
+    const clone = c.syscall(c.SYS_open_tree, fd, @as([*:0]const u8, ""), opts);
+
+    if (clone < 0) return error.BindSourceFailed;
+    const tree: c_int = @intCast(clone);
+    errdefer _ = c.close(tree);
+    try setAttributes(tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, c.MOUNT_ATTR_RDONLY);
+    return tree;
+}
+
+fn protectPath(path: []const u8, protection: PathProtection) !void {
     try validateTarget(path);
     var buf: [4096]u8 = undefined;
     const target = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
@@ -456,7 +493,7 @@ fn maskPath(path: []const u8, null_fd: c_int) !void {
     if (fd < 0) {
         // A masked ancestor can already have hidden this entry.
         if (std.c._errno().* == c.ENOENT) return;
-        logErrno("open masked path", target.ptr);
+        logErrno("open protected path", target.ptr);
         return error.InvalidMountPoint;
     }
     defer _ = c.close(@intCast(fd));
@@ -465,14 +502,17 @@ fn maskPath(path: []const u8, null_fd: c_int) !void {
     if (c.fstat(@intCast(fd), &info) != 0) return error.InvalidMountPoint;
     const empty: [*:0]const u8 = "";
     const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
-    const tree = if (directory) try emptyDirectoryMount() else null_fd;
-    defer if (directory) {
+    const tree = switch (protection) {
+        .mask => |null_fd| if (directory) try emptyDirectoryMount() else null_fd,
+        .readonly => try readonlyMount(@intCast(fd), directory),
+    };
+    defer if (directory or protection == .readonly) {
         _ = c.close(tree);
     };
     const flags_mask = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
 
     if (c.syscall(c.SYS_move_mount, tree, empty, fd, empty, @as(c_uint, flags_mask)) != 0) {
-        logErrno("mask path", target.ptr);
+        logErrno("protect path", target.ptr);
         return error.MountFailed;
     }
 }

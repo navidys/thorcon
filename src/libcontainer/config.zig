@@ -95,7 +95,8 @@ pub const Config = struct {
         if (shared_mount and oci_spec.mounts != null and oci_spec.mounts.?.len != 0)
             return error.MountsInJoinedNamespace;
 
-        if (shared_mount and maskedPaths(oci_spec).len != 0)
+        if (shared_mount and (rootfsPropagation(oci_spec) != null or
+            maskedPaths(oci_spec).len != 0 or readonlyPaths(oci_spec).len != 0))
             return error.MountsInJoinedNamespace;
 
         const proc = oci_spec.process;
@@ -318,9 +319,19 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     };
 }
 
+pub fn rootfsPropagation(spec: *const Spec) ?rootfs_mounts.Propagation {
+    const linux = spec.linux orelse return null;
+    return linux.rootfsPropagation;
+}
+
 pub fn maskedPaths(spec: *const Spec) []const []const u8 {
     const linux = spec.linux orelse return &.{};
     return linux.maskedPaths orelse &.{};
+}
+
+pub fn readonlyPaths(spec: *const Spec) []const []const u8 {
+    const linux = spec.linux orelse return &.{};
+    return linux.readonlyPaths orelse &.{};
 }
 
 fn validate(spec: *const Spec) !void {
@@ -330,6 +341,7 @@ fn validate(spec: *const Spec) !void {
     try validateString(spec.root.path);
 
     for (maskedPaths(spec)) |path| try rootfs_mounts.validateTarget(path);
+    for (readonlyPaths(spec)) |path| try rootfs_mounts.validateTarget(path);
 
     if (spec.hostname) |name| try validateString(name);
 
@@ -619,5 +631,37 @@ test "masked paths require absolute safe container targets even without a proces
     for ([_][]const u8{ "relative", "/", "/../outside", "/dir/../file", "/file\x00suffix" }) |path| {
         paths[0] = path;
         try std.testing.expectError(error.InvalidMountPoint, validate(&parsed.value));
+    }
+}
+
+test "readonly paths accept nested targets and reject unsafe paths" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"linux":{"readonlyPaths":["/data","/data/file"]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    try std.testing.expectEqualStrings("/data/file", readonlyPaths(&parsed.value)[1]);
+
+    for ([_][]const u8{ "relative", "/", "/data/../file", "/file\x00suffix" }) |path| {
+        parsed.value.linux.?.readonlyPaths.?[0] = path;
+        try std.testing.expectError(error.InvalidMountPoint, validate(&parsed.value));
+    }
+}
+
+test "root propagation honors all OCI modes and distinguishes omission" {
+    const absent = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"linux":{}}
+    );
+    defer absent.deinit();
+    try std.testing.expect(rootfsPropagation(&absent.value) == null);
+
+    const modes = [_]rootfs_mounts.Propagation{ .Private, .Slave, .Shared, .Unbindable };
+
+    for (modes, [_][]const u8{ "private", "slave", "shared", "unbindable" }) |mode, name| {
+        var buf: [128]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf, "{{\"root\":{{}},\"linux\":{{\"rootfsPropagation\":\"{s}\"}}}}", .{name});
+        const parsed = try parseSpec(std.testing.allocator, json);
+        defer parsed.deinit();
+        try std.testing.expectEqual(mode, rootfsPropagation(&parsed.value).?);
     }
 }
