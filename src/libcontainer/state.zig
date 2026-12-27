@@ -64,6 +64,7 @@ pub const Record = struct {
     joined_user: bool = false,
     new_user: bool = false,
     cgroup_path: ?[]const u8 = null,
+    cgroup_inode: ?u64 = null,
     cgroup_manager: ?@import("cgroup.zig").Manager = null,
     // Preserve create-time limits for exec, including custom config paths.
     rlimits: []const @import("rlimit.zig").Limit = &.{},

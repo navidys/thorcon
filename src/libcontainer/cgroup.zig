@@ -554,8 +554,55 @@ pub fn create(
     };
 }
 
-// Create the Thorcon parent cgroup.
-// Its immediate ancestor must already exist.
+const mount_root = "/sys/fs/cgroup";
+
+// Both /team/job and team/job are relative to the cgroupfs mount.
+// The last component is always created exclusively for this container.
+pub fn resolvePath(buf: []u8, parent: []const u8, id: []const u8, configured: ?[]const u8) ![]const u8 {
+    const path = if (configured) |raw| blk: {
+        const relative = if (std.mem.startsWith(u8, raw, "/")) raw[1..] else raw;
+        break :blk std.fmt.bufPrint(buf, "{s}/{s}", .{ mount_root, relative }) catch return error.PathTooLong;
+    } else std.fmt.bufPrint(buf, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), id }) catch return error.PathTooLong;
+
+    if (!std.mem.startsWith(u8, path, mount_root ++ "/")) return error.InvalidCgroupPath;
+    var parts = std.mem.splitScalar(u8, path[mount_root.len + 1 ..], '/');
+
+    while (parts.next()) |part| {
+        if (!validContainerId(part)) return error.InvalidCgroupPath;
+    }
+
+    return path;
+}
+
+// Ancestors may be shared with other containers. Only the leaf is owned.
+pub fn prepareParent(parent: []const u8, limits: ResourceConfig) !void {
+    if (!std.mem.eql(u8, parent, mount_root) and !std.mem.startsWith(u8, parent, mount_root ++ "/"))
+        return error.InvalidCgroupPath;
+
+    var end: usize = mount_root.len;
+
+    while (true) {
+        const current = parent[0..end];
+
+        if (end != mount_root.len) {
+            if (!validContainerId(std.fs.path.basename(current))) return error.InvalidCgroupPath;
+            try createParent(current);
+        }
+
+        var buffer: [max_path]u8 = undefined;
+        const z = try std.fmt.bufPrintZ(&buffer, "{s}", .{current});
+        const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+
+        if (fd < 0) return error.OpenFailed;
+        defer _ = c.close(fd);
+        _ = try directoryInode(fd);
+        try enableControllers(current, limits);
+
+        if (end == parent.len) break;
+        end = std.mem.indexOfScalarPos(u8, parent, end + 1, '/') orelse parent.len;
+    }
+}
+
 pub fn createParent(
     parent: []const u8,
 ) CgroupError!void {
@@ -731,7 +778,7 @@ fn writeFile(
             if (err == c.EINTR)
                 continue;
 
-            if (err == c.EOPNOTSUPP and std.mem.eql(u8, name, "io.weight"))
+            if (err == c.EOPNOTSUPP and (std.mem.eql(u8, name, "io.weight") or std.mem.eql(u8, name, "io.bfq.weight")))
                 return error.IoWeightUnsupported;
 
             std.log.err(
@@ -813,11 +860,28 @@ fn readFile(
     return output[0..offset];
 }
 
-// Pin the verified directory for the entire operation, including rollback.
-pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, pid: u32) !c_int {
-    if (!std.mem.eql(u8, std.fs.path.basename(path), id))
-        return error.InvalidCgroupPath;
+pub fn directoryInode(fd: c_int) !u64 {
+    var fs: c.struct_statfs = undefined;
+    var stat: c.struct_stat = undefined;
 
+    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270) return error.InvalidFilesystem;
+    if (c.fstat(fd, &stat) != 0) return error.InvalidCgroupPath;
+    return stat.st_ino;
+}
+
+pub fn verifyIdentity(fd: c_int, path: []const u8, id: []const u8, inode: ?u64) !void {
+    const actual = try directoryInode(fd);
+
+    if (inode) |expected| {
+        if (actual != expected) return error.InvalidCgroupPath;
+    } else if (!std.mem.eql(u8, std.fs.path.basename(path), id)) {
+        // Older records and systemd scopes use the container ID as the leaf.
+        return error.InvalidCgroupPath;
+    }
+}
+
+// Pin the verified directory for the entire operation, including rollback.
+pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inode: ?u64, pid: u32) !c_int {
     const z = try a.dupeZ(u8, path);
 
     defer a.free(z);
@@ -827,10 +891,7 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, pid:
     if (fd < 0) return error.OpenCgroupFailed;
     errdefer _ = c.close(fd);
 
-    var fs: c.struct_statfs = undefined;
-
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270)
-        return error.InvalidFilesystem;
+    try verifyIdentity(fd, path, id, inode);
 
     const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
@@ -1071,5 +1132,18 @@ test "unified controllers are enabled once and cannot change membership or escap
 
     for (files, [_][]const u8{ "24", "2", "7", "9", "+pids +future" }) |file, expected| {
         try std.testing.expectEqualStrings(expected, try group.readControl(file, &buf));
+    }
+}
+
+test "cgroupfs resolves OCI paths and rejects unsafe components" {
+    var buf: [4096]u8 = undefined;
+    const parent = mount_root ++ "/thorcon";
+    try std.testing.expectError(error.InvalidCgroupPath, resolvePath(&buf, mount_root ++ "/../escape", "demo", null));
+    try std.testing.expectEqualStrings(parent ++ "/demo", try resolvePath(&buf, parent, "demo", null));
+    try std.testing.expectEqualStrings(mount_root ++ "/cgrouptest", try resolvePath(&buf, parent, "demo", "/cgrouptest"));
+    try std.testing.expectEqualStrings(mount_root ++ "/team/job", try resolvePath(&buf, parent, "demo", "team/job"));
+
+    for ([_][]const u8{ "", "/", ".", "../job", "/team/../job", "a//b", "a/", "//job", "a\x00b" }) |path| {
+        try std.testing.expectError(error.InvalidCgroupPath, resolvePath(&buf, parent, "demo", path));
     }
 }

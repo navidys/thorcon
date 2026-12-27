@@ -356,7 +356,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     if (!unprivileged or rec.cgroup_manager == .systemd) {
         const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
-        t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.pid);
+        t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.cgroup_inode, rec.pid);
 
         if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
     }

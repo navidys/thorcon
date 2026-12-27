@@ -10,6 +10,8 @@ pub const Spec = ocispec.runtime.Spec;
 pub const config_spec_file = "config.json";
 
 pub const ConfigError = error{
+    InvalidCapability,
+    InvalidRlimit,
     InvalidBundlePath,
     InvalidOciVersion,
     InvalidRootfsPath,
@@ -293,7 +295,7 @@ fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
 fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
     return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
-        if (err != error.MissingField) return err;
+        if (err != error.MissingField and err != error.SyntaxError) return err;
 
         // ocispec 0.5.0 declares each set nullable but requires all five
         // keys. Normalize only missing capability sets in the same input.
@@ -304,14 +306,34 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
         const proc = tree.value.object.getPtr("process") orelse return err;
 
         if (proc.* != .object) return err;
+        const scratch = tree.arena.allocator();
+
+        // The OCI enum parser reports unknown limit names as SyntaxError.
+        if (proc.object.get("rlimits")) |limits| {
+            const json = try std.json.Stringify.valueAlloc(scratch, limits, .{});
+            _ = std.json.parseFromSliceLeaky(?[]const ocispec.runtime.PosixRlimit, scratch, json, options) catch |cause| switch (cause) {
+                error.SyntaxError => return error.InvalidRlimit,
+                else => return cause,
+            };
+        }
+
         const caps = proc.object.getPtr("capabilities") orelse return err;
 
         if (caps.* != .object) return err;
-        const scratch = tree.arena.allocator();
 
         inline for (std.meta.fields(ocispec.runtime.LinuxCapabilities)) |field| {
             if (!caps.object.contains(field.name)) try caps.object.put(scratch, field.name, .null);
         }
+
+        // ocispec reports unknown names as SyntaxError. Confirm the error
+        // comes from capabilities before relabeling it.
+        const sets = try std.json.Stringify.valueAlloc(scratch, caps.*, .{});
+        _ = std.json.parseFromSliceLeaky(ocispec.runtime.LinuxCapabilities, scratch, sets, options) catch |cause| switch (cause) {
+            error.SyntaxError => return error.InvalidCapability,
+            else => return cause,
+        };
+
+        if (err == error.SyntaxError) return err;
         const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
         return std.json.parseFromSlice(Spec, allocator, normalized, options);
     };
@@ -677,4 +699,22 @@ test "unknown annotations are accepted and malformed OCI versions fail before la
         parsed.value.ociVersion = version;
         try std.testing.expectError(error.InvalidOciVersion, validate(&parsed.value));
     }
+}
+
+test "unknown capability names are distinguished from JSON syntax errors" {
+    try std.testing.expectError(error.InvalidCapability, parseSpec(std.testing.allocator,
+        \\{"root":{},"process":{"capabilities":{"bounding":["CAP_CHOWN","CAP_TEST"]}}}
+    ));
+    try std.testing.expectError(error.SyntaxError, parseSpec(std.testing.allocator,
+        \\{"root":{},"process":{"capabilities":{"bounding":["CAP_CHOWN",]}}}
+    ));
+}
+
+test "unknown rlimit names are distinguished from JSON syntax errors" {
+    try std.testing.expectError(error.InvalidRlimit, parseSpec(std.testing.allocator,
+        \\{"root":{},"process":{"rlimits":[{"type":"RLIMIT_TEST","soft":1024,"hard":1024}]}}
+    ));
+    try std.testing.expectError(error.SyntaxError, parseSpec(std.testing.allocator,
+        \\{"root":{},"process":{"rlimits":[{"type":"RLIMIT_NOFILE","soft":1024,"hard":1024},]}}
+    ));
 }
