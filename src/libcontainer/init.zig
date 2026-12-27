@@ -85,7 +85,7 @@ pub fn prepare(config: InitConfig) !void {
     if (config.process) |proc| {
         try process.prepare(proc);
     } else {
-        try process.prepareContext("/");
+        try process.prepareContext("/", 0);
     }
 
     // TODO: apply seccomp.

@@ -7,12 +7,16 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // The parameters for the subcommand.
     const params = comptime clap.parseParamsComptime(
-        \\-d, --detach         run in the background without stdin or a TTY.
+        \\-p, --process <str>   OCI process JSON file
+        \\    --pid-file <str>  write the exec PID
+        \\    --console-socket <str> hand off the PTY master
+        \\-d, --detach         run in the background
         \\-e, --env <str>...   set KEY=VALUE for this command (repeatable).
         \\-i, --interactive    forward stdin (use -it for terminal input).
         \\-t, --tty            allocate a dedicated PTY.
         \\-u, --user <str>     run as numeric UID[:GID].
         \\    --cwd <str>      working directory inside the container.
+        \\    --preserve-fds <u32>       pass additional FDs to the container
         \\-h, --help           display help and exit.
         \\<str>
         \\<str>
@@ -48,6 +52,22 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse
         return error.MissingContainerName;
+    if (res.args.process) |path| {
+        if (res.positionals[1] != null or res.args.user != null or res.args.cwd != null or
+            res.args.env.len != 0 or res.args.interactive != 0 or res.args.tty != 0)
+            return error.InvalidExecConfiguration;
+        const a = init.arena.allocator();
+        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(4 * 1024 * 1024));
+        var cfg = try libcontainer.exec.fromProcess(a, container_name, data);
+        cfg.state_root = root_dir;
+        cfg.detach = res.args.detach != 0;
+        cfg.pid_file = res.args.@"pid-file";
+        cfg.console_socket = res.args.@"console-socket";
+        cfg.preserve_fds = res.args.@"preserve-fds" orelse 0;
+        return libcontainer.runtime.exec(allocator, cfg);
+    }
+    if (res.args.@"pid-file" != null or res.args.@"console-socket" != null)
+        return error.InvalidExecConfiguration;
     const container_cmd = res.positionals[1] orelse
         return error.MissingExecCommand;
 
@@ -80,6 +100,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // Detached commands return their startup status.
     return try libcontainer.runtime.exec(allocator, .{
+        .preserve_fds = res.args.@"preserve-fds" orelse 0,
         .container_id = container_name,
         .state_root = root_dir,
         .argv = argv.ptr,
@@ -96,13 +117,19 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]
         \\
-        \\      --cwd=CWD          current working directory
-        \\  -d, --detach           run in background with stdio on /dev/null (incompatible with -i and -t)
-        \\  -e, --env=KEY=VALUE    set a variable for this command (repeatable, last value wins)
-        \\  -i, --interactive      forward stdin (use -it for terminal input)
-        \\  -t, --tty              allocate a dedicated PTY
-        \\  -u, --user=UID[:GID]   set numeric IDs (default GID from PID 1), clear supplementary groups
-        \\  -h, --help             display help and exit
+        \\       thorcon exec -d --process=FILE --pid-file=FILE [--console-socket=SOCK] CONTAINER
+        \\
+        \\  -p, --process=FILE           OCI process JSON
+        \\      --pid-file=FILE          write the detached command PID
+        \\      --console-socket=SOCK    send the detached terminal to an OCI monitor
+        \\      --cwd=CWD                current working directory
+        \\  -d, --detach                 run in background with stdio on /dev/null (incompatible with -i and -t)
+        \\  -e, --env=KEY=VALUE          set a variable for this command (repeatable, last value wins)
+        \\  -i, --interactive            forward stdin (use -it for terminal input)
+        \\  -t, --tty                    allocate a dedicated PTY
+        \\  -u, --user=UID[:GID]         set numeric IDs (default GID from PID 1), clear supplementary groups
+        \\      --preserve-fds=N         pass additional FDs to the container
+        \\  -h, --help                   display help and exit
         \\
     );
 }

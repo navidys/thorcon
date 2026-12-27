@@ -20,6 +20,7 @@ const libc = struct {
 };
 
 pub const ProcessConfig = struct {
+    preserve_fds: u32 = 0,
     // Usually OCI process.args[0]. May be absolute, relative, or a name
     // to resolve through the OCI process.env PATH.
     path: [*:0]const u8,
@@ -47,10 +48,10 @@ const exit_not_found: c_int = 127;
 /// so the create readiness protocol can report initialization errors.
 pub fn prepare(config: ProcessConfig) ProcessError!void {
     try validate(config);
-    try prepareContext(config.cwd);
+    try prepareContext(config.cwd, config.preserve_fds);
 }
 
-pub fn prepareContext(cwd: [*:0]const u8) ProcessError!void {
+pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: u32) ProcessError!void {
     // Run this after pivot_root and dropping to the requested UID/GID
     // so relative paths and directory permissions are container-local.
     if (c.chdir(cwd) != 0) {
@@ -59,10 +60,9 @@ pub fn prepareContext(cwd: [*:0]const u8) ProcessError!void {
         return error.ChangeDirectoryFailed;
     }
 
-    // The runtime supports descriptors 0, 1 and 2 only for the payload.
     // Mark all other inherited descriptors CLOEXEC, without closing the
     // create readiness socket or the start-gate listener prematurely.
-    const fd_errno = protectDescriptors();
+    const fd_errno = protectDescriptors(preserve_fds);
 
     if (fd_errno != 0) {
         std.log.err("close_range(CLOEXEC) failed: errno={d}", .{fd_errno});
@@ -82,7 +82,7 @@ pub fn execAfterStart(
 ) noreturn {
     // The accepted ticket must remain open until exec or explicit error.
     // Reapply CLOEXEC in case any new descriptors were opened during setup.
-    const fd_errno = protectDescriptors();
+    const fd_errno = protectDescriptors(config.preserve_fds);
 
     if (fd_errno != 0) {
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
@@ -125,16 +125,24 @@ fn validate(config: ProcessConfig) ProcessError!void {
         return error.InvalidWorkingDirectory;
 }
 
-/// Set FD_CLOEXEC on every descriptor >= 3, preserving stdin/out/err.
-/// Linux 5.11+ supports CLOSE_RANGE_CLOEXEC. Fail closed if unavailable
-/// rather than accidentally passing a host directory or socket to the
-/// container payload. The current runtime has no --preserve-fds feature.
-///
-/// Returns 0 on success, otherwise the positive Linux errno.
-fn protectDescriptors() c_int {
+/// Validate before opening state directories or internal sockets. A missing
+/// inherited FD must never be filled by a runtime descriptor.
+pub fn validatePreservedFds(count: u32) !void {
+    if (count > std.math.maxInt(c_int) - 2) return error.InvalidPreserveFds;
+    for (0..count) |i| {
+        const fd: c_int = @intCast(3 + i);
+        const flags = c.fcntl(fd, c.F_GETFD);
+        if (flags < 0 or flags & c.FD_CLOEXEC != 0) return error.InvalidPreserveFds;
+    }
+}
+
+/// Keep stdio and the requested inherited range. Protect everything above
+/// it, including the readiness socket and start ticket, until exec.
+pub fn protectDescriptors(count: u32) c_int {
+    if (count > std.math.maxInt(c_int) - 2) return c.EINVAL;
     const result = linux.syscall3(
         .close_range,
-        3,
+        3 + count,
         @as(usize, std.math.maxInt(c_uint)),
         close_range_cloexec,
     );
@@ -241,4 +249,26 @@ test "standard execution failure exit codes" {
     try std.testing.expectEqual(@as(c_int, 127), execExitCode(c.ENOENT));
     try std.testing.expectEqual(@as(c_int, 126), execExitCode(c.EACCES));
     try std.testing.expectEqual(@as(c_int, 126), execExitCode(c.ENOEXEC));
+}
+
+test "only requested consecutive descriptors survive exec" {
+    try std.testing.expectError(error.InvalidPreserveFds, validatePreservedFds(std.math.maxInt(u32)));
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        if (c.dup2(1, 3) < 0 or c.dup2(1, 5) < 0) c._exit(1);
+        _ = c.close(4);
+        if (validatePreservedFds(2)) |_| c._exit(2) else |_| {}
+        if (c.dup2(1, 4) < 0) c._exit(3);
+        validatePreservedFds(2) catch c._exit(4);
+        if (protectDescriptors(2) != 0) c._exit(5);
+        const argv = [_]?[*:0]const u8{ "sh", "-c", "test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5", null };
+        _ = c.execv("/bin/sh", @ptrCast(&argv));
+        c._exit(6);
+    }
+    var status: c_int = undefined;
+    while (c.waitpid(pid, &status, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+    }
+    try std.testing.expectEqual(0, status);
 }

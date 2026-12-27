@@ -5,7 +5,31 @@ const c = @import("linux_c");
 
 pub const Bus = enum { system, user };
 
-fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
+pub const Scope = struct {
+    slice: []const u8,
+    prefix: []const u8,
+    name: []const u8,
+
+    pub fn parse(path: []const u8) !Scope {
+        var fields = std.mem.splitScalar(u8, path, ':');
+        const slice = fields.first();
+        const prefix = fields.next() orelse return error.UnsupportedSystemdCgroupPath;
+        const name = fields.next() orelse return error.UnsupportedSystemdCgroupPath;
+        if (fields.next() != null or slice.len > 255 or !std.mem.endsWith(u8, slice, ".slice") or
+            slice.len <= ".slice".len or prefix.len + name.len + "-.scope".len > 255)
+            return error.UnsupportedSystemdCgroupPath;
+        for ([_][]const u8{ slice, prefix, name }) |part| {
+            if (part.len == 0 or !std.ascii.isAlphanumeric(part[0])) return error.UnsupportedSystemdCgroupPath;
+            for (part) |ch| {
+                if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
+                    return error.UnsupportedSystemdCgroupPath;
+            }
+        }
+        return .{ .slice = slice, .prefix = prefix, .name = name };
+    }
+};
+
+fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: c.pid_t) !void {
     var buf: [24]u8 = undefined;
     const number = try std.fmt.bufPrintSentinel(&buf, "{d}", .{pid}, 0);
     const argv = [_:null]?[*:0]const u8{
@@ -24,7 +48,7 @@ fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
         "3",
         "Slice",
         "s",
-        "thorcon.slice",
+        slice,
         "Delegate",
         "b",
         "true",
@@ -38,6 +62,7 @@ fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
 
     if (child < 0) return error.ScopeHelperForkFailed;
     if (child == 0) {
+        if (@import("process.zig").protectDescriptors(0) != 0) c._exit(125);
         _ = c.execv(argv[0].?, @ptrCast(&argv));
         c._exit(127);
     }
@@ -72,7 +97,7 @@ fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
     return error.CgroupV2Required;
 }
 
-fn scopePath(path: []const u8, unit: []const u8) bool {
+fn scopePath(path: []const u8, slice: []const u8, unit: []const u8) bool {
     if (path.len == 0 or path[0] != '/') return false;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
 
@@ -80,17 +105,22 @@ fn scopePath(path: []const u8, unit: []const u8) bool {
         if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
     }
     const parent = std.fs.path.dirname(path) orelse return false;
-    return std.mem.eql(u8, std.fs.path.basename(parent), "thorcon.slice") and
+    return std.mem.eql(u8, std.fs.path.basename(parent), slice) and
         std.mem.eql(u8, std.fs.path.basename(path), unit);
 }
 
-pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
-    var unit_buf: [64]u8 = undefined;
-    const unit = try std.fmt.bufPrintSentinel(&unit_buf, "thorcon-{d}.scope", .{pid}, 0);
+pub fn delegate(bus: Bus, pid: c.pid_t, requested: ?Scope, buffer: []u8) ![:0]const u8 {
+    var slice_buf: [256]u8 = undefined;
+    var unit_buf: [256]u8 = undefined;
+    const slice = try std.fmt.bufPrintSentinel(&slice_buf, "{s}", .{if (requested) |scope| scope.slice else "thorcon.slice"}, 0);
+    const unit = if (requested) |scope|
+        try std.fmt.bufPrintSentinel(&unit_buf, "{s}-{s}.scope", .{ scope.prefix, scope.name }, 0)
+    else
+        try std.fmt.bufPrintSentinel(&unit_buf, "thorcon-{d}.scope", .{pid}, 0);
     var original: [4096]u8 = undefined;
     var current: [4096]u8 = undefined;
     const before = try membership(pid, &original);
-    startScope(bus, unit.ptr, pid) catch |err| {
+    startScope(bus, slice.ptr, unit.ptr, pid) catch |err| {
         if (!std.mem.eql(u8, before, try membership(pid, &current))) return error.UnexpectedCgroup;
         return err;
     };
@@ -100,7 +130,7 @@ pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
     for (0..500) |_| {
         const path = try membership(pid, &current);
 
-        if (scopePath(path, unit)) {
+        if (scopePath(path, slice, unit)) {
             const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
             var info: c.struct_statfs = undefined;
 
@@ -116,8 +146,15 @@ pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
 
 test "only use the requested transient scope inside thorcon.slice" {
     const unit = "thorcon-42.scope";
-    try std.testing.expect(scopePath("/user.slice/user@1000.service/thorcon.slice/thorcon-42.scope", unit));
-    try std.testing.expect(!scopePath("/other.slice/thorcon-42.scope", unit));
-    try std.testing.expect(!scopePath("/../thorcon.slice/thorcon-42.scope", unit));
-    try std.testing.expect(!scopePath("/thorcon.slice/thorcon-43.scope", unit));
+    try std.testing.expect(scopePath("/user.slice/user@1000.service/thorcon.slice/thorcon-42.scope", "thorcon.slice", unit));
+    try std.testing.expect(!scopePath("/other.slice/thorcon-42.scope", "thorcon.slice", unit));
+    try std.testing.expect(!scopePath("/../thorcon.slice/thorcon-42.scope", "thorcon.slice", unit));
+    try std.testing.expect(!scopePath("/thorcon.slice/thorcon-43.scope", "thorcon.slice", unit));
+}
+
+test "Podman systemd scope and invalid cgroup paths" {
+    const scope = try Scope.parse("machine.slice:libpod:abcdef");
+    try std.testing.expect(scopePath("/machine.slice/libpod-abcdef.scope", scope.slice, "libpod-abcdef.scope"));
+    for ([_][]const u8{ "/thorcon/demo", "machine.slice::id", "machine.slice:libpod:../id", "bad:libpod:id", "machine.slice:libpod:id:extra" }) |bad|
+        try std.testing.expectError(error.UnsupportedSystemdCgroupPath, Scope.parse(bad));
 }

@@ -53,7 +53,7 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] kill CONTAINER [SIGNAL]
         \\
-        \\  -h, --help             display help and exit
+        \\  -h, --help    display help and exit
         \\
     );
 }

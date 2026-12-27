@@ -35,11 +35,14 @@ const SubCommands = enum {
 
 const main_parsers = .{
     .command = clap.parsers.enumeration(SubCommands),
+    .str = clap.parsers.string,
     .PATH = clap.parsers.string,
 };
 
 // The parameters for `main`. Parameters for the subcommands are specified further down.
 const main_params = clap.parseParamsComptime(
+    \\    --cgroup-manager <str>... auto, cgroupfs, systemd or none
+    \\    --systemd-cgroup use systemd cgroups
     \\-r, --root <PATH>   rootdir
     \\-h, --help          display this help and exit.
     \\-v, --version       display version and exit.
@@ -79,16 +82,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const command = res.positionals[0] orelse return error.MissingCommand;
-    if (res.args.root == null and std.os.linux.geteuid() != 0) {
-        const arena = init.arena.allocator();
-        const runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR") orelse
-            try std.fmt.allocPrint(arena, "/run/user/{d}", .{std.os.linux.geteuid()});
-        res.args.root = try std.fs.path.join(arena, &.{ runtime_dir, "thorcon" });
+    const manager = try resolveManager(res.args.@"systemd-cgroup" != 0, res.args.@"cgroup-manager");
+    if (res.args.root == null) {
+        if (try libcontainer.idmap.rootlessUid()) |uid| {
+            const arena = init.arena.allocator();
+            const runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR") orelse
+                try std.fmt.allocPrint(arena, "/run/user/{d}", .{uid});
+            res.args.root = try std.fs.path.join(arena, &.{ runtime_dir, "thorcon" });
+        }
     }
 
     switch (command) {
         .help => return usage(init.io),
-        .create => try create.exec(init, &iter, res),
+        .create => try create.exec(init, &iter, res, manager),
         .start => try start.exec(init, &iter, res),
         .state => try state.exec(init, &iter, res),
         .delete => try delete.exec(init, &iter, res),
@@ -102,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
             const exit_code = try exec.exec(init, &iter, res);
             std.process.exit(exit_code);
         },
-        .run => std.process.exit(try run.exec(init, &iter, res)),
+        .run => std.process.exit(try run.exec(init, &iter, res, manager)),
         .spec => try spec.exec(init, &iter, res),
     }
 }
@@ -126,10 +132,12 @@ fn usage(io: std.Io) !void {
         \\        start    - start a container
         \\        state    - output the state of a container
         \\
-        \\  -d, --debug            enable debug
-        \\  -r, --root=DIR         container state directory
-        \\  -v, --version          display version and exit
-        \\  -h, --help             display help and exit
+        \\      --cgroup-manager=MODE  auto (default), cgroupfs, systemd or none
+        \\      --systemd-cgroup       equivalent to --cgroup-manager=systemd
+        \\  -d, --debug                enable debug
+        \\  -r, --root=DIR             container state directory
+        \\  -v, --version              display version and exit
+        \\  -h, --help                 display help and exit
         \\
     );
 }
@@ -138,4 +146,26 @@ test {
     std.testing.refAllDecls(@This());
     _ = kill;
     _ = list;
+}
+
+const Manager = libcontainer.cgroup.Manager;
+
+fn resolveManager(systemd: bool, values: []const []const u8) !Manager {
+    var selected: ?Manager = if (systemd) .systemd else null;
+    for (values) |value| {
+        const next = std.meta.stringToEnum(Manager, value) orelse return error.InvalidCgroupManager;
+        if (selected != null and selected != next) return error.ConflictingCgroupManagers;
+        selected = next;
+    }
+    return selected orelse .auto;
+}
+
+test "global cgroup manager defaults, alias and conflicts" {
+    try std.testing.expectEqual(Manager.auto, try resolveManager(false, &.{}));
+    try std.testing.expectEqual(Manager.systemd, try resolveManager(true, &.{}));
+    try std.testing.expectEqual(Manager.systemd, try resolveManager(true, &.{"systemd"}));
+    try std.testing.expectEqual(Manager.none, try resolveManager(false, &.{"none"}));
+    try std.testing.expectError(error.ConflictingCgroupManagers, resolveManager(true, &.{"cgroupfs"}));
+    try std.testing.expectError(error.ConflictingCgroupManagers, resolveManager(false, &.{ "auto", "systemd" }));
+    try std.testing.expectError(error.InvalidCgroupManager, resolveManager(false, &.{"invalid"}));
 }

@@ -93,13 +93,19 @@ COMMANDS:
         start    - start a container
         state    - output the state of a container
 
-
-  -r, --root=DIR         container state directory
-  -d, --debug            enable debug
-  -h, --help             display help and exit
-  -v, --version          display version and exit
-
+      --cgroup-manager=MODE  auto (default), cgroupfs, systemd or none
+      --systemd-cgroup       equivalent to --cgroup-manager=systemd
+  -d, --debug                enable debug
+  -r, --root=DIR             container state directory
+  -v, --version              display version and exit
+  -h, --help                 display help and exit
 ```
+
+Use `thorcon --systemd-cgroup create NAME` or `thorcon --cgroup-manager=systemd create NAME` to select systemd.
+Both flags are global and must precede the command name.
+If you specify a manager more than once, the values must agree.
+
+Use `--preserve-fds=N` after `create`, `run`, or `exec` to pass N consecutive open file descriptors starting at FD 3. The default is zero. For example, `thorcon run --preserve-fds=1 demo 3<input.txt` makes the file available on FD 3. For a separate `create` and `start`, supply the descriptors at creation.
 
 ## Features and roadmap
 

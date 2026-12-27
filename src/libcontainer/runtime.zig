@@ -22,6 +22,7 @@ const exec_process = @import("exec.zig");
 const c = @import("linux_c");
 
 pub const RuntimeConfig = struct {
+    preserve_fds: u32 = 0,
     // Host path relative to the caller, independent of the OCI bundle.
     pid_file: ?[]const u8 = null,
     no_pivot: bool = false,
@@ -366,7 +367,10 @@ pub fn deleteWithForce(
     container_id: []const u8,
     force: bool,
 ) !void {
-    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    var dir = state.StateDir.open(allocator, state_root, container_id) catch |err| {
+        if (force and err == error.ContainerNotFound) return;
+        return err;
+    };
     defer dir.deinit();
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
@@ -549,6 +553,8 @@ fn collectFailed(operation: []const u8, err: c_int, result: CollectError) Collec
 // ------------------------------------------------------------------
 
 const Launch = struct {
+    scope: ?systemd.Scope = null,
+    rootless: bool,
     ns: namespace.NamespaceConfig,
     manager: cgroup.Manager,
     limits: cgroup.ResourceConfig,
@@ -556,6 +562,7 @@ const Launch = struct {
 };
 
 fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
+    try process.validatePreservedFds(config.preserve_fds);
     const launch = try validateConfig(config, mode);
 
     if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
@@ -581,10 +588,13 @@ fn isVirtualMount(kind: []const u8, destination: []const u8) bool {
 }
 
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
-    return validateConfigFor(config, mode, c.geteuid() != 0);
+    const uid = c.geteuid();
+    return validateConfigFor(config, mode, if (uid != 0) .unprivileged else if (try idmap.rootlessUid() != null) .mapped_root else .host_root);
 }
 
-fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Launch {
+const Caller = enum { host_root, mapped_root, unprivileged };
+
+fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
 
@@ -689,18 +699,21 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
     if (config.console_size != null and config.console_socket == null)
         return error.InvalidConfiguration;
 
-    const rootless = unprivileged and (ns.new_user or ns.join.get(.User) != null);
+    // Mapped root already has a user namespace and can install nested mappings.
+    const needs_mapping = caller == .unprivileged and (ns.new_user or ns.join.get(.User) != null);
+    const rootless = caller == .mapped_root or needs_mapping;
     const manager = try config.cgroup_manager.select(rootless);
+    var scope: ?systemd.Scope = null;
 
     if (oci.linux) |linux| {
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
-                try idmap.validateRanges(entries, if (rootless) c.geteuid() else null);
+                try idmap.validateRanges(entries, if (needs_mapping) c.geteuid() else null);
                 ns.uid_map = entries;
             }
 
             if (linux.gidMappings) |entries| {
-                try idmap.validateRanges(entries, if (rootless) c.getegid() else null);
+                try idmap.validateRanges(entries, if (needs_mapping) c.getegid() else null);
                 ns.gid_map = entries;
             }
 
@@ -710,14 +723,22 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
                 return error.UnsupportedRootlessCredentials;
 
             for (creds.additional_gids) |gid| {
-                if ((rootless and ns.gid_map.len <= 1) or !idmap.contains(ns.gid_map, gid))
+                if ((needs_mapping and ns.gid_map.len <= 1) or !idmap.contains(ns.gid_map, gid))
                     return error.UnsupportedRootlessCredentials;
             }
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
             return error.UnsupportedNamespace;
         }
 
-        if (rootless and linux.cgroupsPath != null) return error.RootlessCgroupUnsupported;
+        if (linux.cgroupsPath) |path| {
+            if (rootless and manager != .systemd) return error.RootlessCgroupUnsupported;
+            if (manager == .systemd) {
+                scope = systemd.Scope.parse(path) catch |err| {
+                    if (rootless) return error.RootlessCgroupUnsupported;
+                    return err;
+                };
+            }
+        }
 
         if (manager == .none) {
             if (linux.resources) |resources| {
@@ -729,10 +750,6 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
                 }
             }
         }
-
-        // Systemd places the workload in a dynamically allocated scope.
-        if (manager == .systemd and linux.cgroupsPath != null)
-            return error.UnsupportedSystemdCgroupPath;
 
         if (manager == .cgroupfs) {
             var buf: [4095]u8 = undefined;
@@ -747,6 +764,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
     }
     return .{
         .ns = ns,
+        .scope = scope,
+        .rootless = rootless,
         .manager = manager,
         .limits = try config.spec.cgroupLimits(),
         .capabilities = try @import("capabilities.zig").Sets.fromSpec(if (oci.process) |proc| proc.capabilities else null),
@@ -769,7 +788,7 @@ fn launchLocked(
     const manager = launch.manager;
     const ns_config = launch.ns;
     const joined_user = ns_config.join.get(.User) != null;
-    const rootless = c.geteuid() != 0;
+    const rootless = launch.rootless;
     rec.joined_pid = !ns_config.new_pid;
     rec.joined_user = joined_user;
     rec.new_user = ns_config.new_user;
@@ -958,6 +977,7 @@ fn launchLocked(
                 .readonly_paths = runconfig.readonlyPaths(config.spec.spec()),
                 .readonly = config.spec.readonlyRootfs(),
                 .process = if (config.spec.spec().process != null) .{
+                    .preserve_fds = config.preserve_fds,
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
                     .envp = config.spec.envp,
@@ -1021,11 +1041,11 @@ fn launchLocked(
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
                 const bus: systemd.Bus = if (rootless) .user else .system;
-                const scope = systemd.delegate(bus, pid, &buf) catch |err| fallback: {
+                const scope = systemd.delegate(bus, pid, launch.scope, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
-                        limits.hasLimits()) return err;
+                        launch.scope != null or limits.hasLimits()) return err;
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -1112,9 +1132,37 @@ fn setOomScoreAdj(pid: c_int, score: i32) !void {
     }
 }
 
-// Publish only a complete decimal PID. Linking a temporary file in the
-// same directory avoids overwriting an existing file or following a symlink.
-fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
+// Podman reuses the PID file on restart. Only replace a private, caller-owned
+// regular file containing a decimal PID that no longer exists.
+fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY);
+    if (fd < 0) return error.PidFileAlreadyExists;
+    defer _ = c.close(fd);
+
+    var info: c.struct_stat = undefined;
+    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFREG or
+        info.st_uid != c.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077 != 0 or
+        info.st_size < 1 or info.st_size > 10 or c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0)
+        return error.PidFileAlreadyExists;
+
+    var buf: [11]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n != info.st_size) return error.PidFileAlreadyExists;
+    const digits = buf[0..@intCast(n)];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.PidFileAlreadyExists;
+    const old_pid = std.fmt.parseInt(c.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
+    if (old_pid <= 0 or c.kill(old_pid, 0) == 0 or std.c._errno().* != c.ESRCH)
+        return error.PidFileAlreadyExists;
+
+    // Another publisher may have replaced the file before we acquired the lock.
+    var current: c.struct_stat = undefined;
+    if (c.lstat(path, &current) != 0 or current.st_dev != info.st_dev or current.st_ino != info.st_ino)
+        return error.PidFileAlreadyExists;
+    if (c.rename(tmp, path) != 0) return errnoReported("replace PID file", std.c._errno().*, error.PidFileFailed);
+}
+
+// Publish only a complete decimal PID from a temporary file in the same directory.
+pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
     const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
     defer allocator.free(tmp);
     const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);
@@ -1133,7 +1181,7 @@ fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !v
     if (c.link(tmp.ptr, path.ptr) != 0) {
         const err = std.c._errno().*;
 
-        if (err == c.EEXIST) return error.PidFileAlreadyExists;
+        if (err == c.EEXIST) return replaceStalePidFile(tmp.ptr, path.ptr);
         return errnoReported("publish PID file", err, error.PidFileFailed);
     }
 }
@@ -1444,6 +1492,26 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .create));
 }
 
+test "rootless Podman requests a user scope and a PID limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "demo",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    const linux = &cfg.spec.parsed.value.linux.?;
+    linux.cgroupsPath = "user.slice:libpod:demo";
+    linux.resources = .{ .pids = .{ .limit = 2048 } };
+    const launch = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expectEqual(cgroup.Manager.systemd, launch.manager);
+    try std.testing.expectEqualStrings("user.slice", launch.scope.?.slice);
+    try std.testing.expectEqualStrings("libpod", launch.scope.?.prefix);
+    try std.testing.expectEqualStrings("demo", launch.scope.?.name);
+    try std.testing.expectEqual(2048, launch.limits.pids_max.?);
+    cfg.cgroup_manager = .none;
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .mapped_root));
+}
+
 test "rootful managers share resource validation and respect scope ownership" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1454,6 +1522,10 @@ test "rootful managers share resource validation and respect scope ownership" {
     defer cfg.spec.parsed.deinit();
     const linux = &cfg.spec.parsed.value.linux.?;
     const original = linux.resources;
+
+    const mapped = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expect(mapped.rootless and !mapped.ns.new_user);
+    try std.testing.expectEqual(cgroup.Manager.systemd, mapped.manager);
 
     for ([_]cgroup.Manager{ .auto, .cgroupfs, .systemd }) |manager| {
         cfg.cgroup_manager = manager;
@@ -1474,8 +1546,12 @@ test "rootful managers share resource validation and respect scope ownership" {
     }
 
     linux.resources = original;
-    linux.cgroupsPath = "/thorcon/demo";
     cfg.cgroup_manager = .systemd;
+    linux.cgroupsPath = "machine.slice:libpod:demo";
+    const requested = (try validateConfig(cfg, .foreground)).scope.?;
+    try std.testing.expectEqualStrings("libpod", requested.prefix);
+    try std.testing.expectEqualStrings("demo", requested.name);
+    linux.cgroupsPath = "/thorcon/demo";
     try std.testing.expectError(error.UnsupportedSystemdCgroupPath, validateConfig(cfg, .foreground));
     cfg.cgroup_manager = .cgroupfs;
     _ = try validateConfig(cfg, .foreground);
@@ -1551,13 +1627,13 @@ test "privileged user namespaces accept shifted UID and GID ranges" {
     var gid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 3000 }};
     linux.uidMappings = &uid;
     linux.gidMappings = &gid;
-    const launch = try validateConfigFor(cfg, .foreground, false);
+    const launch = try validateConfigFor(cfg, .foreground, .host_root);
     try std.testing.expectEqual(cgroup.Manager.cgroupfs, launch.manager);
     try std.testing.expectEqual(2000, launch.ns.uid_map[0].size);
     try std.testing.expectEqual(3000, launch.ns.gid_map[0].size);
-    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, .unprivileged));
     uid[0].size = 0;
-    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, false));
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, .host_root));
 }
 
 test "rootless spec maps only the caller and rejects unsupported requests" {
@@ -1575,42 +1651,42 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
         .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
     };
     defer cfg.spec.parsed.deinit();
-    const ns = (try validateConfigFor(cfg, .foreground, true)).ns;
+    const ns = (try validateConfigFor(cfg, .foreground, .unprivileged)).ns;
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
     try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
     try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
     linux.uidMappings.?[0].size = 2;
-    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.uidMappings.?[0].size = 1;
     linux.cgroupsPath = "/other";
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
     linux.resources = .{ .devices = &devices };
-    _ = try validateConfigFor(cfg, .foreground, true);
+    _ = try validateConfigFor(cfg, .foreground, .unprivileged);
     linux.resources = .{
         .cpu = .{ .quota = 50000, .period = 100000 },
         .memory = .{ .limit = 67108864 },
         .pids = .{ .limit = 32 },
     };
-    _ = try validateConfigFor(cfg, .foreground, true);
+    _ = try validateConfigFor(cfg, .foreground, .unprivileged);
     cfg.cgroup_manager = .none;
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .unprivileged));
     cfg.cgroup_manager = .systemd;
     linux.resources.?.cpu = .{ .shares = 100, .burst = 0, .idle = 1, .cpus = "0", .mems = "0" };
-    _ = try validateConfigFor(cfg, .foreground, true);
+    _ = try validateConfigFor(cfg, .foreground, .unprivileged);
     linux.resources.?.cpu.?.realtimeRuntime = 100;
-    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.resources.?.cpu = null;
     linux.resources.?.memory.?.reservation = 4096;
     linux.resources.?.memory.?.swap = 67108864;
-    _ = try validateConfigFor(cfg, .foreground, true);
+    _ = try validateConfigFor(cfg, .foreground, .unprivileged);
     linux.resources.?.memory.?.swappiness = 100;
-    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
-    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfigFor(cfg, .foreground, true));
+    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfigFor(cfg, .foreground, .unprivileged));
 }
 
 test "OCI time isolation is opt-in and offsets require a new time namespace" {
@@ -1721,7 +1797,7 @@ test "only forced deletion terminates a created init and removes its state" {
     try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
 }
 
-test "PID file contains only decimal digits and preserves an existing file" {
+test "PID file replaces a reaped PID but protects a live PID and symlinks" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1730,9 +1806,20 @@ test "PID file contains only decimal digits and preserves an existing file" {
     const file = try std.fmt.allocPrintSentinel(a, "{s}/init.pid", .{path[0..len]}, 0);
     defer a.free(file);
 
-    try writePidFile(a, file, 12345);
+    const child = c.fork();
+    if (child < 0) return error.ForkFailed;
+    if (child == 0) c._exit(0);
+    while (c.waitpid(child, null, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+    }
+    try writePidFile(a, file, child);
+    try writePidFile(a, file, c.getpid());
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
     const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
     defer a.free(contents);
-    try std.testing.expectEqualStrings("12345", contents);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{c.getpid()}), contents);
+    try std.testing.expectEqual(0, c.unlink(file.ptr));
+    try std.testing.expectEqual(0, c.symlink("missing", file.ptr));
+    try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
 }

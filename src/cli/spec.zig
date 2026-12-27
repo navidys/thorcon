@@ -52,11 +52,11 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] spec [OPTION...]
         \\
-        \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
-        \\  -f, --config=PATH            destination file
-        \\      --rootless               spec for the rootless case
-        \\      --subids                 include delegated UID/GID ranges with --rootless
-        \\  -h, --help                   display help and exit
+        \\  -b, --bundle=DIR     path to the root of the bundle dir (default ".")
+        \\  -f, --config=PATH    destination file
+        \\      --rootless       spec for the rootless case
+        \\      --subids         include delegated UID/GID ranges with --rootless
+        \\  -h, --help           display help and exit
         \\
     );
 }

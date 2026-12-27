@@ -48,8 +48,8 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] delete [OPTION...] CONTAINER
         \\
-        \\  -f, --force            delete the container even if it is still running
-        \\  -h, --help             display help and exit
+        \\  -f, --force    delete the container even if it is still running
+        \\  -h, --help     display help and exit
         \\
     );
 }
