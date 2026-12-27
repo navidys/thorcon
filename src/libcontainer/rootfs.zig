@@ -38,6 +38,7 @@ pub const MountConfig = struct {
     flags: c_ulong = 0,
     data: ?[*:0]const u8 = null,
     recursive: bool = false,
+    propagation: c_ulong = 0,
     tree: c_int = -1,
     default_devpts: bool = false,
 };
@@ -94,16 +95,33 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     if (!validString(source) or !validString(kind)) return error.InvalidMount;
     var result = MountConfig{ .target = (try a.dupeZ(u8, m.destination)).ptr };
     var bind = eq(kind, "bind");
+
+    for (m.options orelse &.{}) |opt| {
+        if (eq(opt, "bind") or eq(opt, "rbind")) bind = true;
+    }
     var private_pts = false;
     var data: std.ArrayList(u8) = .empty;
     options: for (m.options orelse &.{}) |opt| {
         if (!validString(opt) or std.mem.indexOfScalar(u8, opt, ',') != null) return error.InvalidMountOption;
         if (eq(opt, "defaults")) continue;
         if (eq(opt, "bind") or eq(opt, "rbind")) {
-            bind = true;
             result.recursive = eq(opt, "rbind");
             continue;
         }
+
+        const recursive = opt[0] == 'r';
+        const mode = if (recursive) opt[1..] else opt;
+
+        inline for (.{ "private", "shared", "slave", "unbindable" }, .{ c.MS_PRIVATE, c.MS_SHARED, c.MS_SLAVE, c.MS_UNBINDABLE }) |name, flag| {
+            if (eq(mode, name)) {
+                result.propagation = flag;
+                if (recursive) result.propagation |= c.MS_REC;
+                continue :options;
+            }
+        }
+
+        // A bind reuses its source filesystem, so tmpfs creation options have no effect.
+        if (bind and (std.mem.startsWith(u8, opt, "mode=") or std.mem.startsWith(u8, opt, "size="))) continue;
 
         for (flags) |flag| {
             if (eq(opt, flag.set)) {
@@ -132,7 +150,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     }
 
     if (bind) {
-        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY) != 0)
+        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY | c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME | c.MS_NODIRATIME) != 0)
             return error.UnsupportedBindMount;
         result.source = if (source[0] == '/') (try a.dupeZ(u8, source)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
@@ -202,14 +220,26 @@ pub fn cloneBind(m: *MountConfig) !void {
         // Linux MS_{RDONLY,NOSUID,NODEV,NOEXEC} share their low four
         // bits with MOUNT_ATTR_*. Preserve inherited restrictions.
         const scope: c_uint = if (m.recursive) c.AT_RECURSIVE else 0;
-        try setAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, m.flags);
+        var attr = std.mem.zeroes(c.struct_mount_attr);
+        attr.attr_set = m.flags & (restricted | c.MS_RDONLY);
+
+        if (m.flags & (c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME) != 0)
+            attr.attr_clr = c.MOUNT_ATTR__ATIME;
+
+        if (m.flags & c.MS_STRICTATIME != 0) attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
+        if (m.flags & c.MS_NOATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NOATIME;
+        if (m.flags & c.MS_NODIRATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NODIRATIME;
+        try applyAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, attr);
     }
 }
 
 fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
     var attr = std.mem.zeroes(c.struct_mount_attr);
     attr.attr_set = mask;
+    try applyAttributes(fd, path, opts, attr);
+}
 
+fn applyAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, attr: c.struct_mount_attr) !void {
     if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
         logErrno("mount_setattr", path);
         return error.MountFailed;
@@ -250,8 +280,24 @@ fn applyMount(m: MountConfig) !void {
         }
     } else try makeDirectory(m.target, 0o755);
 
-    if (m.tree < 0) return mountFilesystem(m);
-    if (c.syscall(c.SYS_move_mount, m.tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
+    if (m.tree < 0) try mountFilesystem(m) else try attachBind(m);
+
+    if (m.propagation != 0) try mountFilesystem(.{ .target = m.target, .flags = m.propagation });
+}
+
+fn attachBind(m: MountConfig) !void {
+    // Allocate the final mount in OCI order. The pinned tree was cloned
+    // before pivot_root and already carries the requested restrictions.
+    var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH;
+
+    if (m.recursive) opts |= c.AT_RECURSIVE;
+    const fd = c.syscall(c.SYS_open_tree, m.tree, @as([*:0]const u8, ""), opts);
+
+    if (fd < 0) return error.BindSourceFailed;
+    const tree: c_int = @intCast(fd);
+    defer _ = c.close(tree);
+
+    if (c.syscall(c.SYS_move_mount, tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
         logErrno("move_mount", m.target);
         return error.MountFailed;
     }
@@ -774,6 +820,19 @@ test "omitted mounts retain defaults and empty mounts are explicit" {
     try std.testing.expectEqual(defaults.len, (try plan(a, "/", null, false)).len);
     try std.testing.expectEqual(0, (try plan(a, "/", &.{}, false)).len);
     try std.testing.expectError(error.PrivateDevptsRequired, plan(a, "/", &.{}, true));
+}
+
+test "propagation is separate from filesystem data and bind recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var options = [_][]const u8{ "mode=755", "size=1k", "strictatime", "rshared" };
+    const tmp = try parseMount(arena.allocator(), "/", .{ .destination = "/tmp", .type = "tmpfs", .options = &options });
+    try std.testing.expectEqualStrings("mode=755,size=1k", std.mem.span(tmp.data.?));
+    try std.testing.expectEqual(c.MS_SHARED | c.MS_REC, tmp.propagation);
+    const bind = try parseMount(arena.allocator(), "/", .{ .destination = "/data", .source = "/etc", .options = &options });
+    try std.testing.expect(!bind.recursive and bind.data == null);
+    try std.testing.expectEqual(c.MS_STRICTATIME, bind.flags);
+    try std.testing.expectEqual(tmp.propagation, bind.propagation);
 }
 
 test "bundle relative binds and unsafe mount targets" {

@@ -42,7 +42,7 @@
 | linux_sysctl                                  |       |
 | linux_uid_mappings                            | ✅    |
 | misc_props                                    | ✅    |
-| mounts                                        |       |
+| mounts                                        | ✅    |
 | pidfile                                       | ✅    |
 | poststart                                     |       |
 | poststart_fail                                |       |
