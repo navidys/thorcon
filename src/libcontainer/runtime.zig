@@ -367,7 +367,10 @@ pub fn deleteWithForce(
     container_id: []const u8,
     force: bool,
 ) !void {
-    var dir = try state.StateDir.open(allocator, state_root, container_id);
+    var dir = state.StateDir.open(allocator, state_root, container_id) catch |err| {
+        if (force and err == error.ContainerNotFound) return;
+        return err;
+    };
     defer dir.deinit();
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
@@ -550,6 +553,7 @@ fn collectFailed(operation: []const u8, err: c_int, result: CollectError) Collec
 // ------------------------------------------------------------------
 
 const Launch = struct {
+    scope: ?systemd.Scope = null,
     rootless: bool,
     ns: namespace.NamespaceConfig,
     manager: cgroup.Manager,
@@ -699,6 +703,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     const needs_mapping = caller == .unprivileged and (ns.new_user or ns.join.get(.User) != null);
     const rootless = caller == .mapped_root or needs_mapping;
     const manager = try config.cgroup_manager.select(rootless);
+    var scope: ?systemd.Scope = null;
 
     if (oci.linux) |linux| {
         if (ns.new_user) {
@@ -738,9 +743,9 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             }
         }
 
-        // Systemd places the workload in a dynamically allocated scope.
-        if (manager == .systemd and linux.cgroupsPath != null)
-            return error.UnsupportedSystemdCgroupPath;
+        if (manager == .systemd) {
+            if (linux.cgroupsPath) |path| scope = try systemd.Scope.parse(path);
+        }
 
         if (manager == .cgroupfs) {
             var buf: [4095]u8 = undefined;
@@ -755,6 +760,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     }
     return .{
         .ns = ns,
+        .scope = scope,
         .rootless = rootless,
         .manager = manager,
         .limits = try config.spec.cgroupLimits(),
@@ -1031,7 +1037,7 @@ fn launchLocked(
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
                 const bus: systemd.Bus = if (rootless) .user else .system;
-                const scope = systemd.delegate(bus, pid, &buf) catch |err| fallback: {
+                const scope = systemd.delegate(bus, pid, launch.scope, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
@@ -1122,8 +1128,36 @@ fn setOomScoreAdj(pid: c_int, score: i32) !void {
     }
 }
 
-// Publish only a complete decimal PID. Linking a temporary file in the
-// same directory avoids overwriting an existing file or following a symlink.
+// Podman reuses the PID file on restart. Only replace a private, caller-owned
+// regular file containing a decimal PID that no longer exists.
+fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY);
+    if (fd < 0) return error.PidFileAlreadyExists;
+    defer _ = c.close(fd);
+
+    var info: c.struct_stat = undefined;
+    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFREG or
+        info.st_uid != c.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077 != 0 or
+        info.st_size < 1 or info.st_size > 10 or c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0)
+        return error.PidFileAlreadyExists;
+
+    var buf: [11]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n != info.st_size) return error.PidFileAlreadyExists;
+    const digits = buf[0..@intCast(n)];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.PidFileAlreadyExists;
+    const old_pid = std.fmt.parseInt(c.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
+    if (old_pid <= 0 or c.kill(old_pid, 0) == 0 or std.c._errno().* != c.ESRCH)
+        return error.PidFileAlreadyExists;
+
+    // Another publisher may have replaced the file before we acquired the lock.
+    var current: c.struct_stat = undefined;
+    if (c.lstat(path, &current) != 0 or current.st_dev != info.st_dev or current.st_ino != info.st_ino)
+        return error.PidFileAlreadyExists;
+    if (c.rename(tmp, path) != 0) return errnoReported("replace PID file", std.c._errno().*, error.PidFileFailed);
+}
+
+// Publish only a complete decimal PID from a temporary file in the same directory.
 fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
     const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
     defer allocator.free(tmp);
@@ -1143,7 +1177,7 @@ fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !v
     if (c.link(tmp.ptr, path.ptr) != 0) {
         const err = std.c._errno().*;
 
-        if (err == c.EEXIST) return error.PidFileAlreadyExists;
+        if (err == c.EEXIST) return replaceStalePidFile(tmp.ptr, path.ptr);
         return errnoReported("publish PID file", err, error.PidFileFailed);
     }
 }
@@ -1488,8 +1522,12 @@ test "rootful managers share resource validation and respect scope ownership" {
     }
 
     linux.resources = original;
-    linux.cgroupsPath = "/thorcon/demo";
     cfg.cgroup_manager = .systemd;
+    linux.cgroupsPath = "machine.slice:libpod:demo";
+    const requested = (try validateConfig(cfg, .foreground)).scope.?;
+    try std.testing.expectEqualStrings("libpod", requested.prefix);
+    try std.testing.expectEqualStrings("demo", requested.name);
+    linux.cgroupsPath = "/thorcon/demo";
     try std.testing.expectError(error.UnsupportedSystemdCgroupPath, validateConfig(cfg, .foreground));
     cfg.cgroup_manager = .cgroupfs;
     _ = try validateConfig(cfg, .foreground);
@@ -1735,7 +1773,7 @@ test "only forced deletion terminates a created init and removes its state" {
     try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
 }
 
-test "PID file contains only decimal digits and preserves an existing file" {
+test "PID file replaces a reaped PID but protects a live PID and symlinks" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1744,9 +1782,20 @@ test "PID file contains only decimal digits and preserves an existing file" {
     const file = try std.fmt.allocPrintSentinel(a, "{s}/init.pid", .{path[0..len]}, 0);
     defer a.free(file);
 
-    try writePidFile(a, file, 12345);
+    const child = c.fork();
+    if (child < 0) return error.ForkFailed;
+    if (child == 0) c._exit(0);
+    while (c.waitpid(child, null, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+    }
+    try writePidFile(a, file, child);
+    try writePidFile(a, file, c.getpid());
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
     const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
     defer a.free(contents);
-    try std.testing.expectEqualStrings("12345", contents);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{c.getpid()}), contents);
+    try std.testing.expectEqual(0, c.unlink(file.ptr));
+    try std.testing.expectEqual(0, c.symlink("missing", file.ptr));
+    try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
 }
