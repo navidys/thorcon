@@ -11,6 +11,7 @@ pub const config_spec_file = "config.json";
 
 pub const ConfigError = error{
     InvalidBundlePath,
+    InvalidOciVersion,
     InvalidRootfsPath,
     MissingProcess,
     MissingProcessArgs,
@@ -335,6 +336,8 @@ pub fn readonlyPaths(spec: *const Spec) []const []const u8 {
 }
 
 fn validate(spec: *const Spec) !void {
+    _ = std.SemanticVersion.parse(spec.ociVersion) catch return error.InvalidOciVersion;
+
     if (spec.root.path.len == 0)
         return error.InvalidRootfsPath;
 
@@ -663,5 +666,18 @@ test "root propagation honors all OCI modes and distinguishes omission" {
         const parsed = try parseSpec(std.testing.allocator, json);
         defer parsed.deinit();
         try std.testing.expectEqual(mode, rootfsPropagation(&parsed.value).?);
+    }
+}
+
+test "unknown annotations are accepted and malformed OCI versions fail before launch" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"ociVersion":"1.3.0","root":{"path":"rootfs"},"annotations":{"org.unknown":""}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+
+    for ([_][]const u8{ "invalid", "1.3", "1.03.0", "" }) |version| {
+        parsed.value.ociVersion = version;
+        try std.testing.expectError(error.InvalidOciVersion, validate(&parsed.value));
     }
 }
