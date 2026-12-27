@@ -84,6 +84,7 @@ pub const RuntimeError = error{
     MonitorFailed,
     InvalidContainerState,
     InvalidConfiguration,
+    OomScoreAdjFailed,
     UnsupportedNamespace,
     MountNamespaceNotIsolated,
     PidNamespaceNotIsolated,
@@ -1059,6 +1060,11 @@ fn launchLocked(
                     return reported("cgroup attachment", err, error.CgroupAttachFailed);
             }
 
+            // Use the host procfs while init is paused, independent of OCI mounts.
+            if (config.spec.spec().process) |proc| {
+                if (proc.oomScoreAdj) |score| try setOomScoreAdj(pid, score);
+            }
+
             try releaseChild(release[1]);
             closeFd(&release[1]);
 
@@ -1093,6 +1099,31 @@ fn launchLocked(
             keep = true;
             return pid;
         },
+    }
+}
+
+fn setOomScoreAdj(pid: c_int, score: i32) !void {
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}/oom_score_adj", .{pid});
+    const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
+    if (fd < 0) return errnoReported("open oom_score_adj", std.c._errno().*, error.OomScoreAdjFailed);
+    defer _ = c.close(fd);
+    var buf: [16]u8 = undefined;
+    const value = try std.fmt.bufPrint(&buf, "{d}", .{score});
+
+    while (true) {
+        const n = c.write(fd, value.ptr, value.len);
+
+        if (n < 0) {
+            const err = std.c._errno().*;
+
+            if (err == c.EINTR) continue;
+            return errnoReported("write oom_score_adj", err, error.OomScoreAdjFailed);
+        }
+
+        if (n != value.len) return error.OomScoreAdjFailed;
+        return;
     }
 }
 

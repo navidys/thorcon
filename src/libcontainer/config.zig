@@ -12,6 +12,7 @@ pub const config_spec_file = "config.json";
 pub const ConfigError = error{
     InvalidCapability,
     InvalidRlimit,
+    InvalidOomScoreAdj,
     InvalidBundlePath,
     InvalidOciVersion,
     InvalidRootfsPath,
@@ -370,6 +371,10 @@ fn validate(spec: *const Spec) !void {
     // A process is optional until start. Validate it whenever supplied.
     const proc = spec.process orelse return;
 
+    if (proc.oomScoreAdj) |score| {
+        if (score < -1000 or score > 1000) return error.InvalidOomScoreAdj;
+    }
+
     try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
 
     const args = proc.args orelse
@@ -717,4 +722,22 @@ test "unknown rlimit names are distinguished from JSON syntax errors" {
     try std.testing.expectError(error.SyntaxError, parseSpec(std.testing.allocator,
         \\{"root":{},"process":{"rlimits":[{"type":"RLIMIT_NOFILE","soft":1024,"hard":1024},]}}
     ));
+}
+
+test "OCI OOM score adjustment accepts the Linux range including zero" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = try Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json");
+    defer cfg.parsed.deinit();
+    const spec = &cfg.parsed.value;
+
+    for ([_]i32{ -1000, 0, 500, 1000 }) |score| {
+        spec.process.?.oomScoreAdj = score;
+        try validate(spec);
+    }
+
+    for ([_]i32{ -1001, 1001 }) |score| {
+        spec.process.?.oomScoreAdj = score;
+        try std.testing.expectError(error.InvalidOomScoreAdj, validate(spec));
+    }
 }
