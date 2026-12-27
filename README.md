@@ -4,6 +4,10 @@
 ![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/navidys/thorcon)
 [![awesome](https://awesome.re/mentioned-badge.svg)](https://github.com/zigcc/awesome-zig)
 
+<p align="center">
+  <img src="docs/thorcon-logo.png" width="450">
+</p>
+
 # thorcon
 Thor Container Runtime (**thorcon**) is a Linux container runtime written in Zig.
 The project is inspired from [crun](https://github.com/containers/crun) and [youki](https://github.com/youki-dev/youki)
