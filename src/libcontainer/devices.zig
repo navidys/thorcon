@@ -5,6 +5,27 @@ const bpf = linux.BPF;
 const Insn = bpf.Insn;
 const Rule = @import("ocispec").runtime.LinuxDeviceCgroup;
 
+pub const defaults = [_]Rule{
+    .{ .allow = true, .type = .C, .access = "m" },
+    .{ .allow = true, .type = .B, .access = "m" },
+    .{ .allow = true, .type = .C, .major = 1, .minor = 3, .access = "rwm" }, // null
+    .{ .allow = true, .type = .C, .major = 1, .minor = 5, .access = "rwm" }, // zero
+    .{ .allow = true, .type = .C, .major = 1, .minor = 7, .access = "rwm" }, // full
+    .{ .allow = true, .type = .C, .major = 1, .minor = 8, .access = "rwm" }, // random
+    .{ .allow = true, .type = .C, .major = 1, .minor = 9, .access = "rwm" }, // urandom
+    .{ .allow = true, .type = .C, .major = 5, .minor = 0, .access = "rwm" }, // tty
+    .{ .allow = true, .type = .C, .major = 5, .minor = 1, .access = "rwm" }, // console
+    .{ .allow = true, .type = .C, .major = 5, .minor = 2, .access = "rwm" }, // ptmx
+    .{ .allow = true, .type = .C, .major = 136, .access = "rwm" }, // PTY slaves
+    .{ .allow = true, .type = .C, .major = 10, .minor = 200, .access = "rwm" }, // tun
+};
+
+fn blanketDeny(rule: Rule) bool {
+    return !rule.allow and (rule.type orelse .A) == .A and
+        (rule.major orelse -1) == -1 and (rule.minor orelse -1) == -1 and
+        (permissions(rule) catch return false) == 7;
+}
+
 fn permissions(rule: Rule) !i32 {
     var mask: i32 = 0;
 
@@ -50,7 +71,39 @@ fn compile(buf: []Insn, rules: []const Rule) ![]const Insn {
     buf[6] = Insn.mov(.r0, 0);
     var n: usize = 7;
 
+    // Compute the bits outside the default permissions once per request.
+    // A blanket denial adds only those bits, so it cannot undo a targeted
+    // denial or reopen a device. All other rules retain their OCI order.
     for (rules) |rule| {
+        if (!blanketDeny(rule)) continue;
+        buf[6] = Insn.mov(.r0, 7);
+        n = try emitRules(buf, n, &defaults);
+        buf[n] = Insn.mov(.r6, .r0);
+        buf[n + 1] = Insn.mov(.r0, 0);
+        n += 2;
+        break;
+    }
+
+    n = try emitRules(buf, n, rules);
+    buf[n] = Insn.alu_and(.r0, .r3);
+    buf[n + 1] = Insn.jeq(.r0, 0, 2);
+    buf[n + 2] = Insn.mov(.r0, 0);
+    buf[n + 3] = Insn.exit();
+    buf[n + 4] = Insn.mov(.r0, 1);
+    buf[n + 5] = Insn.exit();
+    return buf[0 .. n + 6];
+}
+
+fn emitRules(buf: []Insn, offset: usize, rules: []const Rule) !usize {
+    var n = offset;
+
+    for (rules) |rule| {
+        if (blanketDeny(rule)) {
+            buf[n] = Insn.alu_or(.r0, .r6);
+            n += 1;
+            continue;
+        }
+
         const start = n;
         const kind: i32 = switch (rule.type orelse .A) {
             .A => 0,
@@ -81,18 +134,12 @@ fn compile(buf: []Insn, rules: []const Rule) ![]const Insn {
         n += 1;
     }
 
-    buf[n] = Insn.alu_and(.r0, .r3);
-    buf[n + 1] = Insn.jeq(.r0, 0, 2);
-    buf[n + 2] = Insn.mov(.r0, 0);
-    buf[n + 3] = Insn.exit();
-    buf[n + 4] = Insn.mov(.r0, 1);
-    buf[n + 5] = Insn.exit();
-    return buf[0 .. n + 6];
+    return n;
 }
 
 // The cgroup holds the attachment after close and releases it on removal.
 pub fn attach(fd: c_int, rules: []const Rule) !void {
-    var buffer: [4096]Insn = undefined;
+    var buffer: [4096 + 4 * defaults.len + 2]Insn = undefined;
     const program = try compile(&buffer, rules);
     const prog_fd = try bpf.prog_load(.cgroup_device, program, null, "GPL", 0, 0);
     defer _ = linux.close(prog_fd);
@@ -124,14 +171,14 @@ test "device rules reject unsupported types, malformed permissions and numbers" 
 }
 
 test "ordered device rules skip mismatched selectors and change only matching bits" {
-    var buf: [64]Insn = undefined;
+    var buf: [128]Insn = undefined;
     const code = try compile(&buf, &.{
         .{ .allow = false },
         .{ .allow = true, .type = .C, .major = 1, .minor = 5, .access = "rw" },
         .{ .allow = false, .type = .U, .major = 1, .minor = -1, .access = "w" },
     });
     const expected = [_]Insn{
-        Insn.alu_or(.r0, 7),
+        Insn.alu_or(.r0, .r6),
         Insn.jne(.r2, 2, 3),
         Insn.jne(.r4, 1, 2),
         Insn.jne(.r5, 5, 1),
@@ -140,5 +187,35 @@ test "ordered device rules skip mismatched selectors and change only matching bi
         Insn.jne(.r4, 1, 1),
         Insn.alu_or(.r0, 4),
     };
-    try std.testing.expectEqualSlices(Insn, &expected, code[7 .. code.len - 6]);
+    try std.testing.expectEqualSlices(Insn, &expected, code[code.len - 6 - expected.len .. code.len - 6]);
+}
+
+test "only a full wildcard denial preserves default devices" {
+    try std.testing.expect(blanketDeny(.{ .allow = false }));
+    try std.testing.expect(blanketDeny(.{ .allow = false, .type = .A, .major = -1, .minor = -1, .access = "mwr" }));
+    try std.testing.expect(!blanketDeny(.{ .allow = true }));
+    try std.testing.expect(!blanketDeny(.{ .allow = false, .type = .C }));
+    try std.testing.expect(!blanketDeny(.{ .allow = false, .major = 1 }));
+    try std.testing.expect(!blanketDeny(.{ .allow = false, .minor = 3 }));
+    try std.testing.expect(!blanketDeny(.{ .allow = false, .access = "rw" }));
+}
+
+test "explicit null denial remains ordered across repeated blanket rules" {
+    var buf: [128]Insn = undefined;
+    const code = try compile(&buf, &.{
+        .{ .allow = false },
+        .{ .allow = false, .type = .C, .major = 1, .minor = 3, .access = "w" },
+        .{ .allow = false },
+    });
+    const expected = [_]Insn{
+        Insn.mov(.r6, .r0),
+        Insn.mov(.r0, 0),
+        Insn.alu_or(.r0, .r6),
+        Insn.jne(.r2, 2, 3),
+        Insn.jne(.r4, 1, 2),
+        Insn.jne(.r5, 3, 1),
+        Insn.alu_or(.r0, 4),
+        Insn.alu_or(.r0, .r6),
+    };
+    try std.testing.expectEqualSlices(Insn, &expected, code[code.len - 6 - expected.len .. code.len - 6]);
 }

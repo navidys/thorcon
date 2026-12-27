@@ -80,6 +80,7 @@ const Kind = enum(u8) {
     start = 4,
     accepted = 5,
     exec_failed = 6,
+    missing_process = 7,
 };
 
 const Packet = struct {
@@ -205,6 +206,7 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
             4 => .start,
             5 => .accepted,
             6 => .exec_failed,
+            7 => .missing_process,
             else => return error.ProtocolError,
         };
         const detail = std.mem.readInt(i32, bytes[1..5], .little);
@@ -296,6 +298,7 @@ pub const StartOutcome = union(enum) {
     // This is consistent with successful exec, but a crash/kill after ACK
     // and before exec can also close it. The runtime must check liveness.
     exec_channel_closed: void,
+    missing_process: void,
     exec_failed: i32, // errno captured immediately after failed execve()
 };
 
@@ -306,6 +309,11 @@ pub const ExecTicket = struct {
 
     pub fn deinit(self: *ExecTicket) void {
         closeFd(&self.fd);
+    }
+
+    pub fn reportMissingProcess(self: *ExecTicket) SyncError!void {
+        defer self.deinit();
+        try sendPacket(self.fd, .{ .kind = .missing_process }, try Deadline.init(peer_timeout_ms));
     }
 
     // Use only on the exec error path, before _exit().
@@ -430,6 +438,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     };
 
     if (result) |packet| {
+        if (packet.kind == .missing_process) return .missing_process;
         if (packet.kind == .exec_failed)
             return .{ .exec_failed = packet.detail };
         return error.StartOutcomeUnknown;
@@ -579,7 +588,7 @@ test "readiness timeout" {
     try std.testing.expectError(error.Timeout, pair.waitReady(5));
 }
 
-fn testStartGate(exec_success: bool) !void {
+fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     // mkdtemp creates a private directory, avoiding global socket collisions.
     var dir = "/tmp/thorcon-sync-XXXXXX".*;
 
@@ -598,7 +607,12 @@ fn testStartGate(exec_success: bool) !void {
     if (pid == 0) {
         var ticket = gate.waitForStart(3000) catch c._exit(1);
 
-        if (exec_success) {
+        if (expected == .missing_process) {
+            ticket.reportMissingProcess() catch c._exit(2);
+            c._exit(0);
+        }
+
+        if (expected == .exec_channel_closed) {
             // No explicit success message. exec closes the inherited ticket.
             var arg0 = "/bin/true".*;
             var argv = [_:null]?[*:0]u8{&arg0};
@@ -622,12 +636,12 @@ fn testStartGate(exec_success: bool) !void {
     }
 
     const result = try start(path, 3000);
+    try std.testing.expectEqual(expected, std.meta.activeTag(result));
     switch (result) {
         .exec_failed => |err| {
-            try std.testing.expect(!exec_success);
             try std.testing.expectEqual(@as(i32, c.ENOENT), err);
         },
-        .exec_channel_closed => try std.testing.expect(exec_success),
+        .exec_channel_closed, .missing_process => {},
     }
     var status: c_int = 0;
 
@@ -640,9 +654,13 @@ fn testStartGate(exec_success: bool) !void {
 }
 
 test "start gate reports explicit exec failure" {
-    try testStartGate(false);
+    try testStartGate(.exec_failed);
 }
 
 test "start gate closes on successful exec" {
-    try testStartGate(true);
+    try testStartGate(.exec_channel_closed);
+}
+
+test "start gate reports a missing OCI process" {
+    try testStartGate(.missing_process);
 }

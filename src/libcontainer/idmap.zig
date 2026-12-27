@@ -21,7 +21,7 @@ pub fn validate(entries: []const Entry, caller: u32) !void {
 
 // An existing namespace can map root to a different UID or a larger
 // range. Always check the ranges before translating process credentials.
-fn validateRanges(entries: []const Entry, caller: ?u32) !void {
+pub fn validateRanges(entries: []const Entry, caller: ?u32) !void {
     if (entries.len == 0 or entries.len > max_entries) return error.UnsupportedIdMapping;
     var root = false;
 

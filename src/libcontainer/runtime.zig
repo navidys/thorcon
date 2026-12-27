@@ -26,6 +26,7 @@ const c = @cImport({
     @cInclude("errno.h");
     @cInclude("fcntl.h");
     @cInclude("signal.h");
+    @cInclude("poll.h");
     @cInclude("sys/socket.h");
     @cInclude("sys/stat.h");
     @cInclude("sys/file.h");
@@ -36,6 +37,8 @@ const c = @cImport({
 });
 
 pub const RuntimeConfig = struct {
+    // Host path relative to the caller, independent of the OCI bundle.
+    pid_file: ?[]const u8 = null,
     no_pivot: bool = false,
     // run only. Detached runs retain state for explicit deletion.
     detach: bool = false,
@@ -87,6 +90,7 @@ pub const RuntimeError = error{
     HostNamespaceChanged,
     ConsoleSocketRequired,
     LogSetupFailed,
+    PidFileFailed,
     ContainerInitializationFailed,
     ContainerExecutionFailed,
     CleanupFailed,
@@ -297,8 +301,10 @@ pub fn killAt(
 
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
-    const rec = &parsed.value;
+    try signalLocked(&dir, &parsed.value, signal_number, false);
+}
 
+fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, wait: bool) !void {
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
@@ -343,6 +349,16 @@ pub fn killAt(
         if (err == c.ESRCH) return error.ProcessNotFound;
         return errnoReported("pidfd_send_signal", err, error.SignalFailed);
     }
+
+    if (wait) {
+        // Detached init is not our child. Wait on the same verified pidfd.
+        var event = c.struct_pollfd{ .fd = pidfd, .events = c.POLLIN };
+        const result = c.poll(&event, 1, 5000);
+
+        if (result < 0) return errnoReported("poll pidfd", std.c._errno().*, error.SignalFailed);
+        if (result == 0) return error.ContainerStopTimeout;
+        if (event.revents & (c.POLLIN | c.POLLHUP) == 0) return error.SignalFailed;
+    }
 }
 
 // Deliberately stopped-only: do not kill live containers implicitly.
@@ -355,10 +371,30 @@ pub fn deleteAt(
     state_root: []const u8,
     container_id: []const u8,
 ) !void {
+    return deleteWithForce(allocator, state_root, container_id, false);
+}
+
+pub fn deleteWithForce(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    force: bool,
+) !void {
     var dir = try state.StateDir.open(allocator, state_root, container_id);
     defer dir.deinit();
     var parsed = try dir.loadFresh();
     defer parsed.deinit();
+
+    // Keep the state lock across signal, exit confirmation and removal.
+    if (force and parsed.value.status != .stopped) {
+        signalLocked(&dir, &parsed.value, c.SIGKILL, true) catch |err| switch (err) {
+            error.ProcessNotFound => {},
+            else => return err,
+        };
+
+        if (try parsed.value.refresh()) try dir.save(&parsed.value);
+    }
+
     try deleteLocked(allocator, &dir, &parsed.value);
 }
 
@@ -537,13 +573,39 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     const launch = try validateConfig(config, mode);
 
     if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
-    if (launch.ns.new_user and c.geteuid() == 0) return error.RootlessRequiresUnprivilegedUser;
     return launch;
 }
 
+fn isVirtualMount(kind: []const u8, destination: []const u8) bool {
+    const virtual = [_][2][]const u8{
+        .{ "proc", "/proc" },
+        .{ "sysfs", "/sys" },
+        .{ "tmpfs", "/dev" },
+        .{ "devpts", "/dev/pts" },
+        .{ "tmpfs", "/dev/shm" },
+        .{ "mqueue", "/dev/mqueue" },
+        .{ "cgroup", "/sys/fs/cgroup" },
+        .{ "cgroup2", "/sys/fs/cgroup" },
+    };
+
+    for (virtual) |entry| {
+        if (std.mem.eql(u8, kind, entry[0]) and std.mem.eql(u8, destination, entry[1])) return true;
+    }
+    return false;
+}
+
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
+    return validateConfigFor(config, mode, c.geteuid() != 0);
+}
+
+fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
+
+    if (config.pid_file) |path| {
+        if (path.len == 0) return error.InvalidConfiguration;
+        try runconfig.validateString(path);
+    }
 
     if (config.cgroup_parent.len == 0 or config.cgroup_parent[0] != '/' or
         std.mem.indexOfScalar(u8, config.cgroup_parent, 0) != null)
@@ -561,6 +623,9 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         return error.InvalidConfiguration;
 
     const oci = config.spec.spec();
+
+    if (mode != .create and oci.process == null) return error.MissingProcess;
+
     var ns = namespace.NamespaceConfig{
         .new_uts = false,
         .new_ipc = false,
@@ -598,14 +663,31 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
     }
 
-    if (!seen.contains(.Mount) or !seen.contains(.Pid) or !seen.contains(.Ipc))
-        return error.UnsupportedNamespace;
+    // Inherited and joined mount namespaces share a mount table. Only a
+    // process-local chroot is safe here. Never mount over host paths.
+    if (!ns.new_mount) {
+        if (runconfig.rootfsPropagation(oci) != null or runconfig.maskedPaths(oci).len != 0 or
+            runconfig.readonlyPaths(oci).len != 0 or (!seen.contains(.Mount) and config.spec.terminal()))
+            return error.MountNamespaceRequired;
+
+        if (oci.mounts) |mounts| {
+            for (mounts) |mount| {
+                const kind = mount.type orelse return error.MountNamespaceRequired;
+
+                if (!isVirtualMount(kind, mount.destination)) return error.MountNamespaceRequired;
+            }
+
+            if (mounts.len != 0)
+                std.log.warn("shared mount namespace, skipping standard virtual mounts", .{});
+        }
+    }
 
     if (ns.new_uts) {
         ns.hostname = config.spec.hostname() orelse "thorcon";
         ns.domainname = config.spec.domainname();
     } else if (config.spec.hostname() != null or config.spec.domainname() != null) {
-        return error.UnsupportedNamespace;
+        if (ns.join.get(.Uts) == null) return error.UnsupportedNamespace;
+        std.log.warn("preserving hostname and domain name of joined UTS namespace", .{});
     }
 
     // Detached terminal mode needs an independent receiver to retain
@@ -621,18 +703,18 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     if (config.console_size != null and config.console_socket == null)
         return error.InvalidConfiguration;
 
-    const rootless = ns.new_user or (ns.join.get(.User) != null and c.geteuid() != 0);
+    const rootless = unprivileged and (ns.new_user or ns.join.get(.User) != null);
     const manager = try config.cgroup_manager.select(rootless);
 
     if (oci.linux) |linux| {
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
-                try idmap.validate(entries, c.geteuid());
+                try idmap.validateRanges(entries, if (rootless) c.geteuid() else null);
                 ns.uid_map = entries;
             }
 
             if (linux.gidMappings) |entries| {
-                try idmap.validate(entries, c.getegid());
+                try idmap.validateRanges(entries, if (rootless) c.getegid() else null);
                 ns.gid_map = entries;
             }
 
@@ -642,7 +724,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
                 return error.UnsupportedRootlessCredentials;
 
             for (creds.additional_gids) |gid| {
-                if (ns.gid_map.len <= 1 or !idmap.contains(ns.gid_map, gid))
+                if ((rootless and ns.gid_map.len <= 1) or !idmap.contains(ns.gid_map, gid))
                     return error.UnsupportedRootlessCredentials;
             }
         } else if (linux.uidMappings != null or linux.gidMappings != null) {
@@ -695,7 +777,7 @@ fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
         .ns = ns,
         .manager = manager,
         .limits = try config.spec.cgroupLimits(),
-        .capabilities = try @import("capabilities.zig").Sets.fromSpec(oci.process.?.capabilities),
+        .capabilities = try @import("capabilities.zig").Sets.fromSpec(if (oci.process) |proc| proc.capabilities else null),
     };
 }
 
@@ -709,13 +791,16 @@ fn launchLocked(
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
     rec.capabilities = launch.capabilities;
-    rec.rlimits = config.spec.spec().process.?.rlimits orelse &.{};
+
+    if (config.spec.spec().process) |proc| rec.rlimits = proc.rlimits orelse &.{};
+
     const manager = launch.manager;
     const ns_config = launch.ns;
     const joined_user = ns_config.join.get(.User) != null;
     const rootless = c.geteuid() != 0;
-    rec.joined_pid = ns_config.join.get(.Pid) != null;
+    rec.joined_pid = !ns_config.new_pid;
     rec.joined_user = joined_user;
+    rec.new_user = ns_config.new_user;
     const limits = launch.limits;
     rec.cgroup_manager = manager;
 
@@ -858,7 +943,13 @@ fn launchLocked(
                 if (c.getsid(0) != c.getpid() and c.setsid() < 0)
                     childError(&ready, "setsid", 102);
 
-                if (c.dup2(null_fd, 0) < 0 or c.dup2(log_fd, 1) < 0 or
+                // Keep explicit file redirection for create callers that
+                // collect workload output after the start command returns.
+                var stdout_stat: c.struct_stat = undefined;
+                const redirected = mode == .create and c.fstat(1, &stdout_stat) == 0 and
+                    stdout_stat.st_mode & c.S_IFMT == c.S_IFREG;
+
+                if (c.dup2(null_fd, 0) < 0 or (!redirected and c.dup2(log_fd, 1) < 0) or
                     c.dup2(log_fd, 2) < 0)
                     childError(&ready, "redirect stdio", 103);
                 closeFd(&null_fd);
@@ -868,27 +959,40 @@ fn launchLocked(
             if (expected_root) |root| {
                 const actual = namespaceIdentity("/") catch childError(&ready, "joined root", 105);
 
-                if (!sameNamespace(root, actual)) childError(&ready, "joined root does not match OCI root", 105);
+                if (!sameNamespace(root, actual)) {
+                    // A joined namespace may still expose the bundle under its original path.
+                    if (c.chroot(config.spec.rootfs_path) != 0 or c.chdir("/") != 0)
+                        childError(&ready, "select joined root", 105);
+
+                    const selected = namespaceIdentity("/") catch childError(&ready, "verify joined root", 105);
+
+                    if (!sameNamespace(root, selected)) childError(&ready, "joined root does not match OCI root", 105);
+                }
             }
 
             const init_config = init.InitConfig{
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
+                .propagation = runconfig.rootfsPropagation(config.spec.spec()) orelse .Private,
+                .masked_paths = runconfig.maskedPaths(config.spec.spec()),
+                .readonly_paths = runconfig.readonlyPaths(config.spec.spec()),
                 .readonly = config.spec.readonlyRootfs(),
-                .process = .{
+                .process = if (config.spec.spec().process != null) .{
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
                     .envp = config.spec.envp,
                     .cwd = config.spec.cwd,
-                },
+                } else null,
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
                 .capabilities = launch.capabilities,
                 .no_new_privileges = config.spec.noNewPrivileges(),
                 .rootless = rootless or joined_user,
+                .new_user = ns_config.new_user,
                 .groups_locked = child.groups_locked,
                 .shared_mount = shared_mount,
+                .inherit_mount = !ns_config.new_mount and !shared_mount,
                 .host_pts = host_pts,
                 .console = if (console) |*con| con else null,
             };
@@ -913,7 +1017,11 @@ fn launchLocked(
 
             std.log.debug("Start command received", .{});
 
-            process.execAfterStart(init_config.process, &ticket);
+            const payload = init_config.process orelse {
+                ticket.reportMissingProcess() catch c._exit(125);
+                c._exit(125);
+            };
+            process.execAfterStart(payload, &ticket);
         },
         .parent => |pid| {
             // createPaused already closed the parent's read endpoint.
@@ -929,7 +1037,7 @@ fn launchLocked(
             closeFd(&null_fd);
             closeFd(&log_fd);
 
-            try verifyIsolation(pid, host_mount);
+            try verifyIsolation(pid, host_mount, ns_config);
 
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
@@ -978,12 +1086,46 @@ fn launchLocked(
             try ready.commit(config.create_timeout_ms);
             ready.deinit();
 
+            const pid_path = if (config.pid_file) |path| try allocator.dupeZ(u8, path) else null;
+            defer if (pid_path) |path| allocator.free(path);
+
+            if (pid_path) |path| try writePidFile(allocator, path, pid);
+            errdefer if (pid_path) |path| {
+                _ = c.unlink(path.ptr);
+            };
+
             if (mode != .create)
                 try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
             keep = true;
             return pid;
         },
+    }
+}
+
+// Publish only a complete decimal PID. Linking a temporary file in the
+// same directory avoids overwriting an existing file or following a symlink.
+fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
+    const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
+    defer allocator.free(tmp);
+    const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);
+
+    if (fd < 0) return errnoReported("create PID file", std.c._errno().*, error.PidFileFailed);
+    defer _ = c.unlink(tmp.ptr);
+    defer _ = c.close(fd);
+
+    var buf: [16]u8 = undefined;
+    const digits = try std.fmt.bufPrint(&buf, "{d}", .{pid});
+    const written = c.write(fd, digits.ptr, digits.len);
+
+    if (written < 0) return errnoReported("write PID file", std.c._errno().*, error.PidFileFailed);
+    if (written != digits.len) return error.PidFileFailed;
+
+    if (c.link(tmp.ptr, path.ptr) != 0) {
+        const err = std.c._errno().*;
+
+        if (err == c.EEXIST) return error.PidFileAlreadyExists;
+        return errnoReported("publish PID file", err, error.PidFileFailed);
     }
 }
 
@@ -1028,6 +1170,10 @@ fn startLocked(
             try dir.save(rec);
             try sync.removeSocket(path);
             try unlinkKnown(dir.fd, pending_name);
+        },
+        .missing_process => {
+            try sync.removeSocket(path);
+            return error.MissingProcess;
         },
         .exec_failed => |err| {
             std.log.err("execve failed: errno={d}", .{err});
@@ -1228,7 +1374,7 @@ fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
     return a.device == b.device and a.inode == b.inode;
 }
 
-fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
+fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.NamespaceConfig) !void {
     if (pid <= 0) return error.NamespaceCreationFailed;
     const current = try namespaceIdentity("/proc/self/ns/mnt");
 
@@ -1238,13 +1384,17 @@ fn verifyIsolation(pid: c_int, original_mount: NsIdentity) !void {
     var buffer: [128]u8 = undefined;
     const child_mount = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/mnt", .{pid});
 
-    if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)))
+    const inherit_mount = !ns.new_mount and ns.join.get(.Mount) == null;
+
+    if (sameNamespace(current, try namespaceIdentity(child_mount.ptr)) != inherit_mount)
         return error.MountNamespaceNotIsolated;
 
     const host_pid = try namespaceIdentity("/proc/self/ns/pid");
     const child_pid = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/pid", .{pid});
 
-    if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)))
+    const inherit_pid = !ns.new_pid and ns.join.get(.Pid) == null;
+
+    if (sameNamespace(host_pid, try namespaceIdentity(child_pid.ptr)) != inherit_pid)
         return error.PidNamespaceNotIsolated;
 }
 
@@ -1260,8 +1410,10 @@ fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) Runtim
 
 test "isolation check rejects a process in the runtime mount namespace" {
     const host = try namespaceIdentity("/proc/self/ns/mnt");
-    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host));
-    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host));
+    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{}));
+    try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host, .{}));
+    try std.testing.expectError(error.PidNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{ .new_mount = false }));
+    try verifyIsolation(c.getpid(), host, .{ .new_mount = false, .new_pid = false });
 }
 
 test "runtime validation requires isolation, timeouts and a detached console" {
@@ -1281,7 +1433,14 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     try std.testing.expectError(error.InvalidConfiguration, validateConfig(cfg, .foreground));
     cfg.start_timeout_ms = 1000;
     cfg.spec.parsed.value.linux.?.namespaces = null;
-    try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.MountNamespaceRequired, validateConfig(cfg, .foreground));
+    cfg.spec.parsed.value.process.?.terminal = false;
+    cfg.console_socket = null;
+    cfg.spec.parsed.value.mounts = null;
+    const inherited = (try validateConfig(cfg, .create)).ns;
+    try std.testing.expect(!inherited.new_pid and !inherited.new_mount and !inherited.new_ipc);
+    cfg.spec.parsed.value.hostname = "forbidden";
+    try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .create));
 }
 
 test "rootful managers share resource validation and respect scope ownership" {
@@ -1371,6 +1530,31 @@ test "invalid state roots and signals fail before lookup" {
         try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
 }
 
+test "privileged user namespaces accept shifted UID and GID ranges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = RuntimeConfig{
+        .container_id = "mapped",
+        .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
+    };
+    const linux = &cfg.spec.parsed.value.linux.?;
+    var namespaces = [_]ocispec.runtime.LinuxNamespace{
+        .{ .type = .User }, .{ .type = .Pid }, .{ .type = .Mount }, .{ .type = .Ipc }, .{ .type = .Uts },
+    };
+    linux.namespaces = &namespaces;
+    var uid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 2000 }};
+    var gid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 3000 }};
+    linux.uidMappings = &uid;
+    linux.gidMappings = &gid;
+    const launch = try validateConfigFor(cfg, .foreground, false);
+    try std.testing.expectEqual(cgroup.Manager.cgroupfs, launch.manager);
+    try std.testing.expectEqual(2000, launch.ns.uid_map[0].size);
+    try std.testing.expectEqual(3000, launch.ns.gid_map[0].size);
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
+    uid[0].size = 0;
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, false));
+}
+
 test "rootless spec maps only the caller and rejects unsupported requests" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1386,42 +1570,42 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
         .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
     };
     defer cfg.spec.parsed.deinit();
-    const ns = (try validateConfig(cfg, .foreground)).ns;
+    const ns = (try validateConfigFor(cfg, .foreground, true)).ns;
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
     try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
     try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
     linux.uidMappings.?[0].size = 2;
-    try std.testing.expectError(error.UnsupportedIdMapping, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, true));
     linux.uidMappings.?[0].size = 1;
     linux.cgroupsPath = "/other";
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
     linux.resources = .{ .devices = &devices };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources = .{
         .cpu = .{ .quota = 50000, .period = 100000 },
         .memory = .{ .limit = 67108864 },
         .pids = .{ .limit = 32 },
     };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     cfg.cgroup_manager = .none;
-    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, true));
     cfg.cgroup_manager = .systemd;
     linux.resources.?.cpu = .{ .shares = 100, .burst = 0, .idle = 1, .cpus = "0", .mems = "0" };
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources.?.cpu.?.realtimeRuntime = 100;
-    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedCpuLimit, validateConfigFor(cfg, .foreground, true));
     linux.resources.?.cpu = null;
     linux.resources.?.memory.?.reservation = 4096;
     linux.resources.?.memory.?.swap = 67108864;
-    _ = try validateConfig(cfg, .foreground);
+    _ = try validateConfigFor(cfg, .foreground, true);
     linux.resources.?.memory.?.swappiness = 100;
-    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedMemoryLimit, validateConfigFor(cfg, .foreground, true));
     linux.resources = null;
     cfg.spec.parsed.value.process.?.user.uid = 1;
-    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfig(cfg, .foreground));
+    try std.testing.expectError(error.UnsupportedRootlessCredentials, validateConfigFor(cfg, .foreground, true));
 }
 
 test "OCI time isolation is opt-in and offsets require a new time namespace" {
@@ -1467,7 +1651,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     try std.testing.expectError(error.DuplicateTimeNamespace, validateConfig(cfg, .foreground));
 }
 
-test "network namespace paths replace creation and duplicate entries are rejected" {
+test "namespace paths replace creation and duplicate entries are rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1487,6 +1671,63 @@ test "network namespace paths replace creation and duplicate entries are rejecte
     const ns = (try validateConfig(cfg, .foreground)).ns;
     try std.testing.expect(!ns.new_network);
     try std.testing.expectEqualStrings("/run/netns/demo", ns.join.get(.Network).?);
+    entries[1].path = "/proc/123/ns/mnt";
+    entries[3].path = "/proc/123/ns/uts";
+    cfg.spec.parsed.value.hostname = "ignored";
+    const joined = (try validateConfig(cfg, .foreground)).ns;
+    try std.testing.expect(!joined.new_mount and !joined.new_uts);
+    try std.testing.expectEqualStrings(entries[1].path.?, joined.join.get(.Mount).?);
+    try std.testing.expectEqualStrings(entries[3].path.?, joined.join.get(.Uts).?);
     linux.namespaces = &entries;
     try std.testing.expectError(error.DuplicateNamespace, validateConfig(cfg, .foreground));
+}
+
+test "only forced deletion terminates a created init and removes its state" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    const root = try std.fs.path.join(a, &.{ path[0..len], "state" });
+    defer a.free(root);
+
+    const pid = c.fork();
+
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.pause();
+        c._exit(1);
+    }
+    defer _ = cancelChild(pid);
+
+    {
+        var dir = try state.StateDir.reserve(a, root, "demo");
+        defer dir.deinit();
+        var rec = try state.Record.init("demo", "/bundle");
+        try rec.markCreated(pid);
+        try dir.save(&rec);
+    }
+
+    try std.testing.expectError(error.InvalidContainerState, delete(a, root, "demo"));
+    try deleteWithForce(a, root, "demo", true);
+    try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "demo"));
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, c.waitpid(pid, &status, c.WNOHANG));
+    try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
+}
+
+test "PID file contains only decimal digits and preserves an existing file" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/init.pid", .{path[0..len]}, 0);
+    defer a.free(file);
+
+    try writePidFile(a, file, 12345);
+    try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
+    const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
+    defer a.free(contents);
+    try std.testing.expectEqualStrings("12345", contents);
 }

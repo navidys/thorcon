@@ -62,6 +62,7 @@ pub const Record = struct {
     capabilities: @import("capabilities.zig").Sets = .{},
     joined_pid: bool = false,
     joined_user: bool = false,
+    new_user: bool = false,
     cgroup_path: ?[]const u8 = null,
     cgroup_manager: ?@import("cgroup.zig").Manager = null,
     // Preserve create-time limits for exec, including custom config paths.

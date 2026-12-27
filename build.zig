@@ -78,6 +78,14 @@ pub fn build(b: *std.Build) void {
     }) });
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
+    // Zig 0.16 cannot translate glibc's fortified fcntl inline wrappers.
+    // Import the libc declarations directly for the Zig bindings.
+    if (optimize == .ReleaseSafe) {
+        for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module }) |mod| {
+            mod.addCMacro("_FORTIFY_SOURCE", "0");
+        }
+    }
+
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
 
     const exe_unit_tests = b.addTest(.{ .root_module = exe.root_module });

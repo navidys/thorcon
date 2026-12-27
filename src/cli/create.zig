@@ -9,6 +9,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const params = comptime clap.parseParamsComptime(
         \\-b, --bundle <str>  path to the root of the bundle dir
         \\  --no-pivot        do not use pivot_root
+        \\  --pid-file <str>  where to write the PID of the container
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
         \\-f, --config <str>  override the config file name
@@ -54,6 +55,7 @@ pub fn loadConfig(init: std.process.Init, main_args: anytype, res: anytype) !lib
         .cgroup_manager = std.meta.stringToEnum(libcontainer.cgroup.Manager, res.args.@"cgroup-manager" orelse "auto") orelse
             return error.InvalidCgroupManager,
         .spec = try libcontainer.config.Config.load(arena, bundle, res.args.config),
+        .pid_file = res.args.@"pid-file",
         .no_pivot = res.args.@"no-pivot" != 0,
         .state_root = main_args.args.root orelse libcontainer.state.default_root,
         .console_socket = res.args.@"console-socket",
@@ -69,6 +71,7 @@ fn usage(io: std.Io) !void {
         \\  -f, --config=PATH            override the config file name
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\      --no-pivot               do not use pivot_root
+        \\      --pid-file=FILE          where to write the PID of the container
         \\  -h, --help                   display help and exit
         \\
     );

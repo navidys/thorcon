@@ -276,15 +276,15 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
     const unprivileged = c.geteuid() != 0;
-    t.mapped_user = unprivileged or rec.joined_user;
+    t.mapped_user = unprivileged or rec.joined_user or rec.new_user;
     const same_user = try sameNamespace(t.procfd, "ns/user", "/proc/self/ns/user");
 
     if (t.mapped_user == same_user) return error.UnsupportedUserNamespace;
 
     if (t.mapped_user) {
         if (unprivileged and rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
-        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), if (rec.joined_user) null else c.geteuid());
-        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), if (rec.joined_user) null else c.getegid());
+        t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), if (rec.joined_user or !unprivileged) null else c.geteuid());
+        t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), if (rec.joined_user or !unprivileged) null else c.getegid());
         const groups = try readProc(a, t.procfd, "setgroups");
         t.groups_locked = std.mem.eql(u8, std.mem.trim(u8, groups, "\n"), "deny");
         t.ns_flags |= c.CLONE_NEWUSER;

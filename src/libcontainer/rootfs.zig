@@ -4,6 +4,7 @@ const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("unistd.h");
     @cInclude("fcntl.h");
+    @cInclude("linux/openat2.h");
     @cInclude("sys/syscall.h");
     @cInclude("sys/mount.h");
     @cInclude("sys/stat.h");
@@ -37,6 +38,7 @@ pub const MountConfig = struct {
     flags: c_ulong = 0,
     data: ?[*:0]const u8 = null,
     recursive: bool = false,
+    propagation: c_ulong = 0,
     tree: c_int = -1,
     default_devpts: bool = false,
 };
@@ -93,16 +95,33 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     if (!validString(source) or !validString(kind)) return error.InvalidMount;
     var result = MountConfig{ .target = (try a.dupeZ(u8, m.destination)).ptr };
     var bind = eq(kind, "bind");
+
+    for (m.options orelse &.{}) |opt| {
+        if (eq(opt, "bind") or eq(opt, "rbind")) bind = true;
+    }
     var private_pts = false;
     var data: std.ArrayList(u8) = .empty;
     options: for (m.options orelse &.{}) |opt| {
         if (!validString(opt) or std.mem.indexOfScalar(u8, opt, ',') != null) return error.InvalidMountOption;
         if (eq(opt, "defaults")) continue;
         if (eq(opt, "bind") or eq(opt, "rbind")) {
-            bind = true;
             result.recursive = eq(opt, "rbind");
             continue;
         }
+
+        const recursive = opt[0] == 'r';
+        const mode = if (recursive) opt[1..] else opt;
+
+        inline for (.{ "private", "shared", "slave", "unbindable" }, .{ c.MS_PRIVATE, c.MS_SHARED, c.MS_SLAVE, c.MS_UNBINDABLE }) |name, flag| {
+            if (eq(mode, name)) {
+                result.propagation = flag;
+                if (recursive) result.propagation |= c.MS_REC;
+                continue :options;
+            }
+        }
+
+        // A bind reuses its source filesystem, so tmpfs creation options have no effect.
+        if (bind and (std.mem.startsWith(u8, opt, "mode=") or std.mem.startsWith(u8, opt, "size="))) continue;
 
         for (flags) |flag| {
             if (eq(opt, flag.set)) {
@@ -131,7 +150,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     }
 
     if (bind) {
-        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY) != 0)
+        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY | c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME | c.MS_NODIRATIME) != 0)
             return error.UnsupportedBindMount;
         result.source = if (source[0] == '/') (try a.dupeZ(u8, source)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
@@ -201,14 +220,26 @@ pub fn cloneBind(m: *MountConfig) !void {
         // Linux MS_{RDONLY,NOSUID,NODEV,NOEXEC} share their low four
         // bits with MOUNT_ATTR_*. Preserve inherited restrictions.
         const scope: c_uint = if (m.recursive) c.AT_RECURSIVE else 0;
-        try setAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, m.flags);
+        var attr = std.mem.zeroes(c.struct_mount_attr);
+        attr.attr_set = m.flags & (restricted | c.MS_RDONLY);
+
+        if (m.flags & (c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME) != 0)
+            attr.attr_clr = c.MOUNT_ATTR__ATIME;
+
+        if (m.flags & c.MS_STRICTATIME != 0) attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
+        if (m.flags & c.MS_NOATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NOATIME;
+        if (m.flags & c.MS_NODIRATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NODIRATIME;
+        try applyAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, attr);
     }
 }
 
 fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
     var attr = std.mem.zeroes(c.struct_mount_attr);
     attr.attr_set = mask;
+    try applyAttributes(fd, path, opts, attr);
+}
 
+fn applyAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, attr: c.struct_mount_attr) !void {
     if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
         logErrno("mount_setattr", path);
         return error.MountFailed;
@@ -249,14 +280,44 @@ fn applyMount(m: MountConfig) !void {
         }
     } else try makeDirectory(m.target, 0o755);
 
-    if (m.tree < 0) return mountFilesystem(m);
-    if (c.syscall(c.SYS_move_mount, m.tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
+    if (m.tree < 0) try mountFilesystem(m) else try attachBind(m);
+
+    if (m.propagation != 0) try mountFilesystem(.{ .target = m.target, .flags = m.propagation });
+}
+
+fn attachBind(m: MountConfig) !void {
+    // Allocate the final mount in OCI order. The pinned tree was cloned
+    // before pivot_root and already carries the requested restrictions.
+    var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH;
+
+    if (m.recursive) opts |= c.AT_RECURSIVE;
+    const fd = c.syscall(c.SYS_open_tree, m.tree, @as([*:0]const u8, ""), opts);
+
+    if (fd < 0) return error.BindSourceFailed;
+    const tree: c_int = @intCast(fd);
+    defer _ = c.close(tree);
+
+    if (c.syscall(c.SYS_move_mount, tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
         logErrno("move_mount", m.target);
         return error.MountFailed;
     }
 }
 
+pub const Propagation = @import("ocispec").runtime.LinuxRootfsPropagationType;
+
+fn propagationFlag(mode: Propagation) c_ulong {
+    return switch (mode) {
+        .Private => c.MS_PRIVATE,
+        .Slave => c.MS_SLAVE,
+        .Shared => c.MS_SHARED,
+        .Unbindable => c.MS_UNBINDABLE,
+    };
+}
+
 pub const SetupOptions = struct {
+    propagation: Propagation = .Private,
+    masked_paths: []const []const u8 = &.{},
+    readonly_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool,
     no_pivot: bool = false,
@@ -278,10 +339,12 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         .{rootfs_path},
     );
 
-    // 1. Prevent mount propagation to the host.
+    // Block outward propagation before changing any mounts. A slave must
+    // retain its upstream relationship, which MS_PRIVATE would sever.
+    const initial: Propagation = if (options.propagation == .Slave) .Slave else .Private;
     try mountFilesystem(.{
         .target = "/",
-        .flags = c.MS_REC | c.MS_PRIVATE,
+        .flags = @as(c_ulong, c.MS_REC) | propagationFlag(initial),
     });
 
     defer for (mounts) |*m| {
@@ -312,6 +375,30 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         }
     };
 
+    // The old mount tree cannot be cloned once detached. Prepare one
+    // detached null mount per possible file target while it is reachable.
+    const masks = try std.heap.page_allocator.alloc(c_int, options.masked_paths.len);
+    defer std.heap.page_allocator.free(masks);
+    @memset(masks, -1);
+    defer for (masks) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+
+    if (masks.len != 0) {
+        const null_fd = try openNullDevice();
+        defer _ = c.close(null_fd);
+
+        for (masks) |*mask| {
+            const clone = c.syscall(c.SYS_open_tree, null_fd, @as([*:0]const u8, ""), @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH));
+
+            if (clone < 0) {
+                logErrno("open_tree", "/dev/null");
+                return error.BindSourceFailed;
+            }
+            mask.* = @intCast(clone);
+        }
+    }
+
     // 2. Make rootfs a mount point.
     try mountFilesystem(.{
         .source = rootfs_path,
@@ -322,6 +409,16 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // 3. Enter the new root filesystem.
     try changeDirectory(rootfs_path);
 
+    // A mapped root may have no write access to the supplied rootfs.
+    // Stack the old mount on the new root and retain it until proc/sys setup.
+    const old_root = if (rootless and !options.no_pivot)
+        c.open("/", c.O_DIRECTORY | c.O_PATH | c.O_CLOEXEC)
+    else
+        -1;
+    defer if (old_root >= 0) {
+        _ = c.close(old_root);
+    };
+
     if (options.no_pivot) {
         // Move the private bind mount over / before changing the process
         // root. Both "." and the new root refer to the same mount.
@@ -331,6 +428,8 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
             logErrno("chroot", rootfs_path);
             return error.ChrootFailed;
         }
+    } else if (rootless) {
+        if (old_root < 0 or pivot_root(".", ".") != 0) return error.PivotRootFailed;
     } else {
         try makeDirectory(".oldroot", 0o700);
 
@@ -349,7 +448,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
         if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
-            try setupMtab();
+            if (!rootless or c.access("/etc", c.W_OK) == 0) try setupMtab();
             break;
         }
     }
@@ -365,9 +464,103 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         }
     }
 
-    if (!options.no_pivot and rootless) try detachOldRoot();
+    if (old_root >= 0) {
+        if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)
+            return error.UnmountFailed;
+        try changeDirectory("/");
+    }
+
+    for (options.masked_paths, masks) |path, mask| try protectPath(path, .{ .mask = mask });
+
+    for (options.readonly_paths) |path| try protectPath(path, .readonly);
+
     if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
+
+    // Apply only to the final root, after pivot_root or MS_MOVE. A shared
+    // root now forms a peer group independent of the host.
+    try mountFilesystem(.{ .target = "/", .flags = propagationFlag(options.propagation) });
     std.log.debug("container rootfs ready", .{});
+}
+
+fn openNullDevice() !c_int {
+    const fd = c.open("/dev/null", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
+
+    if (fd < 0) return error.InvalidNullDevice;
+    errdefer _ = c.close(fd);
+    var info: c.struct_stat = undefined;
+
+    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
+        info.st_rdev != c.gnu_dev_makedev(1, 3)) return error.InvalidNullDevice;
+    return fd;
+}
+
+fn emptyDirectoryMount() !c_int {
+    const fs = c.syscall(c.SYS_fsopen, @as([*:0]const u8, "tmpfs"), @as(c_uint, c.FSOPEN_CLOEXEC));
+
+    if (fs < 0) return error.MountFailed;
+    defer _ = c.close(@intCast(fs));
+
+    if (c.syscall(c.SYS_fsconfig, fs, @as(c_uint, c.FSCONFIG_CMD_CREATE), @as(usize, 0), @as(usize, 0), @as(c_int, 0)) != 0)
+        return error.MountFailed;
+    const tree = c.syscall(c.SYS_fsmount, fs, @as(c_uint, c.FSMOUNT_CLOEXEC), @as(c_uint, restricted | c.MS_RDONLY));
+
+    if (tree < 0) return error.MountFailed;
+    return @intCast(tree);
+}
+
+const PathProtection = union(enum) { mask: c_int, readonly };
+
+fn readonlyMount(fd: c_int, directory: bool) !c_int {
+    // Restrict a detached clone, including nested mounts, before attaching
+    // it. Never change the attributes of the containing filesystem.
+    const scope: c_uint = if (directory) c.AT_RECURSIVE else 0;
+    const opts = @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH) | scope;
+    const clone = c.syscall(c.SYS_open_tree, fd, @as([*:0]const u8, ""), opts);
+
+    if (clone < 0) return error.BindSourceFailed;
+    const tree: c_int = @intCast(clone);
+    errdefer _ = c.close(tree);
+    try setAttributes(tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, c.MOUNT_ATTR_RDONLY);
+    return tree;
+}
+
+fn protectPath(path: []const u8, protection: PathProtection) !void {
+    try validateTarget(path);
+    var buf: [4096]u8 = undefined;
+    const target = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+    // Resolve inside the final container root, then mount on the pinned
+    // inode. Never follow a procfs magic link or reopen a renamed target.
+    const how = c.struct_open_how{
+        .flags = c.O_PATH | c.O_CLOEXEC,
+        .resolve = c.RESOLVE_IN_ROOT | c.RESOLVE_NO_MAGICLINKS,
+    };
+    const fd = c.syscall(c.SYS_openat2, @as(c_int, c.AT_FDCWD), target.ptr, &how, @as(usize, @sizeOf(c.struct_open_how)));
+
+    if (fd < 0) {
+        // A masked ancestor can already have hidden this entry.
+        if (std.c._errno().* == c.ENOENT) return;
+        logErrno("open protected path", target.ptr);
+        return error.InvalidMountPoint;
+    }
+    defer _ = c.close(@intCast(fd));
+    var info: c.struct_stat = undefined;
+
+    if (c.fstat(@intCast(fd), &info) != 0) return error.InvalidMountPoint;
+    const empty: [*:0]const u8 = "";
+    const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
+    const tree = switch (protection) {
+        .mask => |null_fd| if (directory) try emptyDirectoryMount() else null_fd,
+        .readonly => try readonlyMount(@intCast(fd), directory),
+    };
+    defer if (directory or protection == .readonly) {
+        _ = c.close(tree);
+    };
+    const flags_mask = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
+
+    if (c.syscall(c.SYS_move_mount, tree, empty, fd, empty, @as(c_uint, flags_mask)) != 0) {
+        logErrno("protect path", target.ptr);
+        return error.MountFailed;
+    }
 }
 
 fn detachOldRoot() !void {
@@ -627,6 +820,19 @@ test "omitted mounts retain defaults and empty mounts are explicit" {
     try std.testing.expectEqual(defaults.len, (try plan(a, "/", null, false)).len);
     try std.testing.expectEqual(0, (try plan(a, "/", &.{}, false)).len);
     try std.testing.expectError(error.PrivateDevptsRequired, plan(a, "/", &.{}, true));
+}
+
+test "propagation is separate from filesystem data and bind recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var options = [_][]const u8{ "mode=755", "size=1k", "strictatime", "rshared" };
+    const tmp = try parseMount(arena.allocator(), "/", .{ .destination = "/tmp", .type = "tmpfs", .options = &options });
+    try std.testing.expectEqualStrings("mode=755,size=1k", std.mem.span(tmp.data.?));
+    try std.testing.expectEqual(c.MS_SHARED | c.MS_REC, tmp.propagation);
+    const bind = try parseMount(arena.allocator(), "/", .{ .destination = "/data", .source = "/etc", .options = &options });
+    try std.testing.expect(!bind.recursive and bind.data == null);
+    try std.testing.expectEqual(c.MS_STRICTATIME, bind.flags);
+    try std.testing.expectEqual(tmp.propagation, bind.propagation);
 }
 
 test "bundle relative binds and unsafe mount targets" {

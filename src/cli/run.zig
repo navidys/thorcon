@@ -10,6 +10,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\-b, --bundle <str>  path to the root of the bundle dir
         \\-d, --detach        detach from the parent
         \\  --no-pivot        do not use pivot_root
+        \\  --pid-file <str>  where to write the PID of the container
         \\  --keep            do not delete the container after it exits
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
@@ -58,6 +59,7 @@ fn usage(io: std.Io) !void {
         \\  -d, --detach                 detach from the parent
         \\      --keep                   do not delete the container after it exits
         \\      --no-pivot               do not use pivot_root
+        \\      --pid-file=FILE          where to write the PID of the container
         \\  -h, --help                   display help and exit
         \\
     );

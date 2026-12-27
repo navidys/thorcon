@@ -15,13 +15,18 @@ const c = @cImport({
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
+    propagation: rootfs.Propagation = .Private,
+    masked_paths: []const []const u8 = &.{},
+    readonly_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool = false,
+    new_user: bool = false,
     no_pivot: bool = false,
     shared_mount: bool = false,
+    inherit_mount: bool = false,
     host_pts: ?u64 = null,
     groups_locked: bool = false,
-    process: process.ProcessConfig,
+    process: ?process.ProcessConfig,
     credentials: credentials.CredentialsConfig,
     capabilities: @import("capabilities.zig").Sets = .{},
     no_new_privileges: bool = false,
@@ -40,9 +45,12 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 pub fn prepare(config: InitConfig) !void {
     std.log.debug("container initialization: pid={d}", .{c.getpid()});
 
-    // A joined mount namespace already has its root and mount tree.
-    // Never pivot, remount or create device nodes in another container.
-    if (config.shared_mount) {
+    // Joined roots are already selected. Inherited mounts need a local
+    // root change only. Neither case may alter the shared mount table.
+    if (config.shared_mount or config.inherit_mount) {
+        if (config.inherit_mount and c.chroot(config.rootfs_path) != 0)
+            return error.ChrootFailed;
+
         var fs: c.struct_statvfs = undefined;
 
         if (c.chdir("/") != 0 or c.statvfs("/", &fs) != 0) return error.JoinedRootFailed;
@@ -50,7 +58,10 @@ pub fn prepare(config: InitConfig) !void {
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
             .readonly = config.readonly,
-            .rootless = config.rootless,
+            .propagation = config.propagation,
+            .masked_paths = config.masked_paths,
+            .readonly_paths = config.readonly_paths,
+            .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
         });
     }
@@ -75,7 +86,11 @@ pub fn prepare(config: InitConfig) !void {
 
     // 4. Set cwd under the requested credentials, reset signals,
     //    and protect all internal descriptors with CLOEXEC.
-    try process.prepare(config.process);
+    if (config.process) |proc| {
+        try process.prepare(proc);
+    } else {
+        try process.prepareContext("/");
+    }
 
     // TODO: apply seccomp.
     // The runtime now reports created and waits for thorcon start.
@@ -86,7 +101,7 @@ pub fn prepare(config: InitConfig) !void {
 /// process.execAfterStart() in runtime.zig.
 pub fn run(config: InitConfig) noreturn {
     std.log.debug("container execution: pid={d}", .{c.getpid()});
-    process.run(config.process);
+    process.run(config.process orelse c._exit(125));
 }
 
 test "console ownership uses the process UID and primary GID" {

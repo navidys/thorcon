@@ -98,16 +98,7 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
     // linux resources
     var resource_devices = [_]ocispec.runtime.LinuxDeviceCgroup{
         .{ .allow = false, .access = "rwm" },
-        .{ .allow = true, .type = .C, .major = 1, .minor = 3, .access = "rwm" }, // null
-        .{ .allow = true, .type = .C, .major = 1, .minor = 5, .access = "rwm" }, // zero
-        .{ .allow = true, .type = .C, .major = 1, .minor = 7, .access = "rwm" }, // full
-        .{ .allow = true, .type = .C, .major = 1, .minor = 8, .access = "rwm" }, // random
-        .{ .allow = true, .type = .C, .major = 1, .minor = 9, .access = "rwm" }, // urandom
-        .{ .allow = true, .type = .C, .major = 5, .minor = 0, .access = "rwm" }, // tty
-        .{ .allow = true, .type = .C, .major = 5, .minor = 1, .access = "rwm" }, // console
-        .{ .allow = true, .type = .C, .major = 5, .minor = 2, .access = "rwm" }, // ptmx
-        .{ .allow = true, .type = .C, .major = 136, .access = "rw" }, // PTY slaves
-    };
+    } ++ @import("devices.zig").defaults;
 
     // readonly paths
     var readonly_paths = [_][]const u8{
