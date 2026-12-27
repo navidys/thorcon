@@ -2,7 +2,7 @@ const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
 
-pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args: anytype) !u8 {
+pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args: anytype, manager: libcontainer.cgroup.Manager) !u8 {
     const allocator = init.gpa;
 
     // The parameters for the subcommand.
@@ -13,7 +13,6 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\  --pid-file <str>  where to write the PID of the container
         \\  --keep            do not delete the container after it exits
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
-        \\  --cgroup-manager <str> auto, cgroupfs, systemd or none
         \\-f, --config <str>  override the config file name
         \\-h, --help          display help and exit.
         \\<str>
@@ -42,7 +41,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         return 0;
     }
 
-    var config = try @import("create.zig").loadConfig(init, main_args, res);
+    var config = try @import("create.zig").loadConfig(init, main_args, res, manager);
     config.detach = res.args.detach != 0;
     config.keep = res.args.keep != 0;
     return libcontainer.runtime.run(allocator, config);
@@ -53,7 +52,6 @@ fn usage(io: std.Io) !void {
         \\Usage: thorcon [OPTION...] run [OPTION...] CONTAINER
         \\
         \\  -b, --bundle=DIR             path to the root of the bundle dir (default ".")
-        \\      --cgroup-manager=MODE    auto (default), cgroupfs (root only), systemd or none (rootless only)
         \\  -f, --config=PATH            override the config file name
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\  -d, --detach                 detach from the parent

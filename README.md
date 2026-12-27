@@ -93,13 +93,17 @@ COMMANDS:
         start    - start a container
         state    - output the state of a container
 
-
-  -r, --root=DIR         container state directory
-  -d, --debug            enable debug
-  -h, --help             display help and exit
-  -v, --version          display version and exit
-
+      --cgroup-manager=MODE  auto (default), cgroupfs, systemd or none
+      --systemd-cgroup       equivalent to --cgroup-manager=systemd
+  -d, --debug                enable debug
+  -r, --root=DIR             container state directory
+  -v, --version              display version and exit
+  -h, --help                 display help and exit
 ```
+
+Use `thorcon --systemd-cgroup create NAME` or `thorcon --cgroup-manager=systemd create NAME` to select systemd.
+Both flags are global and must precede the command name.
+If you specify a manager more than once, the values must agree.
 
 ## Features and roadmap
 
