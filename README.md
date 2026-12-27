@@ -11,30 +11,76 @@ The project is inspired from [crun](https://github.com/containers/crun) and [you
 `NOTE:` we are in early phase of development and feel free to contribute.
 check available [commands](#commands) and [features](#features-and-roadmap) (feel free to contribute)
 
+* [**Quick start**](#quick-start)
+* [**Design and implementation**](#design-and-implementation)
+* [**Getting started**](#getting-started)
+  * [Requirements](#requirements)
+  * [Build](#build)
+  * [Tutorial](#tutorial)
+* [**Commands**](#commands)
+* [**Features and roadmap**](#features-and-roadmap)
+
+thorcon can be faster and use less memory than some other runtimes, following is a simple benchmark of the a container from creation to delete:
+
+|  Runtime | Time (mean ± σ) | 	Range (min … max) | Version   |
+| -------- | --------------- | ------------------ | --------- |
+| crun     | 506.1 ± 184.7   | 237.0 ± 1405.3     | 1.32      |
+| thorcon  | 527.2 ± 227.8   | 197.6 ± 1308.1     | 0.3.0-dev |
+| youki    | 930.4 ± 791.6   | 216.1 ± 4938.3     | 0.9.0     |
+| runc     | 948.7 ± 452.6   | 404.0 ± 3398.0     | 1.6.1     |
+  <details>
+  <summary>Details about the benchmark</summary>
+
+  - A command used for the benchmark
+    ```cconsole
+    hyperfine --prepare 'sudo sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' --warmup 10 --min-runs 100 'sudo ./bin/thorcon create -b <bundle dir> cnt1 && sudo ./bin/thorcon start cnt1 && sudo ./bin/thorcon delete -f cnt1'
+    ```
+
+  - Environment
+    ```cconsole
+    Kernel-Release    7.3.10-300.fc45.x86_64
+    Kernel-Version    #1 SMP PREEMPT_DYNAMIC Sat Dec 19 19:48:28 UTC 2026
+    Architecture      x86_64
+    Operating System  Fedora Linux 45 (Workstation Edition)
+    Cores             8
+    Total Memory      15882
+    ```
+  </details>
+
+## Quick start
+```cconsole
+$ make
+$ podman run --runtime /workspaces/thorcon/thorcon -it busybox /bin/sh
+```
 
 ## Design and implementation
 <p align="center">
   <img src="docs/thorcon.svg">
 </p>
 
-## Development Environment
+## Getting started
+
+### Requirements
 
 * Fedora latest and rawhide
 * Zig version >= 0.17.1
 
-## Build
+### Build
 
 ```cconsole
-$ make build
+$ git clone https://github.com/navidys/thorcon.git
+$ cd thorcon/
+$ make
+$ ./bin/thorcon --help
 ```
 
-## Tutorial
+### Tutorial
 
 Lets try to run a container that executes sleep 30 with thorcon. You may need root permission.
 
 1. prepare container bundle directory
 
-```
+```cconsole
 $ mkdir -p /tmp/busybox01/rootfs
 $ cd /tmp/busybox01
 $ podman export $(podman create busybox) | tar -C rootfs -xvf -
@@ -62,20 +108,20 @@ edit /tmp/busybox01/config.json and modify process section to run sleep 30
 
 3. Run the container in the foreground.
 
-```
-./bin/thorcon run -b /tmp/busybox01 cnt01
+```cconsole
+$ ./bin/thorcon run -b /tmp/busybox01 cnt01
 ```
 
 You can also create and start the container separately.
 
-```
-./bin/thorcon create -b /tmp/busybox01 cnt01
-./bin/thorcon start cnt01
+```cconsole
+$ ./bin/thorcon create -b /tmp/busybox01 cnt01
+$ ./bin/thorcon start cnt01
 ```
 
 ## Commands
 
-```
+```cconsole
 Usage: thorcon [OPTION...] COMMAND [OPTION...]
 
 COMMANDS:
@@ -100,36 +146,6 @@ COMMANDS:
   -v, --version              display version and exit
   -h, --help                 display help and exit
 ```
-
-Use `thorcon --systemd-cgroup create NAME` or `thorcon --cgroup-manager=systemd create NAME` to select systemd.
-Both flags are global and must precede the command name.
-If you specify a manager more than once, the values must agree.
-
-Use `--preserve-fds=N` after `create`, `run`, or `exec` to pass N consecutive open file descriptors starting at FD 3. The default is zero. For example, `thorcon run --preserve-fds=1 demo 3<input.txt` makes the file available on FD 3. For a separate `create` and `start`, supply the descriptors at creation.
-
-### Rootless Podman and device filters
-
-Use Podman's systemd manager when available.
-
-```sh
-podman --cgroup-manager=systemd --runtime "$PWD/bin/thorcon" run --rm -it busybox /bin/sh
-```
-
-Rootless Podman also works with cgroupfs without an extra runtime flag.
-
-```sh
-podman --cgroup-manager=cgroupfs --runtime "$PWD/bin/thorcon" run --rm -it busybox /bin/sh
-```
-
-Thorcon attempts to install the eBPF filter first. If the kernel denies permission
-in rootless mode and the sole device rule is `{"allow":false,"access":"rwm"}`,
-Thorcon logs a warning and continues with the parent cgroup's device restrictions.
-Podman may capture the warning.
-
-**This can allow access to additional devices.** OCI does not identify the rule's
-origin, so the same fallback applies to an identical rule supplied by another caller.
-Rootful containers, targeted denials, and multi-rule policies containing denials
-still require enforcement. Other filter errors stop startup.
 
 ## Features and roadmap
 

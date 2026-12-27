@@ -12,6 +12,7 @@ PRE_COMMIT = $(shell command -v bin/venv/bin/pre-commit ~/.local/bin/pre-commit 
 SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo -Z)
 DESTDIR = /usr/bin
 RELEASE_MODE = -Doptimize=ReleaseSafe
+BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
 
 .PHONY: build
 build: ## Build binary
@@ -48,7 +49,7 @@ validate: pre-commit codespell fmt test ## validate pre-commit, codespell, fmt a
 #=================================================
 
 .PHONY: install.tools
-install.tools: .install.pre-commit .install.codespell .install.kcov ## Install needed tools
+install.tools: .install.pre-commit .install.codespell .install.kcov .install.hyperfine ## Install needed tools
 
 .PHONY: .install.pre-commit
 .install.pre-commit:
@@ -64,6 +65,10 @@ install.tools: .install.pre-commit .install.codespell .install.kcov ## Install n
 .install.kcov:
 	sudo ${PKG_MANAGER} -y install kcov
 
+.PHONY: .install.hyperfine
+.install.hyperfine:
+	sudo ${PKG_MANAGER} -y install hyperfine
+
 #=================================================
 # Testing (units, functionality, ...) targets
 #=================================================
@@ -75,6 +80,15 @@ test: ## Run unit tests
 .PHONY: coverage
 coverage: test ## Measure unit tests and CLI help against the Thorcon executable
 	$(ZIG) build cov
+
+.PHONY: benchmark
+benchmark: ## Run benchmark
+	rm -rf $(BENCHMARK_DIR)
+	sudo sh tools/benchmark_exec.sh -s default $(BENCHMARK_DIR) \
+		thorcon=/usr/bin/thorcon \
+		crun=/usr/bin/crun \
+		runc=/usr/bin/runc \
+		youki=/usr/bin/youki
 
 #=================================================
 # Linting/Formatting/Code Validation targets
