@@ -14,7 +14,7 @@ const ps = @import("cli/ps.zig");
 const run = @import("cli/run.zig");
 const spec = @import("cli/spec.zig");
 
-const VERSION: []const u8 = "0.2.0-dev";
+const VERSION: []const u8 = "0.2.0";
 
 const SubCommands = enum {
     help,
