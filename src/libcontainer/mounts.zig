@@ -2,17 +2,7 @@ const std = @import("std");
 const state = @import("state.zig");
 const rootfs = @import("rootfs.zig");
 const Mount = @import("ocispec").runtime.Mount;
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("sched.h");
-    @cInclude("sys/mount.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/syscall.h");
-    @cInclude("sys/wait.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 pub const Action = enum { add, remove };
 
@@ -44,7 +34,7 @@ fn prepare(a: std.mem.Allocator, bundle: []const u8, entries: []const Mount, act
         try rootfs.validateTarget(entry.destination);
 
         if ((try seen.getOrPut(a, entry.destination)).found_existing) return error.DuplicateMount;
-        items[entries.len - 1 - i] = .{ .target = (try a.dupeZ(u8, entry.destination)).ptr };
+        items[entries.len - 1 - i] = .{ .target = (try a.dupeSentinel(u8, entry.destination, 0)).ptr };
     }
     return items;
 }
@@ -220,13 +210,13 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
     defer _ = c.close(parent);
     var buf: [4096]u8 = undefined;
     var parts = std.mem.splitScalar(u8, std.mem.span(item.target)[1..], '/');
-    var name = try std.fmt.bufPrintZ(&buf, "{s}", .{parts.first()});
+    var name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{parts.first()}, 0);
 
     while (parts.next()) |next| {
         const fd = try openEntry(parent, name.ptr, action == .add, false, root_id);
         _ = c.close(parent);
         parent = fd;
-        name = try std.fmt.bufPrintZ(&buf, "{s}", .{next});
+        name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{next}, 0);
     }
 
     if (action == .remove) {
@@ -253,7 +243,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
         if (c.fchdir(host_proc) != 0) return error.OpenProcFailed;
         var path: [64]u8 = undefined;
         var mount = item;
-        mount.target = (try std.fmt.bufPrintZ(&path, "self/fd/{d}", .{target})).ptr;
+        mount.target = (try std.fmt.bufPrintSentinel(&path, "self/fd/{d}", .{target}, 0)).ptr;
         try rootfs.mountFilesystem(mount);
     }
 }

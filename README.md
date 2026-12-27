@@ -19,8 +19,8 @@ check available [commands](#commands) and [features](#features-and-roadmap) (fee
 
 ## Development Environment
 
-* Fedora latest
-* Zig version >= 0.16
+* Fedora latest and rawhide
+* Zig version >= 0.17.1
 
 ## Build
 

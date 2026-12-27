@@ -1,16 +1,7 @@
 const std = @import("std");
 
 const terminal = @import("terminal.zig");
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("signal.h");
-    @cInclude("sys/signalfd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("errno.h");
-    @cInclude("poll.h");
-    @cInclude("fcntl.h");
-});
+const c = @import("linux_c");
 
 pub const MonitorError = error{
     SignalMaskFailed,

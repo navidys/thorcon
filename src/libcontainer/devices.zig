@@ -146,7 +146,7 @@ pub fn attach(fd: c_int, rules: []const Rule) !void {
     var attr = bpf.Attr{ .prog_attach = .{
         .target_fd = fd,
         .attach_bpf_fd = prog_fd,
-        .attach_type = @intFromEnum(bpf.AttachType.cgroup_device),
+        .attach_type = @backingInt(bpf.AttachType.cgroup_device),
         .attach_flags = bpf.F_ALLOW_MULTI,
         .replace_bpf_fd = 0,
     } };

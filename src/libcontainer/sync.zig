@@ -1,24 +1,12 @@
 // Thorcon two-phase create/start synchronization.
-// Linux, Zig 0.16.x; link libc (-lc).
+// Linux, Zig 0.17.1; link libc (-lc).
 //
 // Runtime owns state transitions, cancellation, waitpid, and cgroup cleanup.
 // Create the start listener in the host BEFORE clone3/pivot_root.
 // Its inherited descriptor remains usable after the child's rootfs switch.
 const std = @import("std");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-    @cInclude("sys/socket.h");
-    @cInclude("sys/un.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/wait.h");
-    @cInclude("poll.h");
-    @cInclude("time.h");
-    @cInclude("errno.h");
-    @cInclude("signal.h");
-});
+const c = @import("linux_c");
 
 // Explicit ABI-equivalent declarations avoid differences in translated
 // glibc sockaddr argument unions. These pointers have the same C ABI.
@@ -158,7 +146,7 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
 
 fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
     var bytes: [packet_size]u8 = undefined;
-    bytes[0] = @intFromEnum(packet.kind);
+    bytes[0] = @backingInt(packet.kind);
     std.mem.writeInt(i32, bytes[1..5], packet.detail, .little);
 
     while (true) {
@@ -506,7 +494,7 @@ fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadlin
 pub fn removeSocket(path: []const u8) SyncError!void {
     _ = try makeAddress(path);
     var buffer: [108]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&buffer, "{s}", .{path}) catch
+    const path_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0) catch
         return error.PathTooLong;
 
     var info: c.struct_stat = undefined;
@@ -543,7 +531,7 @@ fn fail(operation: []const u8, err: c_int, result: SyncError) SyncError {
 test "socket address validation" {
     try std.testing.expectError(error.InvalidPath, makeAddress("relative"));
     try std.testing.expectError(error.InvalidPath, makeAddress("/tmp/a\x00b"));
-    var long_path = [_]u8{'a'} ** 108;
+    var long_path: [108]u8 = @splat('a');
     long_path[0] = '/';
     try std.testing.expectError(error.PathTooLong, makeAddress(&long_path));
     const addr = try makeAddress("/tmp/thorcon.sock");
@@ -596,7 +584,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     defer _ = c.rmdir(&dir);
 
     var buf: [108]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&buf, "{s}/start.sock", .{dir[0..dir.len]});
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/start.sock", .{dir[0..dir.len]}, 0);
     var gate = try StartGate.create(path);
     defer gate.deinit();
     defer removeSocket(path) catch {};

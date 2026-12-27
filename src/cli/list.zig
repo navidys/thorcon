@@ -2,11 +2,7 @@ const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 pub const Format = enum {
     table,
@@ -104,7 +100,7 @@ fn writeColumn(text: []const u8, width: usize) !void {
     try writeAll(text);
     // At least two spaces between columns.
     var remaining = (width -| text.len) + 2;
-    const spaces = " " ** 64;
+    const spaces: [64]u8 = @splat(' ');
     while (remaining > 0) {
         const n = @min(remaining, spaces.len);
         try writeAll(spaces[0..n]);

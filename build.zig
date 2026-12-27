@@ -1,11 +1,13 @@
 const std = @import("std");
 
+const MIN_ZIG_VERSION = "0.17.1";
+
 // Although this function looks imperative, note that its job is to
 // declaratively construct a build graph that will be executed by an external
 // runner.
 pub fn build(b: *std.Build) void {
     if (comptime !checkVersion())
-        @compileError("Please! Update zig toolchain >= 0.14!");
+        @compileError("Please! Update zig toolchain >= " ++ MIN_ZIG_VERSION ++ "!");
 
     const qtarget = std.Target.Query{
         .cpu_arch = .x86_64,
@@ -59,9 +61,9 @@ pub fn build(b: *std.Build) void {
 
     const fmt = b.addFmt(.{
         .paths = &.{
-            "src/",
-            "build.zig",
-            "build.zig.zon",
+            b.path("src/"),
+            b.path("build.zig"),
+            b.path("build.zig.zon"),
         },
         .check = true,
     });
@@ -78,12 +80,13 @@ pub fn build(b: *std.Build) void {
     }) });
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
-    // Zig 0.16 cannot translate glibc's fortified fcntl inline wrappers.
-    // Import the libc declarations directly for the Zig bindings.
-    if (optimize == .ReleaseSafe) {
-        for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module }) |mod| {
-            mod.addCMacro("_FORTIFY_SOURCE", "0");
-        }
+    const bindings = b.addTranslateC(.{
+        .root_source_file = b.path("src/linux.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+    for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module, exe.root_module }) |mod| {
+        mod.addImport("linux_c", bindings);
     }
 
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
@@ -123,7 +126,7 @@ fn checkVersion() bool {
         return false;
     }
 
-    const needed_version = std.SemanticVersion.parse("0.16.0") catch unreachable;
+    const needed_version = std.SemanticVersion.parse(MIN_ZIG_VERSION) catch unreachable;
     const version = builtin.zig_version;
     const order = version.order(needed_version);
     return order != .lt;

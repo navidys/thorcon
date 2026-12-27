@@ -1,4 +1,4 @@
-// Thorcon OCI lifecycle runtime, Zig 0.16.x / Linux.
+// Thorcon OCI lifecycle runtime, Zig 0.17.1 / Linux.
 //
 // Uses the supplied config.zig, namespace.zig, cgroup.zig and monitor.zig,
 // plus state.zig and sync.zig. Requires init.prepare() and
@@ -19,22 +19,7 @@ const sync = @import("sync.zig");
 const terminal = @import("terminal.zig");
 const exec_process = @import("exec.zig");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("signal.h");
-    @cInclude("poll.h");
-    @cInclude("sys/socket.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/file.h");
-    @cInclude("sys/vfs.h");
-    @cInclude("sys/syscall.h");
-    @cInclude("dirent.h");
-    @cInclude("stdlib.h");
-});
+const c = @import("linux_c");
 
 pub const RuntimeConfig = struct {
     // Host path relative to the caller, independent of the OCI bundle.
@@ -425,7 +410,7 @@ pub fn collect(
     if (clean_root.len == 0)
         return error.InvalidStateRoot;
 
-    const root_z = try allocator.dupeZ(u8, clean_root);
+    const root_z = try allocator.dupeSentinel(u8, clean_root, 0);
     defer allocator.free(root_z);
 
     const root_fd = c.open(
@@ -633,7 +618,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
         .new_mount = false,
         .new_pid = false,
     };
-    var seen = std.enums.EnumSet(ocispec.runtime.LinuxNamespaceType).initEmpty();
+    var seen = std.enums.EnumSet(ocispec.runtime.LinuxNamespaceType).empty;
 
     if (oci.linux) |linux| {
         for (linux.namespaces orelse &.{}) |entry| {
@@ -736,9 +721,9 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
 
         if (manager == .none) {
             if (linux.resources) |resources| {
-                inline for (std.meta.fields(@TypeOf(resources))) |field| {
-                    if (@field(resources, field.name) != null) {
-                        std.log.warn("none mode cannot enforce linux.resources.{s}", .{field.name});
+                inline for (@typeInfo(@TypeOf(resources)).@"struct".field_names) |name| {
+                    if (@field(resources, name) != null) {
+                        std.log.warn("none mode cannot enforce linux.resources.{s}", .{name});
                         return error.RootlessCgroupUnsupported;
                     }
                 }
@@ -1085,7 +1070,7 @@ fn launchLocked(
             try ready.commit(config.create_timeout_ms);
             ready.deinit();
 
-            const pid_path = if (config.pid_file) |path| try allocator.dupeZ(u8, path) else null;
+            const pid_path = if (config.pid_file) |path| try allocator.dupeSentinel(u8, path, 0) else null;
             defer if (pid_path) |path| allocator.free(path);
 
             if (pid_path) |path| try writePidFile(allocator, path, pid);
@@ -1104,7 +1089,7 @@ fn launchLocked(
 
 fn setOomScoreAdj(pid: c_int, score: i32) !void {
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}/oom_score_adj", .{pid});
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/oom_score_adj", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
     if (fd < 0) return errnoReported("open oom_score_adj", std.c._errno().*, error.OomScoreAdjFailed);
@@ -1276,7 +1261,7 @@ fn removeCgroup(
     id: []const u8,
     inode: ?u64,
 ) !void {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
     const fd = c.open(path_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
@@ -1398,7 +1383,7 @@ fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.Namespa
         return error.HostNamespaceChanged;
 
     var buffer: [128]u8 = undefined;
-    const child_mount = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/mnt", .{pid});
+    const child_mount = try std.fmt.bufPrintSentinel(&buffer, "/proc/{d}/ns/mnt", .{pid}, 0);
 
     const inherit_mount = !ns.new_mount and ns.join.get(.Mount) == null;
 
@@ -1406,7 +1391,7 @@ fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.Namespa
         return error.MountNamespaceNotIsolated;
 
     const host_pid = try namespaceIdentity("/proc/self/ns/pid");
-    const child_pid = try std.fmt.bufPrintZ(&buffer, "/proc/{d}/ns/pid", .{pid});
+    const child_pid = try std.fmt.bufPrintSentinel(&buffer, "/proc/{d}/ns/pid", .{pid}, 0);
 
     const inherit_pid = !ns.new_pid and ns.join.get(.Pid) == null;
 

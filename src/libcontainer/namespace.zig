@@ -7,23 +7,7 @@ const idmap = @import("idmap.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("sched.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/vfs.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("linux/nsfs.h");
-    @cInclude("fcntl.h");
-    @cInclude("sys/socket.h");
-    @cInclude("sys/mman.h");
-    @cInclude("sys/wait.h");
-    @cInclude("unistd.h");
-    @cInclude("grp.h");
-    @cInclude("signal.h");
-    @cInclude("sys/types.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 pub const TimeNamespace = struct {
     const Offset = struct {
@@ -106,7 +90,7 @@ fn openTargets(paths: Paths) !Handles {
         const path = paths.get(kind) orelse continue;
         try validatePath(path);
         var buf: [4096]u8 = undefined;
-        const name = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+        const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
         const fd = c.open(name.ptr, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOCTTY);
 
         if (fd < 0) {
@@ -378,7 +362,7 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
 // The privileged parent writes each complete map in one procfs write.
 fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fallback: u32) !void {
     var path: [64]u8 = undefined;
-    const target = try std.fmt.bufPrintZ(&path, "/proc/{d}/{s}", .{ pid, name });
+    const target = try std.fmt.bufPrintSentinel(&path, "/proc/{d}/{s}", .{ pid, name }, 0);
     var data: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&data);
 
@@ -645,7 +629,7 @@ test "UTS names are validated before cloning" {
         .hostname = "bad\x00hostname",
     }));
     try std.testing.expectError(error.InvalidUTSConfiguration, validateConfig(.{
-        .hostname = "a" ** 65,
+        .hostname = &@as([65]u8, @splat('a')),
     }));
     try std.testing.expectError(error.InvalidUTSConfiguration, validateConfig(.{
         .new_uts = false,
@@ -685,7 +669,7 @@ test "intermediate leaves paused init directly waitable by runtime" {
 }
 
 test "namespace targets must be absolute, typed namespace handles" {
-    for ([_][]const u8{ "", "netns/demo", "/tmp/net\x00ns", "/" ** 4096 }) |bad| {
+    for ([_][]const u8{ "", "netns/demo", "/tmp/net\x00ns", &@as([4096]u8, @splat('/')) }) |bad| {
         try std.testing.expectError(error.InvalidNamespacePath, validatePath(bad));
     }
 
