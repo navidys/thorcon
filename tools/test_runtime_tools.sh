@@ -45,5 +45,3 @@ else
 fi
 
 cd ${CUR_DIR}
-
-
