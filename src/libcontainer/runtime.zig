@@ -1158,7 +1158,7 @@ fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
 }
 
 // Publish only a complete decimal PID from a temporary file in the same directory.
-fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
+pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
     const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
     defer allocator.free(tmp);
     const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);

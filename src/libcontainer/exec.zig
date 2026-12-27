@@ -14,7 +14,12 @@ const libc = struct {
     extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]?[*:0]u8) c_int;
 };
 
+const oci = @import("ocispec").runtime;
+
 pub const ExecConfig = struct {
+    spec: ?oci.Process = null,
+    pid_file: ?[]const u8 = null,
+    console_socket: ?[]const u8 = null,
     preserve_fds: u32 = 0,
     container_id: []const u8,
     state_root: []const u8 = state.default_root,
@@ -26,6 +31,38 @@ pub const ExecConfig = struct {
     tty: bool = false,
     detach: bool = false,
 };
+
+/// The process document and all C strings live in the caller's arena.
+pub fn fromProcess(a: std.mem.Allocator, id: []const u8, data: []const u8) !ExecConfig {
+    const cfg = @import("config.zig");
+    var tree = try std.json.parseFromSliceLeaky(std.json.Value, a, data, .{});
+    if (tree != .object) return error.InvalidExecConfiguration;
+    if (tree.object.getPtr("capabilities")) |caps| {
+        if (caps.* == .object) {
+            inline for (@typeInfo(oci.LinuxCapabilities).@"struct".field_names) |key| {
+                if (!caps.object.contains(key)) try caps.object.put(a, key, .null);
+            }
+        }
+    }
+    const normalized = try std.json.Stringify.valueAlloc(a, tree, .{});
+    const spec = try std.json.parseFromSliceLeaky(oci.Process, a, normalized, .{});
+    const args = spec.args orelse return error.MissingExecCommand;
+    if (args.len == 0 or args[0].len == 0) return error.MissingExecCommand;
+    for (args) |arg| try cfg.validateString(arg);
+    try cfg.validateString(spec.cwd);
+    if (spec.apparmorProfile) |profile| if (profile.len != 0) return error.ExecLsmUnsupported;
+    if (spec.user.uid == std.math.maxInt(u32) or spec.user.gid == std.math.maxInt(u32))
+        return error.InvalidExecUser;
+    if (spec.user.umask) |mask| if (mask > 0o777) return error.InvalidExecConfiguration;
+    return .{
+        .spec = spec,
+        .container_id = id,
+        .argv = (try cfg.makeCStringArray(a, args)).ptr,
+        .env = spec.env orelse &.{},
+        .cwd = try a.dupeSentinel(u8, spec.cwd, 0),
+        .tty = spec.terminal orelse false,
+    };
+}
 
 const Identity = struct {
     uid: c.uid_t,
@@ -87,6 +124,7 @@ const Target = struct {
     procfd: c_int = -1,
     rootfd: c_int = -1,
     cgfd: c_int = -1,
+    label_proc: c_int = -1,
     mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
     gid_map: []const idmap.Entry = &.{},
@@ -98,6 +136,7 @@ const Target = struct {
     envp: [*:null]?[*:0]u8 = undefined,
 
     fn deinit(self: *Target) void {
+        closeFd(&self.label_proc);
         closeFd(&self.pidfd);
         closeFd(&self.procfd);
         closeFd(&self.rootfd);
@@ -112,7 +151,13 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     if (config.argv[0] == null or config.argv[0].?[0] == 0 or config.cwd[0] != '/')
         return error.InvalidExecConfiguration;
 
-    if (config.detach and (config.interactive or config.tty))
+    const external = config.spec != null;
+    if (config.pid_file) |path| {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPidFile;
+    }
+    if (external and (!config.detach or config.pid_file == null or config.tty != (config.console_socket != null)))
+        return error.InvalidExecConfiguration;
+    if (!external and config.detach and (config.interactive or config.tty))
         return error.DetachIncompatibleWithInteractiveOrTty;
     var overrides = try environmentOverrides(allocator, config.env);
     defer overrides.deinit(allocator);
@@ -168,10 +213,20 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     // socket. Each exec gets its own fresh master/slave pair.
     var tty_channel: [2]c_int = .{ -1, -1 };
     defer closePair(&tty_channel);
-    const tty_size = terminal.hostWindowSize();
+    var tty_size = terminal.hostWindowSize();
+    if (config.spec) |spec| {
+        if (spec.consoleSize) |size| {
+            if (size.width > 65535 or size.height > 65535) return error.InvalidConsoleSize;
+            if (size.width != 0) tty_size.cols = @intCast(size.width);
+            if (size.height != 0) tty_size.rows = @intCast(size.height);
+        }
+    }
     const host_devpts: ?u64 = if (config.tty) try terminal.hostDevptsDevice() else null;
 
-    if (config.tty and c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel) != 0)
+    if (config.console_socket) |path| {
+        const console = try terminal.ChildConsole.connect(path, tty_size, 30_000);
+        tty_channel[1] = console.fd;
+    } else if (config.tty and c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel) != 0)
         return failed("exec PTY socketpair", error.PipeFailed);
     const host_pid = c.getpid();
 
@@ -186,9 +241,20 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
         if (rec.status != .running) return error.ContainerNotRunning;
 
-        var target = try openTarget(a, rec, &overrides);
+        var target = try openTarget(a, rec, &overrides, config.spec);
         defer target.deinit();
 
+        if (config.spec) |spec| {
+            const groups: []u32 = spec.user.additionalGids orelse &.{};
+            if (target.groups_locked and groups.len != 0) return error.UnsupportedRootlessCredentials;
+            target.identity = .{ .uid = spec.user.uid, .gid = spec.user.gid, .groups = groups };
+            const requested = try @import("capabilities.zig").Sets.fromSpec(spec.capabilities);
+            inline for (@typeInfo(@TypeOf(requested)).@"struct".field_names) |name| {
+                @field(target.capabilities, name) &= @field(requested, name);
+            }
+            if (spec.rlimits) |limits| target.rlimits = limits;
+            target.envp = try parseEnvironment(a, "", &overrides);
+        }
         if (user) |override| {
             if (target.mapped_user and (!idmap.contains(target.uid_map, override.uid) or
                 !idmap.contains(target.gid_map, override.gid orelse target.identity.gid)))
@@ -222,13 +288,28 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         if (target.cgfd >= 0) try attach(target.cgfd, pid);
         try ensureAlive(target.pidfd);
         try release(gate[1]);
+        if (external) {
+            // The stage still sees host PIDs. Publish the final child's PID
+            // before releasing it, so conmon can track even a short command.
+            var child: c.pid_t = 0;
+            if (c.recv(gate[1], &child, @sizeOf(c.pid_t), c.MSG_WAITALL) != @sizeOf(c.pid_t) or child <= 0)
+                return error.ExecChildFailed;
+            const path = try a.dupeSentinel(u8, config.pid_file.?, 0);
+            try @import("runtime.zig").writePidFile(a, path, child);
+            try release(gate[1]);
+        }
         closeFd(&gate[1]);
     }
 
     if (config.detach) {
         const status = try detachedStatus(output[0]);
 
-        if (status == 0) stage_pid = null; // The stage now supervises independently.
+        if (external) {
+            while (c.waitpid(stage_pid.?, null, 0) < 0) {
+                if (std.c._errno().* != c.EINTR) return error.ExecChildFailed;
+            }
+            stage_pid = null;
+        } else if (status == 0) stage_pid = null; // The stage now supervises independently.
         if (status == 126 or status == 127)
             std.log.err("cannot execute {s} (status {d})", .{ config.argv[0].?, status });
         return status;
@@ -242,7 +323,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     return code;
 }
 
-fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment) !Target {
+fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment, spec: ?oci.Process) !Target {
     var t: Target = .{ .rlimits = rec.rlimits };
     errdefer t.deinit();
 
@@ -304,8 +385,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     // Refuse already-filtered workloads rather than silently bypassing it.
     if (!std.mem.eql(u8, try field(status, "Seccomp:"), "0"))
         return error.ExecSeccompUnsupported;
-    // This first implementation cannot reconstruct an OCI LSM transition.
-    // Reject a visibly different security label instead of bypassing it.
+    // Pin host procfs before entering the target mount namespace.
     const host_proc = c.open("/proc/self", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
 
     if (host_proc < 0) return error.ReadTargetFailed;
@@ -313,7 +393,14 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     const host_label = try readLabel(a, host_proc);
     const target_label = try readLabel(a, t.procfd);
 
-    if (host_label) |label| {
+    const requested = if (spec) |doc| doc.selinuxLabel else null;
+    if (requested != null and requested.?.len != 0) {
+        try @import("config.zig").validateString(requested.?);
+        if (c.access("/sys/fs/selinux/enforce", c.F_OK) != 0) return error.ExecLsmUnsupported;
+        t.label_proc = c.open("/proc", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
+        if (t.label_proc < 0) return error.ReadTargetFailed;
+        try checkFs(t.label_proc, 0x9fa0);
+    } else if (host_label) |label| {
         if (target_label == null or !std.mem.eql(u8, label, target_label.?))
             return error.ExecLsmUnsupported;
     } else if (target_label != null) {
@@ -379,7 +466,7 @@ fn stage(
     }
 
     // Even interactive PTY exec must not pass host stdin to the child.
-    if (!config.interactive or config.tty) {
+    if (config.spec == null and (!config.interactive or config.tty)) {
         const mode: c_int = if (config.detach) c.O_RDWR else c.O_RDONLY;
         const fd = c.open("/dev/null", mode | c.O_CLOEXEC);
 
@@ -387,7 +474,7 @@ fn stage(
         _ = c.close(fd);
     }
     receiveRelease(gate) catch childFail("exec cgroup release", 125);
-    _ = c.close(gate);
+    if (config.spec == null) _ = c.close(gate);
 
     if (config.detach)
         prctl(c.PR_SET_PDEATHSIG, 0) catch childFail("detach exec stage", 125);
@@ -401,7 +488,7 @@ fn stage(
 
     // A mapped nonzero UID owns init's environ. Read through the pinned
     // proc directory once we have privileges in its user namespace.
-    if (target.mapped_user) {
+    if (target.mapped_user and config.spec == null) {
         // The stage exits via _exit after supervising the command.
         var env_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const a = env_arena.allocator();
@@ -437,6 +524,10 @@ fn stage(
     if (pid == 0) {
         signals.closeInChild();
         closeFd(&life[1]);
+        if (config.spec != null) {
+            _ = c.close(gate);
+            receiveRelease(life[0]) catch c._exit(125);
+        }
 
         if (pty) |*pair| {
             // The final child, inside the PID namespace, must become
@@ -452,6 +543,16 @@ fn stage(
         workload(config, target, life[0], if (config.detach) out else -1);
     }
 
+    if (config.spec != null) {
+        // Exit so the OCI monitor adopts the workload as its subreaper.
+        if (c.send(gate, &pid, @sizeOf(c.pid_t), c.MSG_NOSIGNAL) != @sizeOf(c.pid_t)) {
+            cancelAndReap(pid);
+            c._exit(125);
+        }
+        receiveRelease(gate) catch c._exit(125);
+        sendStatus(life[1], 1);
+        c._exit(0);
+    }
     if (config.detach) _ = c.close(out);
     // The supervisor owns neither end of the PTY nor the handoff socket.
     // Keeping a slave open here would suppress the master's EOF.
@@ -476,6 +577,14 @@ fn stage(
 }
 
 fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: c_int) noreturn {
+    if (target.label_proc >= 0) {
+        const label = config.spec.?.selinuxLabel.?;
+        const fd = c.openat(target.label_proc, "thread-self/attr/exec", c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        if (fd < 0 or c.write(fd, label.ptr, label.len) != label.len)
+            childFail("set exec SELinux context", 125);
+        _ = c.close(fd);
+        _ = c.close(target.label_proc);
+    }
     rlimit.apply(target.rlimits) catch childFail("apply exec rlimits", 125);
 
     const id = target.identity;
@@ -488,13 +597,17 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     target.capabilities.apply(id.uid) catch childFail("apply exec capabilities", 125);
     prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
 
-    // set*id can clear PR_SET_PDEATHSIG; set it after credential changes.
-    // A parent outside this PID namespace appears as PPID 0, so use a
-    // lifeline pipe to detect death between fork and this prctl call.
-    prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("exec parent death signal", 125);
-    var pfd: c.struct_pollfd = .{ .fd = life_fd, .events = c.POLLIN, .revents = 0 };
+    if (config.spec) |spec| {
+        if (spec.user.umask) |mask| _ = c.umask(mask);
+    } else {
+        // set*id can clear PR_SET_PDEATHSIG; set it after credential changes.
+        // A parent outside this PID namespace appears as PPID 0, so use a
+        // lifeline pipe to detect death between fork and this prctl call.
+        prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("exec parent death signal", 125);
+        var pfd: c.struct_pollfd = .{ .fd = life_fd, .events = c.POLLIN, .revents = 0 };
 
-    if (c.poll(&pfd, 1, 0) != 0) c._exit(125);
+        if (c.poll(&pfd, 1, 0) != 0) c._exit(125);
+    }
     _ = c.close(life_fd);
 
     const proc = process.ProcessConfig{
@@ -515,7 +628,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
 
     if (config.detach) {
         // Keep host stderr for setup diagnostics only. stdin is already /dev/null.
-        if (c.dup2(0, 1) < 0 or c.dup2(0, 2) < 0) childFail("detach stdio", 125);
+        if (config.spec == null and (c.dup2(0, 1) < 0 or c.dup2(0, 2) < 0)) childFail("detach stdio", 125);
         sendStatus(startup, 0);
     }
     _ = libc.execvp(proc.path, proc.argv);
@@ -924,4 +1037,23 @@ test "invalid exec arguments fail before accessing the container" {
     cfg.env = &.{"KEY=value"};
     cfg.user = "1000:";
     try std.testing.expectError(error.InvalidExecUser, run(a, cfg));
+}
+
+test "OCI exec process preserves arguments, terminal and numeric identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try fromProcess(a, "demo",
+        \\{"terminal":true,"user":{"uid":42,"gid":7},"args":["/bin/sh","-c",""],"env":["A=B"],"cwd":"/tmp","capabilities":{"bounding":["CAP_CHOWN"]}}
+    );
+    try std.testing.expect(cfg.tty);
+    try std.testing.expectEqual(42, cfg.spec.?.user.uid);
+    try std.testing.expectEqualStrings("/tmp", std.mem.span(cfg.cwd));
+    try std.testing.expectEqualStrings("", std.mem.span(cfg.argv[2].?));
+    try std.testing.expect(cfg.argv[3] == null);
+    try std.testing.expectEqualStrings("A=B", cfg.env[0]);
+    try std.testing.expectError(error.InvalidExecConfiguration, run(a, cfg));
+    try std.testing.expectError(error.MissingExecCommand, fromProcess(a, "demo",
+        \\{"user":{"uid":0,"gid":0},"args":[],"cwd":"/"}
+    ));
 }

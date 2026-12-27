@@ -455,7 +455,7 @@ pub fn joinPath(
 /// C pointer array suitable for execve().
 ///
 /// The allocations belong to Config.arena.
-fn makeCStringArray(
+pub fn makeCStringArray(
     allocator: Allocator,
     values: []const []const u8,
 ) ![:null]?[*:0]u8 {
