@@ -13,7 +13,7 @@
 | hostname                                      | ✅    |
 | kill                                          | ✅    |
 | kill_no_effect                                | ✅    |
-| killsig                                       |       |
+| killsig                                       | ✅    |
 | linux_cgroups_blkio                           |       |
 | linux_cgroups_cpus                            |       |
 | linux_cgroups_devices                         |       |
