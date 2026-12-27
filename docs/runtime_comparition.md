@@ -246,16 +246,13 @@ omits seccomp details, so support in the installed youki binary remains unverifi
 
 | Hook stage | Thorcon | crun | youki | runc |
 |---|---|---|---|---|
-| `prestart` (deprecated) | ❌ | ✅ | ✅ | ✅ |
-| `createRuntime` | ❌ | ✅ | ✅ | ✅ |
-| `createContainer` | ❌ | ✅ | ✅ | ✅ |
-| `startContainer` | ❌ | ✅ | ✅ | ✅ |
-| `poststart` | ❌ | ✅ | ✅ | ✅ |
-| `poststop` | ❌ | ✅ | ✅ | ✅ |
+| `prestart` (deprecated) | ✅ | ✅ | ✅ | ✅ |
+| `createRuntime` | ✅ | ✅ | ✅ | ✅ |
+| `createContainer` | ✅ | ✅ | ✅ | ✅ |
+| `startContainer` | ✅ | ✅ | ✅ | ✅ |
+| `poststart` | ✅ | ✅ | ✅ | ✅ |
+| `poststop` | ✅ | ✅ | ✅ | ✅ |
 
-The installed crun, youki and runc binaries advertise all six stages through `features`.
-Thorcon does not execute OCI hooks. The [OCI hook specification](https://github.com/opencontainers/runtime-spec/blob/main/config.md#posix-platform-hooks)
-defines when each hook runs and which namespace it uses.
 
 ## 11. Networking
 
@@ -289,7 +286,6 @@ These priorities reflect the scope of this comparison.
 | Priority | Feature | Benefit |
 |---|---|---|
 | P0 | OCI seccomp enforcement for init and exec | Apply requested syscall restrictions throughout the container lifecycle |
-| P0 | OCI lifecycle hooks | Run configured integrations at the correct stages and in the required namespaces |
 | P0 | Complete SELinux support | Stronger isolation and Fedora/Podman compatibility |
 | P0 | OCI sysctl configuration | Better compatibility with container managers |
 | P0 | Complete OCI exec process configuration | Improved Podman and Docker interoperability |

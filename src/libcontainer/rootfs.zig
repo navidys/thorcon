@@ -303,6 +303,47 @@ fn propagationFlag(mode: Propagation) c_ulong {
     };
 }
 
+fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, rootless: bool) !void {
+    // Create mtab before host binds so setup cannot write into a bound /etc.
+    for (mounts) |m| {
+        if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
+            if (!rootless or c.access("/etc", c.W_OK) == 0) try setupMtab();
+            break;
+        }
+    }
+
+    for (mounts) |m| {
+        try applyMount(m);
+
+        if (eq(std.mem.span(m.target), "/dev")) {
+            if (rootless) {
+                for (device_mounts) |device| try applyMount(device);
+            } else try createDevices();
+            try createDeviceLinks();
+        }
+    }
+}
+
+// The helper shares init's mount namespace but has its own filesystem
+// root. Keep absolute mount targets confined without switching init's root.
+fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, rootless: bool) !void {
+    const pid = c.fork();
+    if (pid < 0) return error.MountFailed;
+    if (pid == 0) {
+        if (c.chroot(".") != 0 or c.chdir("/") != 0) c._exit(1);
+        applyMounts(mounts, device_mounts, rootless) catch |err| {
+            std.log.err("prepare mounts before createContainer: {s}", .{@errorName(err)});
+            c._exit(1);
+        };
+        c._exit(0);
+    }
+    var status: c_int = 0;
+    while (c.waitpid(pid, &status, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.MountFailed;
+    }
+    if (status != 0) return error.MountFailed;
+}
+
 pub const SetupOptions = struct {
     propagation: Propagation = .Private,
     masked_paths: []const []const u8 = &.{},
@@ -310,6 +351,7 @@ pub const SetupOptions = struct {
     readonly: bool,
     rootless: bool,
     no_pivot: bool = false,
+    container_hooks: ?@import("hooks.zig").Container = null,
 };
 
 pub fn setup(
@@ -398,6 +440,11 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // 3. Enter the new root filesystem.
     try changeDirectory(rootfs_path);
 
+    if (options.container_hooks) |stage| {
+        if (mounts.len != 0) try mountBeforeHooks(mounts, &device_mounts, rootless);
+        try stage.invoke();
+    }
+
     // A mapped root may have no write access to the supplied rootfs.
     // Stack the old mount on the new root and retain it until proc/sys setup.
     const old_root = if (rootless and !options.no_pivot)
@@ -434,24 +481,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // User namespaces require visible procfs and sysfs mounts during setup.
     if (!options.no_pivot and !rootless) try detachOldRoot();
 
-    // Create mtab before host binds so setup cannot write into a bound /etc.
-    for (mounts) |m| {
-        if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
-            if (!rootless or c.access("/etc", c.W_OK) == 0) try setupMtab();
-            break;
-        }
-    }
-
-    for (mounts) |m| {
-        try applyMount(m);
-
-        if (eq(std.mem.span(m.target), "/dev")) {
-            if (rootless) {
-                for (device_mounts) |device| try applyMount(device);
-            } else try createDevices();
-            try createDeviceLinks();
-        }
-    }
+    if (options.container_hooks == null) try applyMounts(mounts, &device_mounts, rootless);
 
     if (old_root >= 0) {
         if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)

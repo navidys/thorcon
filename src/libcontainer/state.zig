@@ -59,6 +59,9 @@ pub const Record = struct {
     cgroup_path: ?[]const u8 = null,
     cgroup_inode: ?u64 = null,
     cgroup_manager: ?@import("cgroup.zig").Manager = null,
+    // Separate start and delete commands use the hooks approved at create time.
+    poststart: []const @import("ocispec").runtime.Hook = &.{},
+    poststop: []const @import("ocispec").runtime.Hook = &.{},
     // Preserve create-time limits for exec, including custom config paths.
     rlimits: []const @import("rlimit.zig").Limit = &.{},
     exit_code: ?u8 = null,
@@ -72,6 +75,8 @@ pub const Record = struct {
 
     pub fn validate(self: *const Record) !void {
         try validateId(self.id);
+        try @import("config.zig").validateHooks(self.poststart);
+        try @import("config.zig").validateHooks(self.poststop);
 
         if (!validAbsolutePath(self.bundle))
             return error.InvalidBundlePath;

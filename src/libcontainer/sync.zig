@@ -69,6 +69,12 @@ const Kind = enum(u8) {
     accepted = 5,
     exec_failed = 6,
     missing_process = 7,
+    namespaces_ready = 8,
+    hooks_done = 9,
+    container_hooks_done = 10,
+    start_hooks = 11,
+    start_hooks_done = 12,
+    start_hooks_failed = 13,
 };
 
 const Packet = struct {
@@ -118,6 +124,10 @@ fn closeFd(fd: *c_int) void {
     fd.* = -1;
 }
 
+pub fn waitReadable(fd: c_int, timeout_ms: u32) SyncError!void {
+    try waitEvent(fd, c.POLLIN, try Deadline.init(timeout_ms));
+}
+
 fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
     if (fd < 0) return error.InvalidDescriptor;
 
@@ -135,7 +145,7 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
             return fail("poll sync socket", err, error.PollFailed);
         }
 
-        if (rc == 0) return error.Timeout;
+        if (rc == 0) continue;
         if ((pfd.revents & @as(c_short, c.POLLNVAL)) != 0)
             return error.InvalidDescriptor;
         // Read/write once on HUP/ERR to expose EOF or the real errno.
@@ -195,11 +205,17 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
             5 => .accepted,
             6 => .exec_failed,
             7 => .missing_process,
+            8 => .namespaces_ready,
+            9 => .hooks_done,
+            10 => .container_hooks_done,
+            11 => .start_hooks,
+            12 => .start_hooks_done,
+            13 => .start_hooks_failed,
             else => return error.ProtocolError,
         };
         const detail = std.mem.readInt(i32, bytes[1..5], .little);
 
-        if (kind != .create_failed and kind != .exec_failed and detail != 0)
+        if (kind != .create_failed and kind != .exec_failed and kind != .hooks_done and kind != .commit and detail != 0)
             return error.ProtocolError;
         return .{ .kind = kind, .detail = detail };
     }
@@ -241,6 +257,34 @@ pub const ReadyPair = struct {
         closeFd(&self.child_fd);
     }
 
+    // Each hook has its own optional timeout. EOF also releases init
+    // if the runtime exits while executing a hook.
+    pub fn waitForHooks(self: *const ReadyPair) SyncError!c_int {
+        try sendPacket(self.child_fd, .{ .kind = .namespaces_ready }, try Deadline.init(peer_timeout_ms));
+        const packet = (try recvPacket(self.child_fd, try Deadline.init(null))) orelse return error.PeerClosed;
+        if (packet.kind != .hooks_done or packet.detail <= 0) return error.ProtocolError;
+        return packet.detail;
+    }
+
+    pub fn waitForNamespaces(self: *const ReadyPair, timeout_ms: u32) SyncError!void {
+        const packet = (try recvPacket(self.parent_fd, try Deadline.init(timeout_ms))) orelse return error.PeerClosed;
+        if (packet.kind != .namespaces_ready) return error.ProtocolError;
+    }
+
+    pub fn finishHooks(self: *const ReadyPair, pid: c_int) SyncError!void {
+        try sendPacket(self.parent_fd, .{ .kind = .hooks_done, .detail = pid }, try Deadline.init(peer_timeout_ms));
+    }
+
+    pub fn containerHooksDone(self: *const ReadyPair) SyncError!void {
+        try sendPacket(self.child_fd, .{ .kind = .container_hooks_done }, try Deadline.init(peer_timeout_ms));
+    }
+
+    pub fn waitContainerHooks(self: *const ReadyPair) !void {
+        const packet = (try recvPacket(self.parent_fd, try Deadline.init(null))) orelse return error.PeerClosed;
+        if (packet.kind == .create_failed) return error.CreateContainerHookFailed;
+        if (packet.kind != .container_hooks_done) return error.ProtocolError;
+    }
+
     // Parent: wait for namespaces/rootfs/security preparation.
     // On timeout or failure, runtime must cancel and reap the child.
     pub fn waitReady(self: *const ReadyPair, timeout_ms: u32) SyncError!ReadyResult {
@@ -255,8 +299,8 @@ pub const ReadyPair = struct {
     }
 
     // Parent: call only AFTER persisting state=created successfully.
-    pub fn commit(self: *const ReadyPair, timeout_ms: u32) SyncError!void {
-        try sendPacket(self.parent_fd, .{ .kind = .commit }, try Deadline.init(timeout_ms));
+    pub fn commit(self: *const ReadyPair, timeout_ms: u32, pid: c_int) SyncError!void {
+        try sendPacket(self.parent_fd, .{ .kind = .commit, .detail = pid }, try Deadline.init(timeout_ms));
     }
 
     // Child: report failure before exiting, when possible.
@@ -266,13 +310,15 @@ pub const ReadyPair = struct {
 
     // Child: report readiness then wait for the parent to commit its state.
     // EOF means create was aborted; child must exit, not enter the start gate.
-    pub fn readyAndWaitCommit(self: *const ReadyPair, timeout_ms: u32) SyncError!void {
+    pub fn readyAndWaitCommit(self: *const ReadyPair, timeout_ms: u32) SyncError!u32 {
         const deadline = try Deadline.init(timeout_ms);
         try sendPacket(self.child_fd, .{ .kind = .ready }, deadline);
         const packet = (try recvPacket(self.child_fd, deadline)) orelse
             return error.PeerClosed;
 
-        if (packet.kind != .commit) return error.ProtocolError;
+        if (packet.kind != .commit or packet.detail <= 0) return error.ProtocolError;
+        // PID in the runtime namespace for the startContainer state.
+        return @intCast(packet.detail);
     }
 };
 
@@ -287,6 +333,7 @@ pub const StartOutcome = union(enum) {
     // and before exec can also close it. The runtime must check liveness.
     exec_channel_closed: void,
     missing_process: void,
+    start_hooks_failed: void,
     exec_failed: i32, // errno captured immediately after failed execve()
 };
 
@@ -297,6 +344,14 @@ pub const ExecTicket = struct {
 
     pub fn deinit(self: *ExecTicket) void {
         closeFd(&self.fd);
+    }
+
+    pub fn beginHooks(self: *ExecTicket) SyncError!void {
+        try sendPacket(self.fd, .{ .kind = .start_hooks }, try Deadline.init(peer_timeout_ms));
+    }
+
+    pub fn finishHooks(self: *ExecTicket, success: bool) SyncError!void {
+        try sendPacket(self.fd, .{ .kind = if (success) .start_hooks_done else .start_hooks_failed }, try Deadline.init(peer_timeout_ms));
     }
 
     pub fn reportMissingProcess(self: *ExecTicket) SyncError!void {
@@ -420,10 +475,19 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     if (ack.kind != .accepted) return error.StartOutcomeUnknown;
 
     // Wait for the CLOEXEC closure, or an explicit exec failure packet.
-    const result = recvPacket(fd, deadline) catch |err| {
+    var result = recvPacket(fd, deadline) catch |err| {
         std.log.err("start execution result uncertain: {s}", .{@errorName(err)});
         return error.StartOutcomeUnknown;
     };
+
+    // Hook timeouts are enforced by init. EOF during this phase cannot
+    // signify successful workload exec. Restart the exec deadline afterward.
+    if (result != null and result.?.kind == .start_hooks) {
+        const end = (recvPacket(fd, .{ .end_ms = null }) catch return error.StartOutcomeUnknown) orelse return error.StartOutcomeUnknown;
+        if (end.kind == .start_hooks_failed) return .start_hooks_failed;
+        if (end.kind != .start_hooks_done) return error.StartOutcomeUnknown;
+        result = recvPacket(fd, try Deadline.init(timeout_ms)) catch return error.StartOutcomeUnknown;
+    }
 
     if (result) |packet| {
         if (packet.kind == .missing_process) return .missing_process;
@@ -549,7 +613,7 @@ test "ready notification and commit" {
         .ready => {},
         .failed => return error.UnexpectedCreateFailure,
     }
-    try pair.commit(1000);
+    try pair.commit(1000, 123);
     const packet = (try recvPacket(pair.child_fd, deadline)) orelse
         return error.UnexpectedEof;
     try std.testing.expectEqual(Kind.commit, packet.kind);
@@ -600,6 +664,11 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
             c._exit(0);
         }
 
+        if (expected == .start_hooks_failed) {
+            ticket.beginHooks() catch c._exit(2);
+            ticket.finishHooks(false) catch c._exit(2);
+            c._exit(0);
+        }
         if (expected == .exec_channel_closed) {
             // No explicit success message. exec closes the inherited ticket.
             var arg0 = "/bin/true".*;
@@ -629,7 +698,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
         .exec_failed => |err| {
             try std.testing.expectEqual(@as(i32, c.ENOENT), err);
         },
-        .exec_channel_closed, .missing_process => {},
+        .exec_channel_closed, .missing_process, .start_hooks_failed => {},
     }
     var status: c_int = 0;
 
@@ -651,4 +720,8 @@ test "start gate closes on successful exec" {
 
 test "start gate reports a missing OCI process" {
     try testStartGate(.missing_process);
+}
+
+test "start gate reports hook failure separately from exec" {
+    try testStartGate(.start_hooks_failed);
 }
