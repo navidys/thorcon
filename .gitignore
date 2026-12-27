@@ -8,3 +8,4 @@ bin/
 tutorial/
 config.json
 docs/*bkp
+log/
