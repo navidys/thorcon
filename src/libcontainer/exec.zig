@@ -18,6 +18,7 @@ const oci = @import("ocispec").runtime;
 
 pub const ExecConfig = struct {
     spec: ?oci.Process = null,
+    no_new_privs: bool = false,
     pid_file: ?[]const u8 = null,
     console_socket: ?[]const u8 = null,
     preserve_fds: u32 = 0,
@@ -30,6 +31,12 @@ pub const ExecConfig = struct {
     interactive: bool = false,
     tty: bool = false,
     detach: bool = false,
+
+    fn noNewPrivileges(self: ExecConfig, inherited: bool) bool {
+        if (self.no_new_privs) return true;
+        if (self.spec) |spec| return spec.noNewPrivileges orelse inherited;
+        return inherited;
+    }
 };
 
 /// The process document and all C strings live in the caller's arena.
@@ -124,6 +131,7 @@ const Target = struct {
     procfd: c_int = -1,
     rootfd: c_int = -1,
     cgfd: c_int = -1,
+    no_new_privileges: bool,
     label_proc: c_int = -1,
     mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
@@ -324,7 +332,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 }
 
 fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment, spec: ?oci.Process) !Target {
-    var t: Target = .{ .rlimits = rec.rlimits };
+    var t: Target = .{ .rlimits = rec.rlimits, .no_new_privileges = rec.no_new_privileges };
     errdefer t.deinit();
 
     const raw = linux.syscall2(.pidfd_open, @intCast(rec.pid), 0);
@@ -595,7 +603,8 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         c.setresuid(id.uid, id.uid, id.uid) != 0)
         childFail("set exec credentials", 125);
     target.capabilities.apply(id.uid) catch childFail("apply exec capabilities", 125);
-    prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
+    if (config.noNewPrivileges(target.no_new_privileges))
+        prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
 
     if (config.spec) |spec| {
         if (spec.user.umask) |mask| _ = c.umask(mask);
@@ -1056,4 +1065,26 @@ test "OCI exec process preserves arguments, terminal and numeric identity" {
     try std.testing.expectError(error.MissingExecCommand, fromProcess(a, "demo",
         \\{"user":{"uid":0,"gid":0},"args":[],"cwd":"/"}
     ));
+}
+
+test "exec inherits noNewPrivileges unless the process or CLI overrides it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = try fromProcess(arena.allocator(), "demo",
+        \\{"user":{"uid":0,"gid":0},"args":["sh"],"cwd":"/","noNewPrivileges":false}
+    );
+    try std.testing.expect(!cfg.noNewPrivileges(true));
+    cfg.no_new_privs = true;
+    try std.testing.expect(cfg.noNewPrivileges(false));
+    cfg.no_new_privs = false;
+    cfg.spec.?.noNewPrivileges = true;
+    try std.testing.expect(cfg.noNewPrivileges(false));
+    cfg.spec.?.noNewPrivileges = null;
+    try std.testing.expect(cfg.noNewPrivileges(true));
+    try std.testing.expect(!cfg.noNewPrivileges(false));
+    cfg.spec = null;
+    try std.testing.expect(cfg.noNewPrivileges(true));
+    try std.testing.expect(!cfg.noNewPrivileges(false));
+    cfg.no_new_privs = true;
+    try std.testing.expect(cfg.noNewPrivileges(false));
 }

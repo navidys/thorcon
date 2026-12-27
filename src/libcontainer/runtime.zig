@@ -782,6 +782,7 @@ fn launchLocked(
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
     rec.capabilities = launch.capabilities;
+    rec.no_new_privileges = config.spec.noNewPrivileges();
 
     if (config.spec.spec().process) |proc| rec.rlimits = proc.rlimits orelse &.{};
 
@@ -986,7 +987,7 @@ fn launchLocked(
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
                 .capabilities = launch.capabilities,
-                .no_new_privileges = config.spec.noNewPrivileges(),
+                .no_new_privileges = rec.no_new_privileges,
                 .rootless = rootless or joined_user,
                 .new_user = ns_config.new_user,
                 .groups_locked = child.groups_locked,

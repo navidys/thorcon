@@ -72,7 +72,7 @@ pub fn prepare(config: InitConfig) !void {
     try rlimit.apply(config.rlimits);
 
     // 3. Switch to the OCI process credentials.
-    if (config.rootless or config.no_new_privileges) {
+    if (config.no_new_privileges) {
         if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
             return error.NoNewPrivilegesFailed;
     }
@@ -87,9 +87,6 @@ pub fn prepare(config: InitConfig) !void {
     } else {
         try process.prepareContext("/", 0);
     }
-
-    // TODO: apply seccomp.
-    // The runtime now reports created and waits for thorcon start.
 }
 
 /// Legacy direct-exec entry point retained for older callers.

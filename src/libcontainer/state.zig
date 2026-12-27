@@ -51,6 +51,8 @@ pub const Record = struct {
     // /proc/PID/stat field 22, in clock ticks since boot.
     pid_start_time: ?u64 = null,
     capabilities: @import("capabilities.zig").Sets = .{},
+    // Older records predate this field and always enabled no_new_privs for exec.
+    no_new_privileges: bool = true,
     joined_pid: bool = false,
     joined_user: bool = false,
     new_user: bool = false,
