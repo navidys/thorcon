@@ -14,7 +14,7 @@
 | kill                                          | ✅    |
 | kill_no_effect                                | ✅    |
 | killsig                                       | ✅    |
-| linux_cgroups_blkio                           |       |
+| linux_cgroups_blkio                           | ✅    |
 | linux_cgroups_cpus                            |       |
 | linux_cgroups_devices                         |       |
 | linux_cgroups_hugelb                          |       |
@@ -39,7 +39,7 @@
 | linux_readonly_paths                          | ✅    |
 | linux_rootfs_propagation                      | ✅    |
 | linux_seccomp                                 |       |
-| linux_sysctl                                  |       |
+| linux_sysctl                                  | ✅    |
 | linux_uid_mappings                            | ✅    |
 | misc_props                                    | ✅    |
 | mounts                                        | ✅    |
@@ -50,13 +50,13 @@
 | poststop_fail                                 |       |
 | prestart                                      |       |
 | prestart_fail                                 |       |
-| process                                       |       |
+| process                                       | ✅    |
 | process_capabilities                          | ✅    |
 | process_capabilities_fail                     | ✅    |
 | process_oom_score_adj                         |       |
 | process_rlimits                               | ✅    |
 | process_rlimits_fail                          | ✅    |
-| process_user                                  |       |
+| process_user                                  | ✅    |
 | root_readonly_true                            | ✅    |
 | start                                         | ✅    |
 | state                                         | ✅    |

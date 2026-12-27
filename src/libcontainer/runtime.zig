@@ -161,7 +161,7 @@ fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, pau
     if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
 
     const path = rec.cgroup_path orelse return error.RootlessCgroupUnsupported;
-    const fd = try cgroup.openVerified(allocator, path, rec.id, rec.pid);
+    const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
     defer _ = c.close(fd);
 
     if (try rec.refresh()) return error.ContainerNotRunning;
@@ -748,23 +748,9 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, unprivileged: bool) !Lau
         if (manager == .systemd and linux.cgroupsPath != null)
             return error.UnsupportedSystemdCgroupPath;
 
-        // Cgroupfs manages exactly cgroup_parent/container_id.
-        // Reject an explicitly different OCI cgroupsPath, if provided.
-        if (comptime @hasField(@TypeOf(linux), "cgroupsPath")) {
-            if (linux.cgroupsPath) |configured| {
-                const mount_prefix = "/sys/fs/cgroup";
-                const parent = std.mem.trimEnd(u8, config.cgroup_parent, "/");
-
-                if (!std.mem.startsWith(u8, parent, mount_prefix) or
-                    (parent.len > mount_prefix.len and parent[mount_prefix.len] != '/'))
-                    return error.InvalidConfiguration;
-                var path_buffer: [4096]u8 = undefined;
-                const actual = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ parent[mount_prefix.len..], config.container_id });
-
-                if (!std.mem.eql(u8, configured, actual) and
-                    !std.mem.eql(u8, configured, actual[1..]))
-                    return error.InvalidConfiguration;
-            }
+        if (manager == .cgroupfs) {
+            var buf: [4095]u8 = undefined;
+            _ = try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, linux.cgroupsPath);
         }
     }
 
@@ -820,6 +806,7 @@ fn launchLocked(
                 if (cg_opt) |*cg| {
                     if (cg.destroy()) |_| {
                         rec.cgroup_path = null;
+                        rec.cgroup_inode = null;
                     } else |err| {
                         std.log.err("cgroup rollback failed: {s}", .{@errorName(err)});
                     }
@@ -843,15 +830,21 @@ fn launchLocked(
     try dir.save(&rec);
 
     if (manager == .cgroupfs) {
-        cgroup.createParent(config.cgroup_parent) catch |err|
-            return reported("cgroup parent creation", err, error.CgroupCreationFailed);
-        cgroup.enableControllers(config.cgroup_parent, limits) catch |err|
-            return reported("cgroup controller activation", err, error.CgroupConfigurationFailed);
+        const configured = if (config.spec.spec().linux) |linux| linux.cgroupsPath else null;
+        var buf: [4095]u8 = undefined;
+        const path = try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, configured);
+        const parent = std.fs.path.dirname(path) orelse return error.InvalidCgroupPath;
+        try cgroup.prepareParent(parent, limits);
 
-        cg_opt = cgroup.create(allocator, config.cgroup_parent, config.container_id) catch |err|
+        cg_opt = cgroup.create(allocator, parent, std.fs.path.basename(path)) catch |err|
             return reported("cgroup creation", err, error.CgroupCreationFailed);
         const cg = &cg_opt.?;
         rec.cgroup_path = cg.path;
+        const fd = c.openat(cg.parent_fd, cg.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+
+        if (fd < 0) return error.CgroupCreationFailed;
+        defer _ = c.close(fd);
+        rec.cgroup_inode = try cgroup.directoryInode(fd);
         try dir.save(&rec);
         cg.configureControls(limits) catch |err|
             return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
@@ -1220,7 +1213,8 @@ fn deleteLocked(
         return error.InvalidContainerState;
 
     if (rec.cgroup_path) |path| {
-        try removeCgroup(allocator, path, rec.id);
+        try removeCgroup(allocator, path, rec.id, rec.cgroup_inode);
+        rec.cgroup_inode = null;
         rec.cgroup_path = null;
         // Persist deletion before deleting the rest of the state.
         try dir.save(rec);
@@ -1249,11 +1243,8 @@ fn removeCgroup(
     allocator: std.mem.Allocator,
     path: []const u8,
     id: []const u8,
+    inode: ?u64,
 ) !void {
-    // A state record is private, but still verify that it points to a
-    // cgroup-v2 directory whose basename matches the container ID.
-    if (!std.mem.eql(u8, std.fs.path.basename(path), id))
-        return error.InvalidConfiguration;
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
 
@@ -1266,13 +1257,7 @@ fn removeCgroup(
         return errnoReported("open container cgroup", err, error.CleanupFailed);
     }
     defer _ = c.close(fd);
-    var fs: c.struct_statfs = undefined;
-
-    if (c.fstatfs(fd, &fs) != 0)
-        return errnoReported("fstatfs cgroup", std.c._errno().*, error.CleanupFailed);
-    // CGROUP2_SUPER_MAGIC.
-    if (fs.f_type != 0x63677270)
-        return error.InvalidConfiguration;
+    try cgroup.verifyIdentity(fd, path, id, inode);
 
     if (c.rmdir(path_z.ptr) != 0) {
         const err = std.c._errno().*;
@@ -1478,6 +1463,10 @@ test "rootful managers share resource validation and respect scope ownership" {
     try std.testing.expectError(error.UnsupportedSystemdCgroupPath, validateConfig(cfg, .foreground));
     cfg.cgroup_manager = .cgroupfs;
     _ = try validateConfig(cfg, .foreground);
+    linux.cgroupsPath = "/cgrouptest";
+    _ = try validateConfig(cfg, .foreground);
+    linux.resources = .{ .blockIO = .{ .leafWeight = 300 } };
+    try std.testing.expectError(error.UnsupportedLeafWeight, validateConfig(cfg, .foreground));
 }
 
 test "state queries and sorted container listing reflect only saved records" {

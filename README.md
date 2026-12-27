@@ -118,7 +118,7 @@ COMMANDS:
 | Capabilities          | Configure Linux capabilities                          | ✅    |
 | Hooks                 | Add custom processing during container creation       |       |
 | Seccomp               | Filtering system calls                                |       |
-| Compliance            | Compliance with OCI Runtime Spec	                    | 29/58 [compliance](docs/OCI_runtime_compliance.md) |
+| Compliance            | Compliance with OCI Runtime Spec	                    | 33/58 [compliance](docs/OCI_runtime_compliance.md) |
 | CRIU Integration      | Functionality to checkpoint/restore containers        |       |
 | Podman                | Running via Podman                                    |       |
 | Docker                | Running via Docker                                    |       |
