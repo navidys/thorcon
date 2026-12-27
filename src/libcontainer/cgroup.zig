@@ -2,16 +2,7 @@ const oci = @import("ocispec").runtime;
 const resource = @import("resources.zig");
 const std = @import("std");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/types.h");
-    @cInclude("errno.h");
-    @cInclude("stdio.h");
-    @cInclude("sys/vfs.h");
-});
+const c = @import("linux_c");
 
 const max_path = 4096;
 
@@ -317,7 +308,7 @@ pub const Cgroup = struct {
 
     fn hasControl(self: *Self, name: []const u8) CgroupError!bool {
         var path: [max_path]u8 = undefined;
-        const target = std.fmt.bufPrintZ(&path, "{s}/{s}", .{ self.path, name }) catch return error.PathTooLong;
+        const target = std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ self.path, name }, 0) catch return error.PathTooLong;
 
         if (c.access(target.ptr, c.F_OK) == 0) return true;
         if (std.c._errno().* == c.ENOENT) return false;
@@ -484,11 +475,7 @@ pub fn create(
 
     var parent_buffer: [max_path]u8 = undefined;
 
-    const parent_z = std.fmt.bufPrintZ(
-        &parent_buffer,
-        "{s}",
-        .{clean_parent},
-    ) catch return error.PathTooLong;
+    const parent_z = std.fmt.bufPrintSentinel(&parent_buffer, "{s}", .{clean_parent}, 0) catch return error.PathTooLong;
 
     // Open the parent cgroup directory.
     const parent_fd = c.open(
@@ -509,10 +496,7 @@ pub fn create(
 
     errdefer _ = c.close(parent_fd);
 
-    const id_z = allocator.dupeZ(
-        u8,
-        container_id,
-    ) catch return error.CreateFailed;
+    const id_z = allocator.dupeSentinel(u8, container_id, 0) catch return error.CreateFailed;
 
     errdefer allocator.free(id_z);
 
@@ -524,10 +508,7 @@ pub fn create(
         .{ clean_parent, container_id },
     ) catch return error.PathTooLong;
 
-    const owned_path = allocator.dupeZ(
-        u8,
-        path,
-    ) catch return error.CreateFailed;
+    const owned_path = allocator.dupeSentinel(u8, path, 0) catch return error.CreateFailed;
 
     errdefer allocator.free(owned_path);
 
@@ -590,7 +571,7 @@ pub fn prepareParent(parent: []const u8, limits: ResourceConfig) !void {
         }
 
         var buffer: [max_path]u8 = undefined;
-        const z = try std.fmt.bufPrintZ(&buffer, "{s}", .{current});
+        const z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{current}, 0);
         const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
         if (fd < 0) return error.OpenFailed;
@@ -608,11 +589,7 @@ pub fn createParent(
 ) CgroupError!void {
     var buffer: [max_path]u8 = undefined;
 
-    const path = std.fmt.bufPrintZ(
-        &buffer,
-        "{s}",
-        .{parent},
-    ) catch return error.PathTooLong;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}", .{parent}, 0) catch return error.PathTooLong;
 
     if (c.mkdir(path.ptr, 0o755) != 0) {
         const err = std.c._errno().*;
@@ -741,11 +718,7 @@ fn writeFile(
 ) CgroupError!void {
     var buffer: [max_path]u8 = undefined;
 
-    const path = std.fmt.bufPrintZ(
-        &buffer,
-        "{s}/{s}",
-        .{ directory, name },
-    ) catch return error.PathTooLong;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ directory, name }, 0) catch return error.PathTooLong;
 
     const fd = c.open(
         path.ptr,
@@ -804,11 +777,7 @@ fn readFile(
 ) CgroupError![]const u8 {
     var buffer: [max_path]u8 = undefined;
 
-    const path = std.fmt.bufPrintZ(
-        &buffer,
-        "{s}/{s}",
-        .{ directory, name },
-    ) catch return error.PathTooLong;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ directory, name }, 0) catch return error.PathTooLong;
 
     const fd = c.open(
         path.ptr,
@@ -882,7 +851,7 @@ pub fn verifyIdentity(fd: c_int, path: []const u8, id: []const u8, inode: ?u64) 
 
 // Pin the verified directory for the entire operation, including rollback.
 pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inode: ?u64, pid: u32) !c_int {
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
 
     defer a.free(z);
 
@@ -1006,7 +975,7 @@ test "resource configuration writes control values and rejects invalid CPU limit
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
 
-    const id = try a.dupeZ(u8, "demo");
+    const id = try a.dupeSentinel(u8, "demo", 0);
     defer a.free(id);
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
@@ -1050,7 +1019,7 @@ test "I/O weights and throttles, hugepage reservation fallback, and RDMA control
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
-    const id = try a.dupeZ(u8, "demo");
+    const id = try a.dupeSentinel(u8, "demo", 0);
     defer a.free(id);
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     const names = [_][]const u8{ "io.weight", "io.max", "hugetlb.2MB.rsvd.max", "hugetlb.2MB.max", "hugetlb.1GB.max", "rdma.max", "cgroup.subtree_control" };
@@ -1103,7 +1072,7 @@ test "unified controllers are enabled once and cannot change membership or escap
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
-    const id = try a.dupeZ(u8, "demo");
+    const id = try a.dupeSentinel(u8, "demo", 0);
     defer a.free(id);
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     var map: std.json.ArrayHashMap([]const u8) = .{};

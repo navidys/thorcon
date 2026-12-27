@@ -2,12 +2,7 @@ const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("signal.h");
-    @cInclude("unistd.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args: anytype) !void {
     const allocator = init.gpa;

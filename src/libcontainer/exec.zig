@@ -1,4 +1,4 @@
-// src/libcontainer/exec.zig — Linux exec, Zig 0.16.x, libc.
+// src/libcontainer/exec.zig — Linux exec, Zig 0.17.1, libc.
 // Foreground commands with optional input or PTY, and detached commands.
 // Inherit the container process environment and effective credentials.
 const std = @import("std");
@@ -9,23 +9,7 @@ const state = @import("state.zig");
 const process = @import("process.zig");
 const terminal = @import("terminal.zig");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("signal.h");
-    @cInclude("sched.h");
-    @cInclude("poll.h");
-    @cInclude("sys/signalfd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/vfs.h");
-    @cInclude("sys/socket.h");
-    @cInclude("sys/prctl.h");
-    @cInclude("grp.h");
-    @cInclude("stdlib.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 const libc = struct {
     extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]?[*:0]u8) c_int;
 };
@@ -269,7 +253,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (try rec.refresh()) return error.ContainerNotRunning;
 
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}", .{rec.pid});
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}", .{rec.pid}, 0);
     t.procfd = c.open(path.ptr, c.O_PATH | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
     if (t.procfd < 0) return failed("open container proc directory", error.ProcessNotFound);
@@ -634,11 +618,11 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
         const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
         // Remove every inherited copy so getenv and execvp see the override.
         if (overrides.contains(entry[0..sep])) continue;
-        try items.append(a, (try a.dupeZ(u8, entry)).ptr);
+        try items.append(a, (try a.dupeSentinel(u8, entry, 0)).ptr);
     }
 
     for (overrides.values()) |entry| {
-        try items.append(a, (try a.dupeZ(u8, entry)).ptr);
+        try items.append(a, (try a.dupeSentinel(u8, entry, 0)).ptr);
     }
     const result = try a.allocSentinel(?[*:0]u8, items.items.len, null);
     @memcpy(result, items.items);

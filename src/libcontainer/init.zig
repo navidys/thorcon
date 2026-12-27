@@ -6,11 +6,7 @@ const rlimit = @import("rlimit.zig");
 const credentials = @import("credentials.zig");
 const terminal = @import("terminal.zig");
 
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("sys/statvfs.h");
-    @cInclude("sys/prctl.h");
-});
+const c = @import("linux_c");
 
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,

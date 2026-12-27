@@ -26,7 +26,7 @@ fn resource(kind: oci.PosixRlimitType) std.posix.rlimit_resource {
 }
 
 pub fn validate(limits: []const Limit) !void {
-    var seen = std.EnumSet(oci.PosixRlimitType).initEmpty();
+    var seen = std.EnumSet(oci.PosixRlimitType).empty;
 
     for (limits) |limit| {
         if (limit.soft > limit.hard) return error.InvalidRlimit;
@@ -94,7 +94,7 @@ test "applying limits in a child leaves the runtime limits unchanged" {
     var status: c_int = undefined;
 
     while (std.c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != @intFromEnum(std.os.linux.E.INTR)) return error.WaitFailed;
+        if (std.c._errno().* != @backingInt(std.os.linux.E.INTR)) return error.WaitFailed;
     }
     try std.testing.expectEqual(0, status);
     try std.testing.expectEqualDeep(before, try std.posix.getrlimit(.NOFILE));

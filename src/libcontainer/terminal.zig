@@ -1,26 +1,12 @@
-// Linux OCI console handoff (Zig 0.16.x, link libc).
+// Linux OCI console handoff (Zig 0.17.1, link libc).
 // A host-side manager listens on a Unix stream socket and receives one
 // PTY master via SCM_RIGHTS. It must retain and drain that master.
 const std = @import("std");
 const linux = std.os.linux;
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("errno.h");
-    @cInclude("sys/socket.h");
-    @cInclude("sys/un.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/vfs.h");
-    @cInclude("sys/mount.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("termios.h");
-    @cInclude("poll.h");
-    @cInclude("time.h");
-});
+const c = @import("linux_c");
 
-// Avoid glibc's transparent-union sockaddr translation in @cImport.
+// Avoid glibc's transparent-union sockaddr translation in translate-c.
 const libc = struct {
     extern "c" fn connect(fd: c_int, addr: *const c.struct_sockaddr_un, len: c.socklen_t) c_int;
 };
@@ -411,9 +397,9 @@ fn bindConsole(slave: c_int) TerminalError!void {
 
     var source_buf: [64]u8 = undefined;
     var dest_buf: [64]u8 = undefined;
-    const source = std.fmt.bufPrintZ(&source_buf, "/proc/self/fd/{d}", .{slave}) catch
+    const source = std.fmt.bufPrintSentinel(&source_buf, "/proc/self/fd/{d}", .{slave}, 0) catch
         return error.ConsoleMountFailed;
-    const dest = std.fmt.bufPrintZ(&dest_buf, "/proc/self/fd/{d}", .{target}) catch
+    const dest = std.fmt.bufPrintSentinel(&dest_buf, "/proc/self/fd/{d}", .{target}, 0) catch
         return error.ConsoleMountFailed;
 
     if (c.mount(source.ptr, dest.ptr, null, c.MS_BIND, null) != 0)
@@ -481,7 +467,7 @@ test "console socket pathname validation" {
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath(""));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("relative.sock"));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/run/a\x00b"));
-    try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/" ++ ("a" ** 107)));
+    try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/" ++ @as([107]u8, @splat('a'))));
 }
 
 test "exec PTY descriptor handoff and window size" {

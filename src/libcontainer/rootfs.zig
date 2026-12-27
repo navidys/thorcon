@@ -1,17 +1,6 @@
 const std = @import("std");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("linux/openat2.h");
-    @cInclude("sys/syscall.h");
-    @cInclude("sys/mount.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/sysmacros.h");
-    @cInclude("sys/types.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 extern "c" fn pivot_root(
     new_root: [*:0]const u8,
@@ -93,7 +82,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     const source = m.source orelse kind;
 
     if (!validString(source) or !validString(kind)) return error.InvalidMount;
-    var result = MountConfig{ .target = (try a.dupeZ(u8, m.destination)).ptr };
+    var result = MountConfig{ .target = (try a.dupeSentinel(u8, m.destination, 0)).ptr };
     var bind = eq(kind, "bind");
 
     for (m.options orelse &.{}) |opt| {
@@ -152,7 +141,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     if (bind) {
         if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY | c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME | c.MS_NODIRATIME) != 0)
             return error.UnsupportedBindMount;
-        result.source = if (source[0] == '/') (try a.dupeZ(u8, source)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
+        result.source = if (source[0] == '/') (try a.dupeSentinel(u8, source, 0)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
         const fs = if (eq(kind, "cgroup")) "cgroup2" else kind;
 
@@ -162,10 +151,10 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
         if (eq(fs, "devpts") and !private_pts) return error.PrivateDevptsRequired;
         if (eq(fs, "proc")) result.flags |= restricted;
         if (eq(fs, "sysfs") or eq(fs, "cgroup2")) result.flags |= restricted | c.MS_RDONLY;
-        result.source = (try a.dupeZ(u8, source)).ptr;
-        result.filesystem = (try a.dupeZ(u8, fs)).ptr;
+        result.source = (try a.dupeSentinel(u8, source, 0)).ptr;
+        result.filesystem = (try a.dupeSentinel(u8, fs, 0)).ptr;
 
-        if (data.items.len != 0) result.data = (try a.dupeZ(u8, data.items)).ptr;
+        if (data.items.len != 0) result.data = (try a.dupeSentinel(u8, data.items, 0)).ptr;
     }
 
     if (eq(m.destination, "/dev") and (bind or !eq(kind, "tmpfs") or result.flags & (c.MS_NODEV | c.MS_RDONLY) != 0))
@@ -361,7 +350,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     }
 
     // Pin host devices before switching roots. User namespaces cannot mknod.
-    var device_mounts = [_]MountConfig{.{ .target = "" }} ** devices.len;
+    var device_mounts: [devices.len]MountConfig = @splat(.{ .target = "" });
     defer for (device_mounts) |m| {
         if (m.tree >= 0) _ = c.close(m.tree);
     };
@@ -527,7 +516,7 @@ fn readonlyMount(fd: c_int, directory: bool) !c_int {
 fn protectPath(path: []const u8, protection: PathProtection) !void {
     try validateTarget(path);
     var buf: [4096]u8 = undefined;
-    const target = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+    const target = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
     // Resolve inside the final container root, then mount on the pinned
     // inode. Never follow a procfs magic link or reopen a renamed target.
     const how = c.struct_open_how{

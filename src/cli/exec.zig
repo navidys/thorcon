@@ -63,12 +63,12 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const a = arena.allocator();
 
     var args: std.ArrayList(?[*:0]u8) = .empty;
-    try args.append(a, (try a.dupeZ(u8, container_cmd)).ptr);
+    try args.append(a, (try a.dupeSentinel(u8, container_cmd, 0)).ptr);
 
     // Keep every remaining command argument, including -c, -la,
     // --help, -- and empty strings. Do not parse them with clap.
     while (iter.next()) |arg| {
-        try args.append(a, (try a.dupeZ(u8, arg)).ptr);
+        try args.append(a, (try a.dupeSentinel(u8, arg, 0)).ptr);
     }
 
     // argv is a null-sentinel slice of mutable C string pointers.
@@ -76,7 +76,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const argv = try a.allocSentinel(?[*:0]u8, args.items.len, null);
     @memcpy(argv, args.items);
 
-    const cwd_z = try a.dupeZ(u8, cwd);
+    const cwd_z = try a.dupeSentinel(u8, cwd, 0);
 
     // Detached commands return their startup status.
     return try libcontainer.runtime.exec(allocator, .{

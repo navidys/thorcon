@@ -1,19 +1,13 @@
 // A transient scope owns the paused init. Its delegated child holds the
 // workload. The manager removes the scope when its last process exits.
 const std = @import("std");
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("sys/wait.h");
-    @cInclude("sys/vfs.h");
-});
+const c = @import("linux_c");
 
 pub const Bus = enum { system, user };
 
 fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
     var buf: [24]u8 = undefined;
-    const number = try std.fmt.bufPrintZ(&buf, "{d}", .{pid});
+    const number = try std.fmt.bufPrintSentinel(&buf, "{d}", .{pid}, 0);
     const argv = [_:null]?[*:0]const u8{
         "/usr/bin/busctl",
         if (bus == .user) "--user" else "--system",
@@ -62,7 +56,7 @@ fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
 
 fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}/cgroup", .{pid});
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cgroup", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
 
     if (fd < 0) return error.ReadMembershipFailed;
@@ -92,7 +86,7 @@ fn scopePath(path: []const u8, unit: []const u8) bool {
 
 pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
     var unit_buf: [64]u8 = undefined;
-    const unit = try std.fmt.bufPrintZ(&unit_buf, "thorcon-{d}.scope", .{pid});
+    const unit = try std.fmt.bufPrintSentinel(&unit_buf, "thorcon-{d}.scope", .{pid}, 0);
     var original: [4096]u8 = undefined;
     var current: [4096]u8 = undefined;
     const before = try membership(pid, &original);
@@ -107,7 +101,7 @@ pub fn delegate(bus: Bus, pid: c.pid_t, buffer: []u8) ![:0]const u8 {
         const path = try membership(pid, &current);
 
         if (scopePath(path, unit)) {
-            const dir = try std.fmt.bufPrintZ(buffer, "/sys/fs/cgroup{s}", .{path});
+            const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
             var info: c.struct_statfs = undefined;
 
             if (c.statfs(dir.ptr, &info) != 0 or info.f_type != 0x63677270)

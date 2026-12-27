@@ -1,11 +1,6 @@
 const std = @import("std");
 pub const Entry = @import("ocispec").runtime.LinuxIdMapping;
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("pwd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 const max_entries = 340;
 
@@ -114,12 +109,12 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     var storage: [1 + 3 * max_entries][12]u8 = undefined;
     var argv: [storage.len + 2]?[*:0]const u8 = undefined;
     argv[0] = helper;
-    argv[1] = (try std.fmt.bufPrintZ(&storage[0], "{d}", .{pid})).ptr;
+    argv[1] = (try std.fmt.bufPrintSentinel(&storage[0], "{d}", .{pid}, 0)).ptr;
     var n: usize = 2;
 
     for (entries) |entry| {
         for ([_]u32{ entry.containerID, entry.hostID, entry.size }) |value| {
-            argv[n] = (try std.fmt.bufPrintZ(&storage[n - 1], "{d}", .{value})).ptr;
+            argv[n] = (try std.fmt.bufPrintSentinel(&storage[n - 1], "{d}", .{value}, 0)).ptr;
             n += 1;
         }
     }

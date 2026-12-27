@@ -1,4 +1,4 @@
-// Thorcon container process lifecycle (Linux / Zig 0.16.x, link libc).
+// Thorcon container process lifecycle (Linux / Zig 0.17.1, link libc).
 //
 // prepare(): called during OCI create, inside the container child, after
 // rootfs preparation and credential changes.
@@ -8,12 +8,7 @@ const std = @import("std");
 const sync = @import("sync.zig");
 const linux = std.os.linux;
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("signal.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 // ABI-equivalent declaration. Keep Zig's sentinel pointer types rather
 // than casting away const or relying on translated char ** types.

@@ -58,17 +58,11 @@ pub const Config = struct {
 
         try validateString(bundle_path);
 
-        const bundle = try allocator.dupeZ(
-            u8,
-            bundle_path,
-        );
+        const bundle = try allocator.dupeSentinel(u8, bundle_path, 0);
 
         const runtime_spec = config_path orelse try joinPath(allocator, bundle, config_spec_file);
 
-        const runspec = try allocator.dupeZ(
-            u8,
-            runtime_spec,
-        );
+        const runspec = try allocator.dupeSentinel(u8, runtime_spec, 0);
 
         std.log.debug(
             "loading OCI configuration: {s}",
@@ -105,8 +99,8 @@ pub const Config = struct {
         const env: []const []const u8 = if (proc) |entry| entry.env orelse &.{} else &.{};
         const argv = try makeCStringArray(allocator, args);
         const envp = try makeCStringArray(allocator, env);
-        const process_path = try allocator.dupeZ(u8, if (proc != null) args[0] else "");
-        const cwd = try allocator.dupeZ(u8, if (proc) |entry| entry.cwd else "/");
+        const process_path = try allocator.dupeSentinel(u8, if (proc != null) args[0] else "", 0);
+        const cwd = try allocator.dupeSentinel(u8, if (proc) |entry| entry.cwd else "/", 0);
         const terminal_enabled = if (proc) |entry| entry.terminal orelse false else false;
 
         return .{
@@ -322,8 +316,8 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
 
         if (caps.* != .object) return err;
 
-        inline for (std.meta.fields(ocispec.runtime.LinuxCapabilities)) |field| {
-            if (!caps.object.contains(field.name)) try caps.object.put(scratch, field.name, .null);
+        inline for (@typeInfo(ocispec.runtime.LinuxCapabilities).@"struct".field_names) |name| {
+            if (!caps.object.contains(name)) try caps.object.put(scratch, name, .null);
         }
 
         // ocispec reports unknown names as SyntaxError. Confirm the error
@@ -432,7 +426,7 @@ fn resolveRootfs(
     rootfs: []const u8,
 ) ![:0]const u8 {
     if (std.fs.path.isAbsolute(rootfs)) {
-        return allocator.dupeZ(u8, rootfs);
+        return allocator.dupeSentinel(u8, rootfs, 0);
     }
 
     return joinPath(
@@ -454,7 +448,7 @@ pub fn joinPath(
 
     defer allocator.free(joined);
 
-    return allocator.dupeZ(u8, joined);
+    return allocator.dupeSentinel(u8, joined, 0);
 }
 
 /// Convert Zig strings into a null-terminated
@@ -472,10 +466,7 @@ fn makeCStringArray(
     );
 
     for (values, 0..) |value, i| {
-        const str = try allocator.dupeZ(
-            u8,
-            value,
-        );
+        const str = try allocator.dupeSentinel(u8, value, 0);
 
         result[i] = str.ptr;
     }

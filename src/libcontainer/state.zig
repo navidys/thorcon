@@ -1,17 +1,8 @@
 // Thorcon: persistent host-side OCI container state.
-// Linux, Zig 0.16.x, link libc (-lc).
+// Linux, Zig 0.17.1, link libc (-lc).
 const std = @import("std");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("unistd.h");
-    @cInclude("fcntl.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/file.h");
-    @cInclude("stdio.h");
-    @cInclude("errno.h");
-    @cInclude("time.h");
-});
+const c = @import("linux_c");
 
 pub const default_root = "/run/thorcon";
 pub const oci_version = "1.1.0";
@@ -204,7 +195,7 @@ pub const StateDir = struct {
         const root_fd = try openRoot(allocator, root, true);
         defer _ = c.close(root_fd);
 
-        const id_z = try allocator.dupeZ(u8, id);
+        const id_z = try allocator.dupeSentinel(u8, id, 0);
         defer allocator.free(id_z);
 
         if (c.mkdirat(root_fd, id_z.ptr, 0o700) != 0) {
@@ -235,12 +226,12 @@ pub const StateDir = struct {
         root: []const u8,
         id: []const u8,
     ) !StateDir {
-        const id_z = try allocator.dupeZ(u8, id);
+        const id_z = try allocator.dupeSentinel(u8, id, 0);
         errdefer allocator.free(id_z);
 
         const path = try std.fs.path.join(allocator, &.{ root, id });
         defer allocator.free(path);
-        const path_z = try allocator.dupeZ(u8, path);
+        const path_z = try allocator.dupeSentinel(u8, path, 0);
         errdefer allocator.free(path_z);
 
         const fd = c.openat(root_fd, id_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
@@ -278,7 +269,7 @@ pub const StateDir = struct {
         try validateId(name);
         const path = try std.fs.path.join(self.allocator, &.{ self.path, name });
         defer self.allocator.free(path);
-        return self.allocator.dupeZ(u8, path);
+        return self.allocator.dupeSentinel(u8, path, 0);
     }
 
     // Atomic replacement, with per-container lock already held.
@@ -384,7 +375,7 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
     const clean_root = std.mem.trimEnd(u8, root, "/");
 
     if (clean_root.len == 0) return error.InvalidStateRoot;
-    const root_z = try allocator.dupeZ(u8, clean_root);
+    const root_z = try allocator.dupeSentinel(u8, clean_root, 0);
     defer allocator.free(root_z);
 
     if (create and c.mkdir(root_z.ptr, 0o700) != 0) {
@@ -476,7 +467,7 @@ fn parseProcStat(bytes: []const u8) !ProcIdentity {
 fn readProcIdentity(pid: u32) !?ProcIdentity {
     if (pid == 0 or pid > std.math.maxInt(c_int)) return error.InvalidPid;
     var path_buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buffer, "/proc/{d}/stat", .{pid});
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
 
     if (fd < 0) {

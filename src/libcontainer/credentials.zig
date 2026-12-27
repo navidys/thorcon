@@ -1,14 +1,6 @@
 const std = @import("std");
 
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-
-    @cInclude("unistd.h");
-    @cInclude("sys/types.h");
-    @cInclude("sys/stat.h");
-    @cInclude("grp.h");
-    @cInclude("errno.h");
-});
+const c = @import("linux_c");
 
 pub const CredentialsError = error{
     InvalidUID,

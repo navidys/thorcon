@@ -69,8 +69,8 @@ pub const Sets = struct {
         const caps = input orelse return .{};
         var sets: Sets = .{};
 
-        inline for (std.meta.fields(Sets)) |field| {
-            @field(sets, field.name) = mask(@field(caps, field.name));
+        inline for (@typeInfo(Sets).@"struct".field_names) |name| {
+            @field(sets, name) = mask(@field(caps, name));
         }
 
         if (sets.effective & ~sets.permitted != 0) return error.InvalidEffectiveCapabilities;
@@ -84,7 +84,7 @@ pub const Sets = struct {
         const requested = self.bounding | self.permitted | self.inheritable;
 
         for (0..64) |index| {
-            const result = linux.prctl(@intFromEnum(linux.PR.CAPBSET_READ), index, 0, 0, 0);
+            const result = linux.prctl(@backingInt(linux.PR.CAPBSET_READ), index, 0, 0, 0);
 
             if (linux.errno(result) == .INVAL) {
                 if (requested >> @intCast(index) != 0) return error.UnsupportedCapability;
@@ -146,7 +146,7 @@ fn set(data: *const [2]Data) !void {
 }
 
 fn control(op: linux.PR, arg: usize, value: usize) !void {
-    try check(@tagName(op), linux.prctl(@intFromEnum(op), arg, value, 0, 0));
+    try check(@tagName(op), linux.prctl(@backingInt(op), arg, value, 0, 0));
 }
 
 fn check(op: []const u8, result: usize) !void {
