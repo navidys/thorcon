@@ -38,6 +38,7 @@ fn startScope(bus: Bus, unit: [*:0]const u8, pid: c.pid_t) !void {
 
     if (child < 0) return error.ScopeHelperForkFailed;
     if (child == 0) {
+        if (@import("process.zig").protectDescriptors(0) != 0) c._exit(125);
         _ = c.execv(argv[0].?, @ptrCast(&argv));
         c._exit(127);
     }

@@ -14,6 +14,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\  --keep            do not delete the container after it exits
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\-f, --config <str>  override the config file name
+        \\    --preserve-fds <u32>  pass additional FDs to the container
         \\-h, --help          display help and exit.
         \\<str>
         \\
@@ -58,6 +59,7 @@ fn usage(io: std.Io) !void {
         \\      --keep                   do not delete the container after it exits
         \\      --no-pivot               do not use pivot_root
         \\      --pid-file=FILE          where to write the PID of the container
+        \\      --preserve-fds=N         pass additional FDs to the container
         \\  -h, --help                   display help and exit
         \\
     );

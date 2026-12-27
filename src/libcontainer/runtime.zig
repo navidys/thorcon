@@ -22,6 +22,7 @@ const exec_process = @import("exec.zig");
 const c = @import("linux_c");
 
 pub const RuntimeConfig = struct {
+    preserve_fds: u32 = 0,
     // Host path relative to the caller, independent of the OCI bundle.
     pid_file: ?[]const u8 = null,
     no_pivot: bool = false,
@@ -557,6 +558,7 @@ const Launch = struct {
 };
 
 fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
+    try process.validatePreservedFds(config.preserve_fds);
     const launch = try validateConfig(config, mode);
 
     if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
@@ -965,6 +967,7 @@ fn launchLocked(
                 .readonly_paths = runconfig.readonlyPaths(config.spec.spec()),
                 .readonly = config.spec.readonlyRootfs(),
                 .process = if (config.spec.spec().process != null) .{
+                    .preserve_fds = config.preserve_fds,
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
                     .envp = config.spec.envp,

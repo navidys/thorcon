@@ -13,6 +13,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\-t, --tty            allocate a dedicated PTY.
         \\-u, --user <str>     run as numeric UID[:GID].
         \\    --cwd <str>      working directory inside the container.
+        \\    --preserve-fds <u32>       pass additional FDs to the container
         \\-h, --help           display help and exit.
         \\<str>
         \\<str>
@@ -80,6 +81,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     // Detached commands return their startup status.
     return try libcontainer.runtime.exec(allocator, .{
+        .preserve_fds = res.args.@"preserve-fds" orelse 0,
         .container_id = container_name,
         .state_root = root_dir,
         .argv = argv.ptr,
@@ -96,13 +98,14 @@ fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: thorcon [OPTION...] exec [OPTION...] CONTAINER COMMAND [ARG...]
         \\
-        \\      --cwd=CWD          current working directory
-        \\  -d, --detach           run in background with stdio on /dev/null (incompatible with -i and -t)
-        \\  -e, --env=KEY=VALUE    set a variable for this command (repeatable, last value wins)
-        \\  -i, --interactive      forward stdin (use -it for terminal input)
-        \\  -t, --tty              allocate a dedicated PTY
-        \\  -u, --user=UID[:GID]   set numeric IDs (default GID from PID 1), clear supplementary groups
-        \\  -h, --help             display help and exit
+        \\      --cwd=CWD           current working directory
+        \\  -d, --detach            run in background with stdio on /dev/null (incompatible with -i and -t)
+        \\  -e, --env=KEY=VALUE     set a variable for this command (repeatable, last value wins)
+        \\  -i, --interactive       forward stdin (use -it for terminal input)
+        \\  -t, --tty               allocate a dedicated PTY
+        \\  -u, --user=UID[:GID]    set numeric IDs (default GID from PID 1), clear supplementary groups
+        \\      --preserve-fds=N    pass additional FDs to the container
+        \\  -h, --help              display help and exit
         \\
     );
 }

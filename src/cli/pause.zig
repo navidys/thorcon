@@ -51,7 +51,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 fn usage(io: std.Io, comptime action: Action) !void {
     try std.Io.File.stdout().writeStreamingAll(io, "Usage: thorcon [OPTION...] " ++ @tagName(action) ++ " CONTAINER\n" ++
         \\
-        \\  -h, --help             display help and exit
+        \\  -h, --help    display help and exit
         \\
     );
 }

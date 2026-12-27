@@ -166,6 +166,7 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
 
     if (child < 0) return error.MappingHelperForkFailed;
     if (child == 0) {
+        if (@import("process.zig").protectDescriptors(0) != 0) c._exit(125);
         _ = c.execv(helper, @ptrCast(&argv));
         c._exit(127);
     }

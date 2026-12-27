@@ -105,6 +105,8 @@ Use `thorcon --systemd-cgroup create NAME` or `thorcon --cgroup-manager=systemd 
 Both flags are global and must precede the command name.
 If you specify a manager more than once, the values must agree.
 
+Use `--preserve-fds=N` after `create`, `run`, or `exec` to pass N consecutive open file descriptors starting at FD 3. The default is zero. For example, `thorcon run --preserve-fds=1 demo 3<input.txt` makes the file available on FD 3. For a separate `create` and `start`, supply the descriptors at creation.
+
 ## Features and roadmap
 
 | Feature               | Description                                           | State |

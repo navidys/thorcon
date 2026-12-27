@@ -15,6 +15,7 @@ const libc = struct {
 };
 
 pub const ExecConfig = struct {
+    preserve_fds: u32 = 0,
     container_id: []const u8,
     state_root: []const u8 = state.default_root,
     argv: [*:null]?[*:0]u8,
@@ -107,6 +108,7 @@ const Target = struct {
 /// The host parent never joins the target namespaces. The stage is an
 /// isolated supervisor; setns(CLONE_NEWPID) applies to its next child.
 pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
+    try process.validatePreservedFds(config.preserve_fds);
     if (config.argv[0] == null or config.argv[0].?[0] == 0 or config.cwd[0] != '/')
         return error.InvalidExecConfiguration;
 
@@ -496,6 +498,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     _ = c.close(life_fd);
 
     const proc = process.ProcessConfig{
+        .preserve_fds = config.preserve_fds,
         .path = config.argv[0].?,
         .argv = config.argv,
         .envp = target.envp,

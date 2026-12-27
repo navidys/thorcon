@@ -56,7 +56,7 @@ fn usage(io: std.Io) !void {
         \\  example: {"type":"bind","source":"/srv/data","destination":"/data","options":["ro"]}
         \\  removal only needs {"destination":"/data"}.
         \\
-        \\  -h, --help             display help and exit
+        \\  -h, --help    display help and exit
         \\
     );
 }
