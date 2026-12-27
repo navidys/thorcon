@@ -179,6 +179,7 @@ pub const NamespaceError = error{
     HostnameFailed,
     DomainnameFailed,
     CgroupNamespaceFailed,
+    LoopbackSetupFailed,
     ChildReleaseFailed,
 };
 
@@ -210,8 +211,7 @@ const release_token: u8 = 1;
 ///
 /// Parent: closes ready_read_fd, returns the child's host-visible PID.
 /// Child: closes ready_write_fd, blocks until it receives byte 1, closes
-/// ready_read_fd, creates the cgroup namespace (if requested), sets UTS
-/// names and returns .child.
+/// ready_read_fd, completes cgroup, loopback and UTS setup, then returns .child.
 ///
 /// On a returned error both descriptors remain owned by the caller.
 /// A child-side error terminates the child; it does not return into the
@@ -246,6 +246,10 @@ pub fn createPaused(
     // Creating the namespace before attachment would select the wrong
     // cgroup root.
     setupCgroupNamespace(config) catch |err| childFailure(err);
+
+    // The child still has CAP_NET_ADMIN in its newly created namespace.
+    // Never change interfaces in a joined or inherited namespace.
+    if (config.new_network) setupLoopback() catch |err| childFailure(err);
 
     if (config.new_uts) {
         setupUTS(config) catch |err| childFailure(err);
@@ -586,6 +590,24 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
     }
 }
 
+fn setupLoopback() NamespaceError!void {
+    const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+    if (fd < 0) return loopbackFailure("socket");
+    defer _ = c.close(fd);
+
+    var req = std.mem.zeroes(linux.ifreq);
+    @memcpy(req.ifrn.name[0..2], "lo");
+    if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0) return loopbackFailure("SIOCGIFFLAGS");
+    if (req.ifru.flags.UP) return;
+    req.ifru.flags.UP = true;
+    if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0) return loopbackFailure("SIOCSIFFLAGS");
+}
+
+fn loopbackFailure(operation: []const u8) NamespaceError {
+    std.log.err("loopback {s} failed: errno={d}", .{ operation, std.c._errno().* });
+    return error.LoopbackSetupFailed;
+}
+
 fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
     if (!config.new_cgroup)
         return;
@@ -682,4 +704,31 @@ test "namespace targets must be absolute, typed namespace handles" {
     try std.testing.expectError(error.WrongNamespaceType, openTargets(paths));
     paths.set(.Network, "/dev/null");
     try std.testing.expectError(error.WrongNamespaceType, openTargets(paths));
+}
+
+test "loopback comes up in an isolated network namespace" {
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        if (c.unshare(c.CLONE_NEWUSER | c.CLONE_NEWNET) != 0) {
+            const err = std.c._errno().*;
+            if (err == c.EPERM or err == c.EINVAL or err == c.ENOSYS) c._exit(77);
+            c._exit(1);
+        }
+        setupLoopback() catch c._exit(2);
+        setupLoopback() catch c._exit(3);
+        const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+        if (fd < 0) c._exit(4);
+        var req = std.mem.zeroes(linux.ifreq);
+        @memcpy(req.ifrn.name[0..2], "lo");
+        if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0 or !req.ifru.flags.UP or !req.ifru.flags.LOOPBACK)
+            c._exit(5);
+        c._exit(0);
+    }
+    var status: c_int = undefined;
+    while (c.waitpid(pid, &status, 0) < 0) {
+        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+    }
+    if (status == 77 << 8) return error.SkipZigTest;
+    try std.testing.expectEqual(0, status);
 }

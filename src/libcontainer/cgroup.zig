@@ -36,7 +36,7 @@ pub const Manager = enum {
     pub fn select(self: Manager, rootless: bool) !Manager {
         return switch (self) {
             .auto => if (rootless) .systemd else .cgroupfs,
-            .cgroupfs => if (rootless) error.InvalidCgroupManager else .cgroupfs,
+            .cgroupfs => .cgroupfs,
             .systemd => .systemd,
             .none => if (rootless) .none else error.InvalidCgroupManager,
         };
@@ -87,7 +87,12 @@ pub const ResourceConfig = struct {
     }
 
     pub fn hasLimits(self: ResourceConfig) bool {
-        return self.device_rules.len != 0 or self.unified != null or self.needsCpu() or self.needsCpuset() or self.needsMemory() or
+        return self.device_rules.len != 0 or self.needsControllers();
+    }
+
+    // Device filters attach directly to a leaf without enabling controllers.
+    fn needsControllers(self: ResourceConfig) bool {
+        return self.unified != null or self.needsCpu() or self.needsCpuset() or self.needsMemory() or
             self.pids_max != null or self.io_max != null or self.block_io != null or
             self.hugepages.len != 0 or self.rdma != null;
     }
@@ -546,6 +551,102 @@ pub fn create(
 
 const mount_root = "/sys/fs/cgroup";
 
+pub fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cgroup", .{pid}, 0);
+    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+
+    if (fd < 0) return error.ReadMembershipFailed;
+    defer _ = c.close(fd);
+    const n = c.read(fd, buf.ptr, buf.len);
+
+    if (n <= 0 or n == buf.len) return error.ReadMembershipFailed;
+    var lines = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
+
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "0::/")) return line[3..];
+    }
+    return error.CgroupV2Required;
+}
+
+// Work only inside a contiguous delegation owned by the caller. When
+// controllers are needed, a populated leaf cannot enable them (cgroup v2's
+// no-internal-process rule). Look for the nearest empty delegated ancestor.
+pub fn delegatedParent(buf: []u8, limits: ResourceConfig) ![]const u8 {
+    var raw: [max_path]u8 = undefined;
+    const member = try membership(c.getpid(), &raw);
+    if (!validMembership(member)) return error.InvalidCgroupPath;
+    var path: []const u8 = try std.fmt.bufPrint(buf, "{s}{s}", .{ mount_root, if (member.len == 1) "" else member });
+    while (true) {
+        var storage: [max_path]u8 = undefined;
+        const z = try std.fmt.bufPrintSentinel(&storage, "{s}", .{path}, 0);
+        const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        if (fd < 0) return error.CgroupNotDelegated;
+        defer _ = c.close(fd);
+        _ = try directoryInode(fd);
+        for ([_][*:0]const u8{ ".", "cgroup.procs", "cgroup.subtree_control" }) |name| {
+            var st: c.struct_stat = undefined;
+            if (c.fstatat(fd, name, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or
+                st.st_uid != c.geteuid() or st.st_mode & 0o200 == 0)
+                return error.CgroupNotDelegated;
+        }
+        if (!limits.needsControllers() or path.len == mount_root.len) return path;
+        const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        if (procs < 0) return error.OpenFailed;
+        defer _ = c.close(procs);
+        var byte: u8 = undefined;
+        const n = c.read(procs, &byte, 1);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) return path;
+        path = std.fs.path.dirname(path) orelse return error.InvalidCgroupPath;
+    }
+}
+
+fn validMembership(path: []const u8) bool {
+    if (std.mem.eql(u8, path, "/")) return true;
+    if (path.len == 0 or path[0] != '/') return false;
+    var parts = std.mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+fn below(path: []const u8, base: []const u8) bool {
+    return path.len > base.len and path[base.len] == '/' and std.mem.startsWith(u8, path, base);
+}
+
+// Relative OCI paths start at the delegation. Absolute paths are relative
+// to the mount and must name a descendant of that same delegation.
+pub fn resolveDelegated(buf: []u8, base: []const u8, id: []const u8, configured: ?[]const u8) ![]const u8 {
+    const raw = configured orelse id;
+    const path = if (std.mem.startsWith(u8, raw, "/"))
+        try std.fmt.bufPrint(buf, "{s}{s}", .{ mount_root, raw })
+    else
+        try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, raw });
+    if (!below(path, base)) return error.InvalidCgroupPath;
+    var parts = std.mem.splitScalar(u8, path[base.len + 1 ..], '/');
+    while (parts.next()) |part| {
+        if (!validContainerId(part)) return error.InvalidCgroupPath;
+    }
+    return path;
+}
+
+test "delegated cgroupfs confines OCI paths to the caller's subtree" {
+    const base = mount_root ++ "/user.slice/user@1000.service";
+    var buf: [max_path]u8 = undefined;
+    try std.testing.expectEqualStrings(base ++ "/demo", try resolveDelegated(&buf, base, "demo", null));
+    try std.testing.expectEqualStrings(base ++ "/team/job", try resolveDelegated(&buf, base, "demo", "team/job"));
+    try std.testing.expectEqualStrings(base ++ "/job", try resolveDelegated(&buf, base, "demo", "/user.slice/user@1000.service/job"));
+    for ([_][]const u8{ "", "../escape", "/other", "/user.slice/user@1000.service2/job", "group//job", "group/.", "a:b:c" }) |bad|
+        try std.testing.expectError(error.InvalidCgroupPath, resolveDelegated(&buf, base, "demo", bad));
+    try std.testing.expect(!validMembership("/../outside"));
+    const devices_only = ResourceConfig{ .device_rules = &.{.{ .allow = false }} };
+    try std.testing.expect(devices_only.hasLimits());
+    try std.testing.expect(!devices_only.needsControllers());
+    try std.testing.expectError(error.InvalidCgroupPath, prepareSubtree(base, mount_root, .{}));
+}
+
 // Both /team/job and team/job are relative to the cgroupfs mount.
 // The last component is always created exclusively for this container.
 pub fn resolvePath(buf: []u8, parent: []const u8, id: []const u8, configured: ?[]const u8) ![]const u8 {
@@ -566,15 +667,20 @@ pub fn resolvePath(buf: []u8, parent: []const u8, id: []const u8, configured: ?[
 
 // Ancestors may be shared with other containers. Only the leaf is owned.
 pub fn prepareParent(parent: []const u8, limits: ResourceConfig) !void {
+    return prepareSubtree(mount_root, parent, limits);
+}
+
+pub fn prepareSubtree(base: []const u8, parent: []const u8, limits: ResourceConfig) !void {
+    if (!std.mem.eql(u8, parent, base) and !below(parent, base)) return error.InvalidCgroupPath;
     if (!std.mem.eql(u8, parent, mount_root) and !std.mem.startsWith(u8, parent, mount_root ++ "/"))
         return error.InvalidCgroupPath;
 
-    var end: usize = mount_root.len;
+    var end: usize = base.len;
 
     while (true) {
         const current = parent[0..end];
 
-        if (end != mount_root.len) {
+        if (end != base.len) {
             if (!validContainerId(std.fs.path.basename(current))) return error.InvalidCgroupPath;
             try createParent(current);
         }
@@ -617,7 +723,7 @@ pub fn createParent(
 
 // A delegated scope must move init to the leaf before enabling controllers.
 pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError!void {
-    if (!limits.hasLimits()) return;
+    if (!limits.needsControllers()) return;
     var buffer: [4096]u8 = undefined;
     const available = try readFile(parent, "cgroup.controllers", &buffer);
     var command: [4096]u8 = undefined;
@@ -675,7 +781,7 @@ test "manager selection preserves rootful ownership and rootless isolation" {
     try std.testing.expectEqual(Manager.cgroupfs, try Manager.auto.select(false));
     try std.testing.expectEqual(Manager.systemd, try Manager.auto.select(true));
     try std.testing.expectEqual(Manager.none, try Manager.none.select(true));
-    try std.testing.expectError(error.InvalidCgroupManager, Manager.cgroupfs.select(true));
+    try std.testing.expectEqual(Manager.cgroupfs, try Manager.cgroupfs.select(true));
     try std.testing.expectError(error.InvalidCgroupManager, Manager.none.select(false));
     try std.testing.expectEqual(Manager.systemd, try Manager.systemd.select(false));
 }

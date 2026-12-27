@@ -16,6 +16,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\-t, --tty            allocate a dedicated PTY.
         \\-u, --user <str>     run as numeric UID[:GID].
         \\    --cwd <str>      working directory inside the container.
+        \\    --no-new-privs    enable Linux no_new_privs for this command
         \\    --preserve-fds <u32>       pass additional FDs to the container
         \\-h, --help           display help and exit.
         \\<str>
@@ -60,6 +61,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(4 * 1024 * 1024));
         var cfg = try libcontainer.exec.fromProcess(a, container_name, data);
         cfg.state_root = root_dir;
+        cfg.no_new_privs = res.args.@"no-new-privs" != 0;
         cfg.detach = res.args.detach != 0;
         cfg.pid_file = res.args.@"pid-file";
         cfg.console_socket = res.args.@"console-socket";
@@ -108,6 +110,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         .user = res.args.user,
         .env = res.args.env,
         .interactive = res.args.interactive != 0,
+        .no_new_privs = res.args.@"no-new-privs" != 0,
         .detach = res.args.detach != 0,
         .tty = res.args.tty != 0,
     });
@@ -128,6 +131,7 @@ fn usage(io: std.Io) !void {
         \\  -i, --interactive            forward stdin (use -it for terminal input)
         \\  -t, --tty                    allocate a dedicated PTY
         \\  -u, --user=UID[:GID]         set numeric IDs (default GID from PID 1), clear supplementary groups
+        \\      --no-new-privs           enable Linux no_new_privs for this command
         \\      --preserve-fds=N         pass additional FDs to the container
         \\  -h, --help                   display help and exit
         \\

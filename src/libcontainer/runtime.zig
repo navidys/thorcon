@@ -559,6 +559,10 @@ const Launch = struct {
     manager: cgroup.Manager,
     limits: cgroup.ResourceConfig,
     capabilities: @import("capabilities.zig").Sets,
+
+    fn canInheritCgroup(self: *const Launch, requested: cgroup.Manager) bool {
+        return self.rootless and requested == .auto and self.scope == null and !self.limits.hasLimits();
+    }
 };
 
 fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
@@ -731,7 +735,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         }
 
         if (linux.cgroupsPath) |path| {
-            if (rootless and manager != .systemd) return error.RootlessCgroupUnsupported;
+            if (manager == .none) return error.RootlessCgroupUnsupported;
             if (manager == .systemd) {
                 scope = systemd.Scope.parse(path) catch |err| {
                     if (rootless) return error.RootlessCgroupUnsupported;
@@ -751,7 +755,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             }
         }
 
-        if (manager == .cgroupfs) {
+        if (manager == .cgroupfs and !rootless) {
             var buf: [4095]u8 = undefined;
             _ = try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, linux.cgroupsPath);
         }
@@ -782,6 +786,7 @@ fn launchLocked(
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
     rec.capabilities = launch.capabilities;
+    rec.no_new_privileges = config.spec.noNewPrivileges();
 
     if (config.spec.spec().process) |proc| rec.rlimits = proc.rlimits orelse &.{};
 
@@ -837,9 +842,17 @@ fn launchLocked(
     if (manager == .cgroupfs) {
         const configured = if (config.spec.spec().linux) |linux| linux.cgroupsPath else null;
         var buf: [4095]u8 = undefined;
-        const path = try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, configured);
+        var base_buf: [4096]u8 = undefined;
+        const base = if (rootless) try cgroup.delegatedParent(&base_buf, limits) else null;
+        const path = if (base) |delegation|
+            try cgroup.resolveDelegated(&buf, delegation, config.container_id, configured)
+        else
+            try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, configured);
         const parent = std.fs.path.dirname(path) orelse return error.InvalidCgroupPath;
-        try cgroup.prepareParent(parent, limits);
+        if (base) |delegation|
+            try cgroup.prepareSubtree(delegation, parent, limits)
+        else
+            try cgroup.prepareParent(parent, limits);
 
         cg_opt = cgroup.create(allocator, parent, std.fs.path.basename(path)) catch |err|
             return reported("cgroup creation", err, error.CgroupCreationFailed);
@@ -986,7 +999,7 @@ fn launchLocked(
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
                 .capabilities = launch.capabilities,
-                .no_new_privileges = config.spec.noNewPrivileges(),
+                .no_new_privileges = rec.no_new_privileges,
                 .rootless = rootless or joined_user,
                 .new_user = ns_config.new_user,
                 .groups_locked = child.groups_locked,
@@ -1044,8 +1057,7 @@ fn launchLocked(
                 const scope = systemd.delegate(bus, pid, launch.scope, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
-                    if (err != error.UserManagerUnavailable or config.cgroup_manager != .auto or
-                        launch.scope != null or limits.hasLimits()) return err;
+                    if (err != error.UserManagerUnavailable or !launch.canInheritCgroup(config.cgroup_manager)) return err;
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -1510,8 +1522,20 @@ test "rootless Podman requests a user scope and a PID limit" {
     try std.testing.expectEqualStrings("libpod", launch.scope.?.prefix);
     try std.testing.expectEqualStrings("demo", launch.scope.?.name);
     try std.testing.expectEqual(2048, launch.limits.pids_max.?);
+    try std.testing.expect(!launch.canInheritCgroup(.auto));
     cfg.cgroup_manager = .none;
     try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .mapped_root));
+    cfg.cgroup_manager = .auto;
+    linux.cgroupsPath = null;
+    const limited = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expect(!limited.canInheritCgroup(.auto));
+    linux.resources = null;
+    const automatic = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expect(automatic.canInheritCgroup(.auto));
+    try std.testing.expect(!automatic.canInheritCgroup(.systemd));
+    linux.cgroupsPath = "user.slice:libpod:demo";
+    const named = try validateConfigFor(cfg, .foreground, .mapped_root);
+    try std.testing.expect(!named.canInheritCgroup(.auto));
 }
 
 test "rootful managers share resource validation and respect scope ownership" {
