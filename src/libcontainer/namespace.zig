@@ -715,12 +715,20 @@ test "loopback comes up in an isolated network namespace" {
             if (err == c.EPERM or err == c.EINVAL or err == c.ENOSYS) c._exit(77);
             c._exit(1);
         }
-        setupLoopback() catch c._exit(2);
-        setupLoopback() catch c._exit(3);
         const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
         if (fd < 0) c._exit(4);
         var req = std.mem.zeroes(linux.ifreq);
         @memcpy(req.ifrn.name[0..2], "lo");
+        // Some runners permit unshare but deny network administration.
+        // Probe permission with unchanged flags before testing activation.
+        if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0) c._exit(6);
+        if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0) {
+            const err = std.c._errno().*;
+            if (err == c.EPERM or err == c.EACCES) c._exit(77);
+            c._exit(7);
+        }
+        setupLoopback() catch c._exit(2);
+        setupLoopback() catch c._exit(3);
         if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0 or !req.ifru.flags.UP or !req.ifru.flags.LOOPBACK)
             c._exit(5);
         c._exit(0);
