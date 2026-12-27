@@ -1,5 +1,6 @@
 // A transient scope owns the paused init. Its delegated child holds the
 // workload. The manager removes the scope when its last process exits.
+const membership = @import("cgroup.zig").membership;
 const std = @import("std");
 const c = @import("linux_c");
 
@@ -77,24 +78,6 @@ fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: c.pid_t)
         .user => error.UserManagerUnavailable,
         .system => error.SystemManagerUnavailable,
     };
-}
-
-fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
-    var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cgroup", .{pid}, 0);
-    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
-
-    if (fd < 0) return error.ReadMembershipFailed;
-    defer _ = c.close(fd);
-    const n = c.read(fd, buf.ptr, buf.len);
-
-    if (n <= 0 or n == buf.len) return error.ReadMembershipFailed;
-    var lines = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
-
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "0::/")) return line[3..];
-    }
-    return error.CgroupV2Required;
 }
 
 fn scopePath(path: []const u8, slice: []const u8, unit: []const u8) bool {

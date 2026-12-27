@@ -41,7 +41,7 @@ const main_parsers = .{
 
 // The parameters for `main`. Parameters for the subcommands are specified further down.
 const main_params = clap.parseParamsComptime(
-    \\    --cgroup-manager <str>... auto, cgroupfs, systemd or none
+    \\    --cgroup-manager <str>... auto, cgroupfs, systemd, none or disabled
     \\    --systemd-cgroup use systemd cgroups
     \\-r, --root <PATH>   rootdir
     \\-h, --help          display this help and exit.
@@ -132,7 +132,7 @@ fn usage(io: std.Io) !void {
         \\        start    - start a container
         \\        state    - output the state of a container
         \\
-        \\      --cgroup-manager=MODE  auto (default), cgroupfs, systemd or none
+        \\      --cgroup-manager=MODE  auto (default), cgroupfs, systemd, none (alias: disabled)
         \\      --systemd-cgroup       equivalent to --cgroup-manager=systemd
         \\  -d, --debug                enable debug
         \\  -r, --root=DIR             container state directory
@@ -153,7 +153,7 @@ const Manager = libcontainer.cgroup.Manager;
 fn resolveManager(systemd: bool, values: []const []const u8) !Manager {
     var selected: ?Manager = if (systemd) .systemd else null;
     for (values) |value| {
-        const next = std.meta.stringToEnum(Manager, value) orelse return error.InvalidCgroupManager;
+        const next: Manager = if (std.mem.eql(u8, value, "disabled")) .none else std.meta.stringToEnum(Manager, value) orelse return error.InvalidCgroupManager;
         if (selected != null and selected != next) return error.ConflictingCgroupManagers;
         selected = next;
     }
@@ -165,6 +165,8 @@ test "global cgroup manager defaults, alias and conflicts" {
     try std.testing.expectEqual(Manager.systemd, try resolveManager(true, &.{}));
     try std.testing.expectEqual(Manager.systemd, try resolveManager(true, &.{"systemd"}));
     try std.testing.expectEqual(Manager.none, try resolveManager(false, &.{"none"}));
+    try std.testing.expectEqual(Manager.none, try resolveManager(false, &.{ "disabled", "none" }));
+    try std.testing.expectError(error.ConflictingCgroupManagers, resolveManager(true, &.{"disabled"}));
     try std.testing.expectError(error.ConflictingCgroupManagers, resolveManager(true, &.{"cgroupfs"}));
     try std.testing.expectError(error.ConflictingCgroupManagers, resolveManager(false, &.{ "auto", "systemd" }));
     try std.testing.expectError(error.InvalidCgroupManager, resolveManager(false, &.{"invalid"}));

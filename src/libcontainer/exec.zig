@@ -357,7 +357,6 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (t.mapped_user == same_user) return error.UnsupportedUserNamespace;
 
     if (t.mapped_user) {
-        if (unprivileged and rec.cgroup_path != null and rec.cgroup_manager != .systemd) return error.UnsupportedUserNamespace;
         t.uid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "uid_map"), if (rec.joined_user or !unprivileged) null else c.geteuid());
         t.gid_map = try idmap.parseProc(a, try readProc(a, t.procfd, "gid_map"), if (rec.joined_user or !unprivileged) null else c.getegid());
         const groups = try readProc(a, t.procfd, "setgroups");
@@ -435,11 +434,13 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         }
     }
 
-    if (!unprivileged or rec.cgroup_manager == .systemd) {
-        const cgpath = rec.cgroup_path orelse return error.MissingCgroup;
+    if (rec.cgroup_path) |cgpath| {
         t.cgfd = try @import("cgroup.zig").openVerified(a, cgpath, rec.id, rec.cgroup_inode, rec.pid);
 
         if (try @import("cgroup.zig").freezeRequested(t.cgfd)) return error.ContainerPaused;
+    } else if (rec.cgroup_manager != .none and !(unprivileged and rec.cgroup_manager == null)) {
+        // Only legacy unmanaged rootless records lack a manager field.
+        return error.MissingCgroup;
     }
 
     if (try rec.refresh()) return error.ContainerNotRunning;
