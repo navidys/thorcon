@@ -15,6 +15,7 @@ const init = @import("init.zig");
 const process = @import("process.zig");
 const runconfig = @import("config.zig");
 const state = @import("state.zig");
+const hook_runner = @import("hooks.zig");
 const sync = @import("sync.zig");
 const terminal = @import("terminal.zig");
 const exec_process = @import("exec.zig");
@@ -785,6 +786,18 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    const spec = config.spec.spec();
+    const runtime_hooks: hook_runner.RuntimeCreate = if (spec.hooks) |h| .{
+        .prestart = h.prestart orelse &.{},
+        .create_runtime = h.create_runtime orelse &.{},
+    } else .{};
+    // Rollback can delete the container before init reaches the created state.
+    rec.poststop = if (spec.hooks) |h| h.poststop orelse &.{} else &.{};
+    rec.poststart = if (spec.hooks) |h| h.poststart orelse &.{} else &.{};
+    if (rec.poststart.len != 0 or rec.poststop.len != 0) {
+        rec.ociVersion = spec.ociVersion;
+        rec.annotations = spec.annotations;
+    }
     rec.capabilities = launch.capabilities;
     rec.no_new_privileges = config.spec.noNewPrivileges();
 
@@ -935,6 +948,19 @@ fn launchLocked(
     const expected_root = if (shared_mount) try namespaceIdentity(config.spec.rootfs_path) else null;
     const host_pts = if (shared_mount and console != null) try terminal.hostDevptsDevice() else null;
 
+    const container_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h| h.create_container orelse &.{} else &.{};
+    const files = try hook_runner.openFiles(allocator, container_hooks);
+    defer hook_runner.closeFiles(allocator, files, files.len);
+    var input = rec.ociState();
+    input.ociVersion = spec.ociVersion;
+    input.annotations = spec.annotations;
+    const stage: ?hook_runner.Container = if (container_hooks.len == 0) null else .{
+        .list = container_hooks,
+        .files = files,
+        .input = input,
+        .ready = &ready,
+    };
+
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
         return reported("namespace creation", err, error.NamespaceCreationFailed);
 
@@ -967,6 +993,12 @@ fn launchLocked(
                 closeFd(&log_fd);
             }
 
+            if (stage) |container| {
+                if (!ns_config.new_mount) container.invoke() catch childError(&ready, "createContainer", 106);
+            } else if (runtime_hooks.enabled()) {
+                _ = ready.waitForHooks() catch c._exit(125);
+            }
+
             if (expected_root) |root| {
                 const actual = namespaceIdentity("/") catch childError(&ready, "joined root", 105);
 
@@ -982,6 +1014,7 @@ fn launchLocked(
             }
 
             const init_config = init.InitConfig{
+                .container_hooks = if (ns_config.new_mount) stage else null,
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
@@ -1016,7 +1049,7 @@ fn launchLocked(
 
             std.log.debug("Waiting for create commit", .{});
 
-            ready.readyAndWaitCommit(config.create_timeout_ms) catch |err| {
+            input.pid = ready.readyAndWaitCommit(config.create_timeout_ms) catch |err| {
                 std.log.err("create commit failed: {s}", .{@errorName(err)});
                 c._exit(125);
             };
@@ -1033,6 +1066,16 @@ fn launchLocked(
                 ticket.reportMissingProcess() catch c._exit(125);
                 c._exit(125);
             };
+            const start_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h| h.start_container orelse &.{} else &.{};
+            if (start_hooks.len != 0) {
+                input.status = .created;
+                ticket.beginHooks() catch c._exit(125);
+                hook_runner.startContainer(start_hooks, input) catch {
+                    ticket.finishHooks(false) catch {};
+                    c._exit(125);
+                };
+                ticket.finishHooks(true) catch c._exit(125);
+            }
             process.execAfterStart(payload, &ticket);
         },
         .parent => |pid| {
@@ -1085,6 +1128,14 @@ fn launchLocked(
             try releaseChild(release[1]);
             closeFd(&release[1]);
 
+            if (runtime_hooks.enabled() or stage != null) {
+                try ready.waitForNamespaces(config.create_timeout_ms);
+                input.pid = @intCast(pid);
+                try runtime_hooks.invoke(allocator, input);
+                try ready.finishHooks(pid);
+                if (stage != null) try ready.waitContainerHooks();
+            }
+
             switch (try ready.waitReady(config.create_timeout_ms)) {
                 .ready => {},
                 .failed => |detail| {
@@ -1101,7 +1152,7 @@ fn launchLocked(
 
             try rec.markCreated(pid);
             try dir.save(&rec);
-            try ready.commit(config.create_timeout_ms);
+            try ready.commit(config.create_timeout_ms, pid);
             ready.deinit();
 
             const pid_path = if (config.pid_file) |path| try allocator.dupeSentinel(u8, path, 0) else null;
@@ -1237,10 +1288,38 @@ fn startLocked(
         .exec_channel_closed => {
             // EOF is the normal close-on-exec notification. The state module
             // checks liveness again (a very short-lived workload may be stopped).
+            // Capture the exec event even if a short-lived process has
+            // already exited when markRunning checks its identity.
+            var input = rec.ociState();
+            input.status = .running;
+            const poststart = rec.poststart;
+            rec.poststart = &.{};
             try rec.markRunning();
             try dir.save(rec);
             try sync.removeSocket(path);
             try unlinkKnown(dir.fd, pending_name);
+
+            if (poststart.len != 0) {
+                // A runtime hook may query this container through thorcon state.
+                try unlockDir(dir.fd);
+                const result = hook_runner.poststart(allocator, poststart, input);
+                try lockDir(dir.fd);
+                result catch |err| {
+                    std.log.err("poststart failed: {s}", .{@errorName(err)});
+                    if (rec.status != .stopped) {
+                        signalLocked(dir, rec, c.SIGKILL, true) catch |cause| switch (cause) {
+                            error.ProcessNotFound => {},
+                            else => return cause,
+                        };
+                        if (try rec.refresh()) try dir.save(rec);
+                    }
+                    return error.PoststartHookFailed;
+                };
+            }
+        },
+        .start_hooks_failed => {
+            try sync.removeSocket(path);
+            return error.StartContainerHookFailed;
         },
         .missing_process => {
             try sync.removeSocket(path);
@@ -1315,6 +1394,8 @@ fn deleteLocked(
         };
         return errnoReported("remove state directory", err, error.CleanupFailed);
     }
+
+    hook_runner.poststop(allocator, rec.poststop, rec.ociState());
 }
 
 fn removeCgroup(
@@ -1848,4 +1929,37 @@ test "PID file replaces a reaped PID but protects a live PID and symlinks" {
     try std.testing.expectEqual(0, c.unlink(file.ptr));
     try std.testing.expectEqual(0, c.symlink("missing", file.ptr));
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
+}
+
+test "poststop runs after deletion, continues on failure and does not repeat" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const bundle = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const root = try std.fs.path.join(a, &.{ bundle, "state" });
+    defer a.free(root);
+    {
+        var dir = try state.StateDir.reserve(a, root, "demo");
+        defer dir.deinit();
+        var rec = try state.Record.init("demo", bundle);
+        rec.ociVersion = "1.3.0";
+        var args = [_][]const u8{ "sh", "-c", "test ! -e state/demo && cat >> received" };
+        rec.poststop = &.{ .{ .path = "/bin/false" }, .{ .path = "/bin/sh", .args = &args, .timeout = 5 } };
+        rec.markStopped(0);
+        try dir.save(&rec);
+    }
+    try delete(a, root, "demo");
+    try deleteWithForce(a, root, "demo", true);
+    const data = try tmp.dir.readFileAlloc(std.testing.io, "received", a, .unlimited);
+    defer a.free(data);
+    const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(state.OciState{
+        .ociVersion = "1.3.0",
+        .id = "demo",
+        .status = .stopped,
+        .pid = 0,
+        .bundle = bundle,
+    }, parsed.value);
 }

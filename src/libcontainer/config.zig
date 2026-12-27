@@ -273,6 +273,23 @@ fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     var parsed = try parseOciSpec(allocator, data);
     errdefer parsed.deinit();
 
+    // ocispec 0.6 uses snake_case hook fields. Only execute hooks
+    // configured under the OCI spelling, and keep them in the spec arena.
+    if (parsed.value.hooks) |*hooks| {
+        const Wire = struct { hooks: struct {
+            createRuntime: ?[]ocispec.runtime.Hook = null,
+            createContainer: ?[]ocispec.runtime.Hook = null,
+            startContainer: ?[]ocispec.runtime.Hook = null,
+        } };
+        const wire = try std.json.parseFromSliceLeaky(Wire, parsed.arena.allocator(), data, .{
+            .allocate = .alloc_always,
+            .ignore_unknown_fields = true,
+        });
+        hooks.create_runtime = wire.hooks.createRuntime;
+        hooks.create_container = wire.hooks.createContainer;
+        hooks.start_container = wire.hooks.startContainer;
+    }
+
     // ocispec 0.5.0 defaults root.readonly to true. Only an explicit
     // true in the original OCI document should request a read-only root.
     if (parsed.value.root.readonly orelse false) {
@@ -349,7 +366,30 @@ pub fn readonlyPaths(spec: *const Spec) []const []const u8 {
     return linux.readonlyPaths orelse &.{};
 }
 
+pub fn validateHooks(list: []const ocispec.runtime.Hook) !void {
+    for (list) |hook| {
+        try validateString(hook.path);
+        if (!std.fs.path.isAbsolute(hook.path)) return error.InvalidHookPath;
+        if (hook.timeout) |seconds| {
+            if (seconds <= 0 or seconds > std.math.maxInt(u32) / 1000) return error.InvalidHookTimeout;
+        }
+        for (hook.args orelse &.{}) |arg| try validateString(arg);
+        for (hook.env orelse &.{}) |entry| {
+            try validateString(entry);
+            if ((std.mem.indexOfScalar(u8, entry, '=') orelse 0) == 0) return error.InvalidEnvironment;
+        }
+    }
+}
+
 fn validate(spec: *const Spec) !void {
+    if (spec.hooks) |hooks| {
+        try validateHooks(hooks.prestart orelse &.{});
+        try validateHooks(hooks.create_runtime orelse &.{});
+        try validateHooks(hooks.create_container orelse &.{});
+        try validateHooks(hooks.start_container orelse &.{});
+        try validateHooks(hooks.poststart orelse &.{});
+        try validateHooks(hooks.poststop orelse &.{});
+    }
     _ = std.SemanticVersion.parse(spec.ociVersion) catch return error.InvalidOciVersion;
 
     if (spec.root.path.len == 0)
@@ -731,4 +771,75 @@ test "OCI OOM score adjustment accepts the Linux range including zero" {
         spec.process.?.oomScoreAdj = score;
         try std.testing.expectError(error.InvalidOomScoreAdj, validate(spec));
     }
+}
+
+test "OCI createRuntime uses camel case and validates hook configuration" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"createRuntime":[{"path":"/bin/true","timeout":1}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const hook = &parsed.value.hooks.?.create_runtime.?[0];
+    hook.timeout = 0;
+    try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
+    hook.timeout = null;
+    hook.path = "relative";
+    try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
+}
+
+test "OCI createContainer hooks are parsed and validated without createRuntime" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"createContainer":[{"path":"/bin/true","timeout":1}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const hook = &parsed.value.hooks.?.create_container.?[0];
+    try std.testing.expectEqualStrings("/bin/true", hook.path);
+    hook.timeout = -1;
+    try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
+}
+
+test "OCI startContainer hooks are parsed and validated independently" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"startContainer":[{"path":"/bin/check","timeout":2}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const hook = &parsed.value.hooks.?.start_container.?[0];
+    try std.testing.expectEqualStrings("/bin/check", hook.path);
+    hook.path = "relative";
+    try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
+}
+
+test "poststart paths and timeouts are validated at create time" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"poststart":[{"path":"/bin/check","timeout":1}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const hook = &parsed.value.hooks.?.poststart.?[0];
+    hook.timeout = 0;
+    try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
+    hook.timeout = null;
+    hook.path = "relative";
+    try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
+}
+
+test "poststop validates executable paths at create time" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"poststop":[{"path":"relative"}]}}
+    );
+    defer parsed.deinit();
+    try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
+}
+
+test "prestart is accepted independently and validated at create time" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"hooks":{"prestart":[{"path":"/bin/check","timeout":2}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const hook = &parsed.value.hooks.?.prestart.?[0];
+    hook.path = "relative";
+    try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
 }

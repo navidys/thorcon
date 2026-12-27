@@ -18,6 +18,7 @@ pub const InitConfig = struct {
     rootless: bool = false,
     new_user: bool = false,
     no_pivot: bool = false,
+    container_hooks: ?@import("hooks.zig").Container = null,
     shared_mount: bool = false,
     inherit_mount: bool = false,
     host_pts: ?u64 = null,
@@ -59,6 +60,7 @@ pub fn prepare(config: InitConfig) !void {
             .readonly_paths = config.readonly_paths,
             .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
+            .container_hooks = config.container_hooks,
         });
     }
 

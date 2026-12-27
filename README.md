@@ -166,7 +166,7 @@ COMMANDS:
 | Resource limits       | Process resource limit (rlimit)                       | ✅    |
 | Namespace join        | Joining existing namespaces during creation           | ✅    |
 | Capabilities          | Configure Linux capabilities                          | ✅    |
-| Hooks                 | Add custom processing during container creation       |       |
+| Hooks                 | Add custom processing during container creation       | ✅    |
 | Seccomp               | Filtering system calls                                |       |
 | Compliance            | Compliance with OCI Runtime Spec	                    | 49/58 [compliance](docs/OCI_runtime_compliance.md) |
 | CRIU Integration      | Functionality to checkpoint/restore containers        |       |
