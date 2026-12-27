@@ -931,6 +931,7 @@ fn launchLocked(
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
+                .masked_paths = runconfig.maskedPaths(config.spec.spec()),
                 .readonly = config.spec.readonlyRootfs(),
                 .process = if (config.spec.spec().process != null) .{
                     .path = config.spec.process_path,

@@ -15,6 +15,7 @@ const c = @cImport({
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
+    masked_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool = false,
     new_user: bool = false,
@@ -51,6 +52,7 @@ pub fn prepare(config: InitConfig) !void {
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
             .readonly = config.readonly,
+            .masked_paths = config.masked_paths,
             .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
         });

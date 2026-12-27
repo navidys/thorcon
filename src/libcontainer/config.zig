@@ -95,6 +95,9 @@ pub const Config = struct {
         if (shared_mount and oci_spec.mounts != null and oci_spec.mounts.?.len != 0)
             return error.MountsInJoinedNamespace;
 
+        if (shared_mount and maskedPaths(oci_spec).len != 0)
+            return error.MountsInJoinedNamespace;
+
         const proc = oci_spec.process;
         const args: []const []const u8 = if (proc) |entry| entry.args.? else &.{};
         const env: []const []const u8 = if (proc) |entry| entry.env orelse &.{} else &.{};
@@ -315,11 +318,18 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     };
 }
 
+pub fn maskedPaths(spec: *const Spec) []const []const u8 {
+    const linux = spec.linux orelse return &.{};
+    return linux.maskedPaths orelse &.{};
+}
+
 fn validate(spec: *const Spec) !void {
     if (spec.root.path.len == 0)
         return error.InvalidRootfsPath;
 
     try validateString(spec.root.path);
+
+    for (maskedPaths(spec)) |path| try rootfs_mounts.validateTarget(path);
 
     if (spec.hostname) |name| try validateString(name);
 
@@ -594,5 +604,20 @@ test "OCI root is writable by default and respects explicit readonly settings" {
         const parsed = try parseSpec(std.testing.allocator, case.json);
         defer parsed.deinit();
         try std.testing.expectEqual(case.readonly, parsed.value.root.readonly.?);
+    }
+}
+
+test "masked paths require absolute safe container targets even without a process" {
+    var parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"linux":{"maskedPaths":["/secret","/secret/file"]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const paths = parsed.value.linux.?.maskedPaths.?;
+    try std.testing.expectEqualStrings("/secret/file", maskedPaths(&parsed.value)[1]);
+
+    for ([_][]const u8{ "relative", "/", "/../outside", "/dir/../file", "/file\x00suffix" }) |path| {
+        paths[0] = path;
+        try std.testing.expectError(error.InvalidMountPoint, validate(&parsed.value));
     }
 }

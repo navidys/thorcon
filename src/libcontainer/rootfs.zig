@@ -4,6 +4,7 @@ const c = @cImport({
     @cDefine("_GNU_SOURCE", "1");
     @cInclude("unistd.h");
     @cInclude("fcntl.h");
+    @cInclude("linux/openat2.h");
     @cInclude("sys/syscall.h");
     @cInclude("sys/mount.h");
     @cInclude("sys/stat.h");
@@ -257,6 +258,7 @@ fn applyMount(m: MountConfig) !void {
 }
 
 pub const SetupOptions = struct {
+    masked_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool,
     no_pivot: bool = false,
@@ -311,6 +313,30 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
             try cloneBind(m);
         }
     };
+
+    // The old mount tree cannot be cloned once detached. Prepare one
+    // detached null mount per possible file target while it is reachable.
+    const masks = try std.heap.page_allocator.alloc(c_int, options.masked_paths.len);
+    defer std.heap.page_allocator.free(masks);
+    @memset(masks, -1);
+    defer for (masks) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+
+    if (masks.len != 0) {
+        const null_fd = try openNullDevice();
+        defer _ = c.close(null_fd);
+
+        for (masks) |*mask| {
+            const clone = c.syscall(c.SYS_open_tree, null_fd, @as([*:0]const u8, ""), @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH));
+
+            if (clone < 0) {
+                logErrno("open_tree", "/dev/null");
+                return error.BindSourceFailed;
+            }
+            mask.* = @intCast(clone);
+        }
+    }
 
     // 2. Make rootfs a mount point.
     try mountFilesystem(.{
@@ -382,8 +408,73 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
             return error.UnmountFailed;
         try changeDirectory("/");
     }
+
+    for (options.masked_paths, masks) |path, mask| try maskPath(path, mask);
+
     if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
     std.log.debug("container rootfs ready", .{});
+}
+
+fn openNullDevice() !c_int {
+    const fd = c.open("/dev/null", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
+
+    if (fd < 0) return error.InvalidNullDevice;
+    errdefer _ = c.close(fd);
+    var info: c.struct_stat = undefined;
+
+    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
+        info.st_rdev != c.gnu_dev_makedev(1, 3)) return error.InvalidNullDevice;
+    return fd;
+}
+
+fn emptyDirectoryMount() !c_int {
+    const fs = c.syscall(c.SYS_fsopen, @as([*:0]const u8, "tmpfs"), @as(c_uint, c.FSOPEN_CLOEXEC));
+
+    if (fs < 0) return error.MountFailed;
+    defer _ = c.close(@intCast(fs));
+
+    if (c.syscall(c.SYS_fsconfig, fs, @as(c_uint, c.FSCONFIG_CMD_CREATE), @as(usize, 0), @as(usize, 0), @as(c_int, 0)) != 0)
+        return error.MountFailed;
+    const tree = c.syscall(c.SYS_fsmount, fs, @as(c_uint, c.FSMOUNT_CLOEXEC), @as(c_uint, restricted | c.MS_RDONLY));
+
+    if (tree < 0) return error.MountFailed;
+    return @intCast(tree);
+}
+
+fn maskPath(path: []const u8, null_fd: c_int) !void {
+    try validateTarget(path);
+    var buf: [4096]u8 = undefined;
+    const target = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+    // Resolve inside the final container root, then mount on the pinned
+    // inode. Never follow a procfs magic link or reopen a renamed target.
+    const how = c.struct_open_how{
+        .flags = c.O_PATH | c.O_CLOEXEC,
+        .resolve = c.RESOLVE_IN_ROOT | c.RESOLVE_NO_MAGICLINKS,
+    };
+    const fd = c.syscall(c.SYS_openat2, @as(c_int, c.AT_FDCWD), target.ptr, &how, @as(usize, @sizeOf(c.struct_open_how)));
+
+    if (fd < 0) {
+        // A masked ancestor can already have hidden this entry.
+        if (std.c._errno().* == c.ENOENT) return;
+        logErrno("open masked path", target.ptr);
+        return error.InvalidMountPoint;
+    }
+    defer _ = c.close(@intCast(fd));
+    var info: c.struct_stat = undefined;
+
+    if (c.fstat(@intCast(fd), &info) != 0) return error.InvalidMountPoint;
+    const empty: [*:0]const u8 = "";
+    const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
+    const tree = if (directory) try emptyDirectoryMount() else null_fd;
+    defer if (directory) {
+        _ = c.close(tree);
+    };
+    const flags_mask = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
+
+    if (c.syscall(c.SYS_move_mount, tree, empty, fd, empty, @as(c_uint, flags_mask)) != 0) {
+        logErrno("mask path", target.ptr);
+        return error.MountFailed;
+    }
 }
 
 fn detachOldRoot() !void {
