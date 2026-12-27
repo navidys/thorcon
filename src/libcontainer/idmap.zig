@@ -4,6 +4,48 @@ const c = @import("linux_c");
 
 const max_entries = 340;
 
+// Rootless Podman runs the OCI runtime as UID 0 in a user namespace.
+// Return the parent UID for the runtime directory fallback, or null for host root.
+pub fn rootlessUid() !?u32 {
+    const uid = c.geteuid();
+    if (uid != 0) return uid;
+
+    const fd = c.open("/proc/self/uid_map", c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return error.ReadUidMapFailed;
+    defer _ = c.close(fd);
+    var buf: [max_entries * 40]u8 = undefined;
+    var used: usize = 0;
+    while (used < buf.len) {
+        const n = c.read(fd, buf[used..].ptr, buf.len - used);
+        if (n < 0) {
+            if (std.c._errno().* == c.EINTR) continue;
+            return error.ReadUidMapFailed;
+        }
+        if (n == 0) return mappedRootUid(buf[0..used]);
+        used += @intCast(n);
+    }
+    return error.UnsupportedIdMapping;
+}
+
+fn mappedRootUid(data: []const u8) !?u32 {
+    const allocator = std.heap.page_allocator;
+    const entries = try parseProc(allocator, data, null);
+    defer allocator.free(entries);
+    for (entries) |entry| {
+        if (entry.containerID != 0) continue;
+        if (entry.hostID == 0 and entry.size == std.math.maxInt(u32)) return null;
+        return entry.hostID;
+    }
+    return error.UnsupportedIdMapping;
+}
+
+test "distinguish host root from mapped root" {
+    try std.testing.expectEqual(@as(?u32, null), try mappedRootUid("0 0 4294967295\n"));
+    try std.testing.expectEqual(@as(?u32, 1000), try mappedRootUid(" 0 1000 1\n 1 100000 65536\n"));
+    try std.testing.expectEqual(@as(?u32, 0), try mappedRootUid("0 0 65536\n"));
+    try std.testing.expectError(error.UnsupportedIdMapping, mappedRootUid("1 100000 65536\n"));
+}
+
 fn overlaps(a: u32, len: u32, b: u32, other_len: u32) bool {
     return a < b + other_len and b < a + len;
 }
