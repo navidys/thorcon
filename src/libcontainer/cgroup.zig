@@ -98,6 +98,208 @@ pub const ResourceConfig = struct {
     }
 };
 
+// Null means unchanged. A signed -1 explicitly removes a hard limit.
+pub const Update = struct {
+    weight: ?u16 = null,
+    period: ?u64 = null,
+    quota: ?i64 = null,
+    shares: ?u64 = null,
+    cpus: ?[]const u8 = null,
+    mems: ?[]const u8 = null,
+    memory: ?i64 = null,
+    reservation: ?i64 = null,
+    swap: ?i64 = null,
+    pids: ?i64 = null,
+
+    pub fn validate(self: Update) !void {
+        if (std.meta.eql(self, Update{})) return error.MissingResourceUpdate;
+
+        if (self.weight) |n| _ = try resource.ioWeight(n);
+
+        if (self.shares) |n| _ = try resource.cpuWeight(n);
+
+        if (self.period) |n| if (n < 1000 or n > 1000000) return error.InvalidCpuPeriod;
+
+        if (self.quota) |n| if (n != -1 and n < 1000) return error.InvalidCpuQuota;
+
+        if (self.cpus) |set| try resource.validateSet(set);
+
+        if (self.mems) |set| try resource.validateSet(set);
+
+        if ((self.memory orelse 0) < -1 or (self.swap orelse 0) < -1 or (self.reservation orelse 0) < 0 or
+            (self.pids orelse 0) < -1) return error.InvalidResourceLimit;
+
+        if (self.memory) |ram| try self.validateMemory(ram);
+    }
+
+    fn validateMemory(self: Update, ram: i64) !void {
+        if (ram >= 0 and (self.reservation orelse 0) > ram) return error.InvalidMemoryReservation;
+
+        if (self.swap) |total| {
+            if (total == -1) return;
+
+            if (ram == -1) return error.SwapRequiresMemoryLimit;
+
+            if (total < ram) return error.InvalidMemorySwap;
+        }
+    }
+
+    fn number(a: std.mem.Allocator, n: anytype) ![]const u8 {
+        if (n == -1) return "max";
+
+        return std.fmt.allocPrint(a, "{d}", .{n});
+    }
+
+    fn cpuMax(self: Update, a: std.mem.Allocator, current: []const u8) ![]const u8 {
+        var fields = std.mem.tokenizeAny(u8, current, " \n");
+        const quota = fields.next() orelse return error.InvalidCpuQuota;
+        const period = fields.next() orelse return error.InvalidCpuPeriod;
+        var quota_buf: [20]u8 = undefined;
+        var period_buf: [20]u8 = undefined;
+        const new_quota = if (self.quota) |n|
+            if (n == -1) "max" else try std.fmt.bufPrint(&quota_buf, "{d}", .{n})
+        else
+            quota;
+        const new_period = if (self.period) |n| try std.fmt.bufPrint(&period_buf, "{d}", .{n}) else period;
+
+        return std.fmt.allocPrint(a, "{s} {s}", .{ new_quota, new_period });
+    }
+
+    pub fn apply(self: Update, allocator: std.mem.Allocator, fd: c_int) !void {
+        try self.validate();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Resolve every control through the pinned, verified leaf, even if
+        // another process renames or replaces the original cgroup path.
+        const leaf = try std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{fd});
+        const parent = try std.fmt.allocPrint(a, "{s}/..", .{leaf});
+        var changes: std.json.ArrayHashMap([]const u8) = .{};
+        const plan = &changes.map;
+
+        if (self.period != null or self.quota != null) try plan.put(a, "cpu.max", "");
+
+        if (self.shares) |n| try plan.put(a, "cpu.weight", try number(a, try resource.cpuWeight(n)));
+
+        if (self.weight) |n| try plan.put(a, "io.weight", try number(a, try resource.ioWeight(n)));
+
+        if (self.mems) |set| try plan.put(a, "cpuset.mems", set);
+
+        if (self.cpus) |set| try plan.put(a, "cpuset.cpus", set);
+
+        if (self.pids) |n| try plan.put(a, "pids.max", try number(a, n));
+
+        if (self.reservation) |n| try plan.put(a, "memory.low", try number(a, n));
+
+        if (self.swap) |n| try plan.put(a, "memory.swap.max", try number(a, n));
+
+        if (self.memory) |n| try plan.put(a, "memory.max", try number(a, n));
+
+        // A container created without limits may need new controllers.
+        var missing: std.json.ArrayHashMap([]const u8) = .{};
+
+        for (plan.keys()) |key| {
+            const name = try a.dupeSentinel(u8, key, 0);
+
+            if (c.faccessat(fd, name.ptr, c.F_OK, 0) != 0) try missing.map.put(a, key, "");
+        }
+
+        if (missing.map.count() != 0) try enableControllers(parent, .{ .unified = missing });
+
+        var buf: [4096]u8 = undefined;
+
+        if (plan.getPtr("cpu.max")) |value| value.* = try self.cpuMax(a, try readFile(leaf, "cpu.max", &buf));
+
+        if (self.reservation != null or (self.swap orelse -1) >= 0) {
+            const ram = self.memory orelse blk: {
+                const current = std.mem.trim(u8, try readFile(leaf, "memory.max", &buf), " \n");
+                break :blk if (std.mem.eql(u8, current, "max")) @as(i64, -1) else try std.fmt.parseInt(i64, current, 10);
+            };
+            try self.validateMemory(ram);
+
+            if (self.swap) |total| {
+                if (total >= 0) plan.getPtr("memory.swap.max").?.* = try number(a, total - ram);
+            }
+        }
+
+        inline for (.{ "cpuset.cpus", "cpuset.mems" }) |name| {
+            if (plan.get(name)) |set| {
+                // Check the parent to allow moving off the current CPU set.
+                const effective = try readFile(parent, name ++ ".effective", &buf);
+
+                if (!try resource.intersects(set, effective)) return error.InvalidCpuSet;
+            }
+        }
+
+        if (self.weight) |n| {
+            if (c.faccessat(fd, "io.bfq.weight", c.F_OK, 0) == 0) {
+                if (c.faccessat(fd, "io.weight", c.F_OK, 0) != 0) _ = plan.orderedRemove("io.weight");
+                // Keep memory.max last since lowering it may trigger OOM.
+                const limit = plan.get("memory.max");
+                _ = plan.orderedRemove("memory.max");
+                try plan.put(a, "io.bfq.weight", try number(a, n));
+
+                if (limit) |value| try plan.put(a, "memory.max", value);
+            }
+        }
+
+        // Preflight every file before changing a limit. Kernel writes are
+        // independent, so restore earlier values if a later write fails.
+        const old = try a.alloc([]const u8, plan.count());
+
+        for (plan.keys(), old) |key, *saved| {
+            const raw = try readFile(leaf, key, &buf);
+
+            if (raw.len == buf.len) return error.ReadFailed;
+            var value = std.mem.trimEnd(u8, raw, "\n");
+
+            if (std.mem.startsWith(u8, key, "io.")) {
+                var lines = std.mem.splitScalar(u8, value, '\n');
+                value = lines.first();
+
+                if (std.mem.startsWith(u8, value, "default ")) value = value["default ".len..];
+            }
+            saved.* = if (value.len == 0) "\n" else try a.dupe(u8, value);
+        }
+        var done: usize = 0;
+
+        errdefer while (done > 0) {
+            done -= 1;
+            writeFile(leaf, plan.keys()[done], old[done]) catch |err|
+                std.log.err("failed to restore {s}: {s}", .{ plan.keys()[done], @errorName(err) });
+        };
+
+        for (plan.keys(), plan.values()) |key, value| {
+            try writeFile(leaf, key, value);
+            done += 1;
+        }
+    }
+};
+
+test "live changes preserve the other CPU bandwidth field" {
+    const a = std.testing.allocator;
+    const quota = try (Update{ .quota = 50000 }).cpuMax(a, "max 200000\n");
+    defer a.free(quota);
+    try std.testing.expectEqualStrings("50000 200000", quota);
+    const period = try (Update{ .period = 75000 }).cpuMax(a, quota);
+    defer a.free(period);
+    try std.testing.expectEqualStrings("50000 75000", period);
+    const unlimited = try (Update{ .quota = -1 }).cpuMax(a, period);
+    defer a.free(unlimited);
+    try std.testing.expectEqualStrings("max 75000", unlimited);
+}
+
+test "live resource validation rejects invalid requests before writing" {
+    try std.testing.expectError(error.MissingResourceUpdate, (Update{}).validate());
+    try std.testing.expectError(error.InvalidCpuPeriod, (Update{ .period = 999 }).validate());
+    try std.testing.expectError(error.InvalidCpuQuota, (Update{ .quota = 0 }).validate());
+    try std.testing.expectError(error.InvalidResourceLimit, (Update{ .pids = -2 }).validate());
+    try std.testing.expectError(error.InvalidMemorySwap, (Update{ .memory = 512, .swap = 256 }).validate());
+    try std.testing.expectError(error.SwapRequiresMemoryLimit, (Update{ .memory = -1, .swap = 512 }).validate());
+    try std.testing.expectError(error.InvalidMemoryReservation, (Update{ .memory = 100, .reservation = 101 }).validate());
+    try (Update{ .memory = -1, .swap = -1, .quota = -1, .pids = -1 }).validate();
+}
+
 pub const Cgroup = struct {
     allocator: std.mem.Allocator,
     path: [:0]u8,

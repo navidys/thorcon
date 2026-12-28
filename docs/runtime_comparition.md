@@ -30,7 +30,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | `pause` | ✅ | ✅ | ✅ | ✅ |
 | `resume` | ✅ | ✅ | ✅ | ✅ |
 | `spec` | ✅ | ✅ | ✅ | ✅ |
-| `update` resource limits | ❌ | ✅ | ✅ | ✅ |
+| `update` resource limits | ✅ | ✅ | ✅ | ✅ |
 | `events` | ❌ | ❌ | ✅ | ✅ |
 | `features` | ✅ | ✅ | ✅ | ✅ |
 | `mounts` add/remove | ✅ | ✅ | ❌ | ❌ |
@@ -117,7 +117,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | OCI cgroupfs absolute paths | ✅ | ✅ | ✅ | ✅ |
 | OCI cgroupfs relative paths | ✅ | ✅ | ✅ | ✅ |
 | Cgroup freeze/unfreeze | ✅ | ✅ | ✅ | ✅ |
-| Live resource updates | ❌ | ✅ | ✅ | ✅ |
+| Live resource updates | ✅ | ✅ | ✅ | ✅ |
 
 
 ## 6. Resource management
