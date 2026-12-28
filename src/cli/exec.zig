@@ -39,8 +39,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
             .terminating_positional = 1,
         },
     ) catch |err| {
-        try diag.reportToFile(init.io, .stderr(), err);
-        return err;
+        return libcontainer.logger.diagnostic(diag, err);
     };
     defer res.deinit();
 

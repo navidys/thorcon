@@ -16,6 +16,9 @@ const run = @import("cli/run.zig");
 const spec = @import("cli/spec.zig");
 const update = @import("cli/update.zig");
 
+const logger = libcontainer.logger;
+pub const std_options: std.Options = .{ .log_level = .debug, .logFn = logger.logFn };
+
 const VERSION = @import("build_options").version;
 
 const SubCommands = enum {
@@ -50,20 +53,51 @@ const main_params = clap.parseParamsComptime(
     \\-r, --root <PATH>   rootdir
     \\-h, --help          display this help and exit.
     \\-v, --version       display version and exit.
+    \\    --log <PATH>    append runtime diagnostics to a file
+    \\    --log-format <str>   text or json
+    \\    --log-level <str>    error, warning, info or debug
     \\-d, --debug         enable debug.
     \\<command>
     \\
 );
 
-const MainArgs = clap.ResultEx(clap.Help, &main_params, main_parsers);
+// clap discards the partial result on error. Recover only options before
+// the failed argument, stopping at the command boundary.
+fn configureDiagnostic(args: std.process.Args.Iterator) !void {
+    var iter = args;
+    var stream = clap.streaming.Clap(clap.Help, std.process.Args.Iterator){ .params = &main_params, .iter = &iter };
+    var path: ?[]const u8 = null;
+    var kind: ?[]const u8 = null;
 
-pub fn main(init: std.process.Init) !void {
+    while (stream.next() catch null) |arg| {
+        const name = arg.param.names.long orelse break;
+
+        if (std.mem.eql(u8, name, "log")) path = arg.value;
+
+        if (std.mem.eql(u8, name, "log-format")) kind = arg.value;
+    }
+    try logger.configure(path, kind, null, false);
+}
+
+pub fn main(init: std.process.Init) u8 {
+    defer logger.deinit();
+    dispatch(init) catch |err| {
+        if (err != error.CliDiagnosticReported) std.log.err("{s}", .{@errorName(err)});
+
+        return 1;
+    };
+
+    return 0;
+}
+
+fn dispatch(init: std.process.Init) !void {
     const allocator = init.gpa;
     var iter = try init.minimal.args.iterateAllocator(allocator);
     defer iter.deinit();
 
     _ = iter.next();
 
+    const global_args = iter;
     var diag = clap.Diagnostic{};
 
     var res = clap.parseEx(clap.Help, &main_params, main_parsers, &iter, .{
@@ -71,21 +105,25 @@ pub fn main(init: std.process.Init) !void {
         .allocator = allocator,
         .terminating_positional = 0,
     }) catch |err| {
-        try diag.reportToFile(init.io, .stderr(), err);
-        return err;
+        try configureDiagnostic(global_args);
+
+        return logger.diagnostic(diag, err);
     };
     defer res.deinit();
+    try logger.configure(res.args.log, res.args.@"log-format", res.args.@"log-level", res.args.debug != 0);
 
     if (res.args.help != 0)
         return usage(init.io);
 
     if (res.args.version != 0) {
-        std.log.info("version: {s}", .{VERSION});
+        try std.Io.File.stdout().writeStreamingAll(init.io, "version: " ++ VERSION ++ "\n");
 
         return;
     }
 
     const command = res.positionals[0] orelse return error.MissingCommand;
+    std.log.debug("command: {s}", .{@tagName(command)});
+
     const manager = try resolveManager(res.args.@"systemd-cgroup" != 0, res.args.@"cgroup-manager");
     if (command != .features and res.args.root == null) {
         if (try libcontainer.idmap.rootlessUid()) |uid| {
@@ -142,7 +180,10 @@ fn usage(io: std.Io) !void {
         \\
         \\      --cgroup-manager=MODE  auto (default), cgroupfs, systemd, none (alias: disabled)
         \\      --systemd-cgroup       equivalent to --cgroup-manager=systemd
-        \\  -d, --debug                enable debug
+        \\      --log=PATH             append runtime diagnostics to PATH (default stderr)
+        \\      --log-format=FORMAT    text (default) or json
+        \\      --log-level=LEVEL      error, warning, info (default) or debug
+        \\  -d, --debug                override the log level with debug
         \\  -r, --root=DIR             container state directory
         \\  -v, --version              display version and exit
         \\  -h, --help                 display help and exit

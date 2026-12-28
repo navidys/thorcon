@@ -11,6 +11,7 @@ pub const hooks = @import("hooks.zig");
 pub const idmap = @import("idmap.zig");
 pub const init = @import("init.zig");
 pub const io_priority = @import("io_priority.zig");
+pub const logger = @import("logger.zig");
 pub const monitor = @import("monitor.zig");
 pub const mounts = @import("mounts.zig");
 pub const namespace = @import("namespace.zig");
