@@ -132,6 +132,7 @@ COMMANDS:
         create   - create a container
         delete   - remove definition for a container
         exec     - exec a command in a running container
+        features - report OCI runtime features as JSON
         kill     - send a signal to the container init process
         list     - list known containers
         mounts   - add or remove mounts in a running container

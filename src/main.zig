@@ -1,6 +1,7 @@
 const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
+const features = @import("cli/features.zig");
 const create = @import("cli/create.zig");
 const start = @import("cli/start.zig");
 const state = @import("cli/state.zig");
@@ -18,6 +19,7 @@ const VERSION = @import("build_options").version;
 
 const SubCommands = enum {
     help,
+    features,
     create,
     start,
     state,
@@ -83,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
 
     const command = res.positionals[0] orelse return error.MissingCommand;
     const manager = try resolveManager(res.args.@"systemd-cgroup" != 0, res.args.@"cgroup-manager");
-    if (res.args.root == null) {
+    if (command != .features and res.args.root == null) {
         if (try libcontainer.idmap.rootlessUid()) |uid| {
             const arena = init.arena.allocator();
             const runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR") orelse
@@ -93,6 +95,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     switch (command) {
+        .features => try features.exec(init, &iter, VERSION),
         .help => return usage(init.io),
         .create => try create.exec(init, &iter, res, manager),
         .start => try start.exec(init, &iter, res),
@@ -121,6 +124,7 @@ fn usage(io: std.Io) !void {
         \\        create   - create a container
         \\        delete   - remove definition for a container
         \\        exec     - exec a command in a running container
+        \\        features - report OCI runtime features as JSON
         \\        kill     - send a signal to the container init process
         \\        list     - list known containers
         \\        mounts   - add or remove mounts in a running container

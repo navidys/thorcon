@@ -5,6 +5,7 @@ pub const credentials = @import("credentials.zig");
 pub const devices = @import("devices.zig");
 pub const devnodes = @import("devnodes.zig");
 pub const exec = @import("exec.zig");
+pub const features = @import("features.zig");
 pub const hooks = @import("hooks.zig");
 pub const idmap = @import("idmap.zig");
 pub const init = @import("init.zig");

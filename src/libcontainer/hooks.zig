@@ -6,7 +6,7 @@ const state = @import("state.zig");
 const process = @import("process.zig");
 const sync = @import("sync.zig");
 
-const Stage = enum { prestart, createRuntime, createContainer, startContainer, poststart, poststop };
+pub const Stage = enum { prestart, createRuntime, createContainer, startContainer, poststart, poststop };
 
 pub fn poststop(allocator: std.mem.Allocator, list: []const Hook, input: state.OciState) void {
     if (list.len == 0) return;

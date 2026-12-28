@@ -60,7 +60,7 @@ pub const TimeNamespace = struct {
 const Kind = @import("ocispec").runtime.LinuxNamespaceType;
 const Paths = std.enums.EnumArray(Kind, ?[]const u8);
 const Handles = std.enums.EnumArray(Kind, c_int);
-const order = [_]Kind{ .User, .Network, .Ipc, .Uts, .Cgroup, .Time, .Pid, .Mount };
+pub const order = [_]Kind{ .User, .Network, .Ipc, .Uts, .Cgroup, .Time, .Pid, .Mount };
 
 fn flag(kind: Kind) c_int {
     return switch (kind) {

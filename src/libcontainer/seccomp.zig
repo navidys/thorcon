@@ -44,16 +44,38 @@ fn action(kind: oci.LinuxSeccompAction, data: ?u32) !u32 {
     };
 }
 
+fn flagValue(flag: oci.LinuxSeccompFilterFlag) !u32 {
+    return switch (flag) {
+        .SeccompFilterFlagLog => @as(u32, sc.FILTER_FLAG.LOG),
+        .SeccompFilterFlagTsync => @as(u32, sc.FILTER_FLAG.TSYNC),
+        .SeccompFilterFlagSpecAllow => @as(u32, sc.FILTER_FLAG.SPEC_ALLOW),
+        .SeccompFilterFlagWaitKillableRecv => return error.SeccompNotifyUnsupported,
+    };
+}
+
+pub const supported_actions = blk: {
+    var values: []const oci.LinuxSeccompAction = &.{};
+    for (std.meta.tags(oci.LinuxSeccompAction)) |kind| {
+        _ = action(kind, null) catch continue;
+        values = values ++ .{kind};
+    }
+    break :blk values;
+};
+
+pub const supported_flags = blk: {
+    var values: []const oci.LinuxSeccompFilterFlag = &.{};
+    for (std.meta.tags(oci.LinuxSeccompFilterFlag)) |flag| {
+        _ = flagValue(flag) catch continue;
+        values = values ++ .{flag};
+    }
+    break :blk values;
+};
+
 pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program {
     if (profile.listenerPath != null or profile.listenerMetadata != null) return error.SeccompNotifyUnsupported;
     var flags: u32 = 0;
     for (profile.flags orelse &.{}) |flag| {
-        flags |= switch (flag) {
-            .SeccompFilterFlagLog => @as(u32, sc.FILTER_FLAG.LOG),
-            .SeccompFilterFlagTsync => @as(u32, sc.FILTER_FLAG.TSYNC),
-            .SeccompFilterFlagSpecAllow => @as(u32, sc.FILTER_FLAG.SPEC_ALLOW),
-            .SeccompFilterFlagWaitKillableRecv => return error.SeccompNotifyUnsupported,
-        };
+        flags |= try flagValue(flag);
     }
     const default = try action(profile.defaultAction, profile.defaultErrnoRet);
     const ctx = c.seccomp_init(default) orelse return error.SeccompInitFailed;
