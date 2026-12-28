@@ -17,6 +17,7 @@ pub const resources = @import("resources.zig");
 pub const rlimit = @import("rlimit.zig");
 pub const rootfs = @import("rootfs.zig");
 pub const runtime = @import("runtime.zig");
+pub const seccomp = @import("seccomp.zig");
 pub const spec = @import("spec.zig");
 pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");

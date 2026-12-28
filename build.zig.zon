@@ -4,6 +4,10 @@
     .fingerprint = 0xb94660b48a872fcb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .libseccomp = .{
+            .url = "https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz",
+            .hash = "N-V-__8AAOdPMwBZnffW63MiDsxP6ufIRlhYiAk11YYPsb_q",
+        },
         .clap = .{
             .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.13.0.tar.gz",
             .hash = "clap-0.13.0-oBajB4XpAQDFFwkiIozDJLhwuw9fNbXmKCDt9auWzzWr",

@@ -786,6 +786,7 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+    defer if (rec.seccomp) |filter| allocator.free(filter.instructions);
     const spec = config.spec.spec();
     const runtime_hooks: hook_runner.RuntimeCreate = if (spec.hooks) |h| .{
         .prestart = h.prestart orelse &.{},
@@ -850,6 +851,9 @@ fn launchLocked(
         }
     }
 
+    if (spec.linux) |settings| {
+        if (settings.seccomp) |profile| rec.seccomp = try @import("seccomp.zig").compile(allocator, profile);
+    }
     try dir.save(&rec);
 
     if (manager == .cgroupfs) {
@@ -1024,6 +1028,8 @@ fn launchLocked(
                 .readonly_paths = runconfig.readonlyPaths(config.spec.spec()),
                 .readonly = config.spec.readonlyRootfs(),
                 .process = if (config.spec.spec().process != null) .{
+                    .descriptors_protected = rec.seccomp != null and !rec.no_new_privileges,
+                    .late_seccomp = if (rec.no_new_privileges) rec.seccomp else null,
                     .preserve_fds = config.preserve_fds,
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
@@ -1033,6 +1039,7 @@ fn launchLocked(
                 .credentials = config.spec.credentials(),
                 .rlimits = rec.rlimits,
                 .capabilities = launch.capabilities,
+                .seccomp = rec.seccomp,
                 .no_new_privileges = rec.no_new_privileges,
                 .rootless = rootless or joined_user,
                 .new_user = ns_config.new_user,

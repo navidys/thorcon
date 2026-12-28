@@ -6,7 +6,7 @@ const c = @import("linux_c");
 
 pub const default_root = "/run/thorcon";
 pub const oci_version = "1.1.0";
-const max_state_bytes = 64 * 1024;
+const max_state_bytes = 192 * 1024;
 
 // YYYY-MM-DDTHH:MM:SSZ plus the C terminator.
 pub const created_at_buffer_size: usize = 21;
@@ -53,6 +53,7 @@ pub const Record = struct {
     capabilities: @import("capabilities.zig").Sets = .{},
     // Older records predate this field and always enabled no_new_privs for exec.
     no_new_privileges: bool = true,
+    seccomp: ?@import("seccomp.zig").Program = null,
     joined_pid: bool = false,
     joined_user: bool = false,
     new_user: bool = false,
