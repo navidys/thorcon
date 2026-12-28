@@ -14,6 +14,7 @@ const pause = @import("cli/pause.zig");
 const ps = @import("cli/ps.zig");
 const run = @import("cli/run.zig");
 const spec = @import("cli/spec.zig");
+const update = @import("cli/update.zig");
 
 const VERSION = @import("build_options").version;
 
@@ -33,6 +34,7 @@ const SubCommands = enum {
     ps,
     run,
     spec,
+    update,
 };
 
 const main_parsers = .{
@@ -113,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .run => std.process.exit(try run.exec(init, &iter, res, manager)),
         .spec => try spec.exec(init, &iter, res),
+        .update => try update.exec(init, &iter, res, manager),
     }
 }
 
@@ -135,6 +138,7 @@ fn usage(io: std.Io) !void {
         \\        spec     - generate a configuration file
         \\        start    - start a container
         \\        state    - output the state of a container
+        \\        update   - update container resource constraints
         \\
         \\      --cgroup-manager=MODE  auto (default), cgroupfs, systemd, none (alias: disabled)
         \\      --systemd-cgroup       equivalent to --cgroup-manager=systemd
@@ -149,6 +153,7 @@ fn usage(io: std.Io) !void {
 test {
     std.testing.refAllDecls(@This());
     _ = kill;
+    _ = update;
     _ = list;
 }
 

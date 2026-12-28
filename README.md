@@ -143,6 +143,7 @@ COMMANDS:
         spec     - generate a configuration file
         start    - start a container
         state    - output the state of a container
+        update   - update container resource constraints
 
       --cgroup-manager=MODE  auto (default), cgroupfs, systemd or none
       --systemd-cgroup       equivalent to --cgroup-manager=systemd

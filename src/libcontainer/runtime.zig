@@ -131,6 +131,24 @@ fn launchDetached(allocator: std.mem.Allocator, config: RuntimeConfig, mode: Mod
     _ = try launchLocked(allocator, config, launch, &dir, mode, null);
 }
 
+pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, limits: cgroup.Update) !void {
+    try limits.validate();
+    var dir = try state.StateDir.open(allocator, root, id);
+    defer dir.deinit();
+    var parsed = try dir.loadFresh();
+    defer parsed.deinit();
+    const rec = &parsed.value;
+
+    if (rec.status != .created and rec.status != .running and rec.status != .paused)
+        return error.ContainerNotRunning;
+    const path = rec.cgroup_path orelse return error.ManagedCgroupRequired;
+    const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
+    defer _ = c.close(fd);
+
+    if (try rec.refresh()) return error.ContainerNotRunning;
+    try limits.apply(allocator, fd);
+}
+
 pub fn pause(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
     try setPaused(allocator, root, id, true);
 }
@@ -1711,6 +1729,7 @@ test "state queries and sorted container listing reflect only saved records" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("alpha", parsed.value.id);
     try std.testing.expectError(error.ContainerNotRunning, pause(a, root, "alpha"));
+    try std.testing.expectError(error.ContainerNotRunning, update(a, root, "alpha", .{ .pids = 32 }));
     try std.testing.expectError(error.InvalidContainerState, killAt(a, root, "alpha", c.SIGTERM));
     try delete(a, root, "alpha");
     try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "alpha"));
