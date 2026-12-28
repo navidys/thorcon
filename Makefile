@@ -14,6 +14,7 @@ PRE_COMMIT = $(shell command -v bin/venv/bin/pre-commit ~/.local/bin/pre-commit 
 SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo -Z)
 DESTDIR = /usr/bin
 RELEASE_MODE = -Doptimize=ReleaseSafe
+VERSION_FLAG = $(if $(VERSION),-Dversion="$(VERSION)")
 BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
 CPU_ARCH ?=
 ABI ?= musl
@@ -21,7 +22,7 @@ LINUX_BUILDS := build.x86_64.gnu build.x86_64.musl build.aarch64.gnu build.aarch
 
 .PHONY: build
 build: ## Build bin/thorcon (CPU_ARCH defaults to host, ABI defaults to musl)
-	$(ZIG) build $(RELEASE_MODE) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI)
+	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI)
 	@mkdir -p $(BIN)
 	@cp -f $(ZIG_OUT)/bin/$(TARGET) $(BIN)
 
@@ -35,7 +36,7 @@ build.aarch64.musl: ## Build Linux ARM64 with musl
 
 # Separate install prefixes keep parallel builds independent of bin/thorcon.
 $(LINUX_BUILDS): build.%:
-	$(ZIG) build $(RELEASE_MODE) -Dtarget=$(subst .,-linux-,$*) --prefix $(ZIG_OUT)$*
+	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) -Dtarget=$(subst .,-linux-,$*) --prefix $(ZIG_OUT)$*
 	@mkdir -p $(BIN)
 	@cp -f $(ZIG_OUT)$*/bin/$(TARGET) $(BIN)$(TARGET)-$(subst .,-linux-,$*)
 

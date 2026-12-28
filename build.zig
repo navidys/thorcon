@@ -72,7 +72,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
 
-    //exe.root_module.linkLibC();
+    const options = b.addOptions();
+    const version = b.option([]const u8, "version", "Override the Thorcon version from build.zig.zon") orelse @import("build.zig.zon").version;
+    options.addOption([]const u8, "version", version);
+    exe.root_module.addOptions("build_options", options);
 
     const clap = b.dependency("clap", .{});
 
