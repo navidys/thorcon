@@ -258,6 +258,7 @@ pub fn superviseTty(
     errout: *c_int,
     handoff: *c_int,
     interactive: bool,
+    resize_on_handoff: bool,
 ) !u8 {
     var read_input = interactive;
     const host_tty = c.isatty(0) == 1;
@@ -320,7 +321,8 @@ pub fn superviseTty(
             if (master >= 0) {
                 if (interactive and host_tty) try raw.activate();
                 // The host may have resized between fork and handoff.
-                terminal.resizeMaster(master, terminal.hostWindowSize()) catch {};
+
+                if (resize_on_handoff) terminal.resizeMaster(master, terminal.hostWindowSize()) catch {};
             }
         }
 

@@ -11,6 +11,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\-d, --detach        detach from the parent
         \\  --no-pivot        do not use pivot_root
         \\  --pid-file <str>  where to write the PID of the container
+        \\  --pidfd-socket <str>  send the process pidfd to a Unix socket
         \\  --keep            do not delete the container after it exits
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\-f, --config <str>  override the config file name
@@ -59,6 +60,7 @@ fn usage(io: std.Io) !void {
         \\      --keep                   do not delete the container after it exits
         \\      --no-pivot               do not use pivot_root
         \\      --pid-file=FILE          where to write the PID of the container
+        \\      --pidfd-socket=SOCK      send the process pidfd to an absolute Unix socket path
         \\      --preserve-fds=N         pass additional FDs to the container
         \\  -h, --help                   display help and exit
         \\

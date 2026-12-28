@@ -9,6 +9,8 @@ const terminal = @import("terminal.zig");
 const c = @import("linux_c");
 
 pub const InitConfig = struct {
+    scheduler: ?@import("ocispec").runtime.Scheduler = null,
+    io_priority: ?@import("ocispec").runtime.LinuxIOPriority = null,
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
     device_nodes: []const @import("devnodes.zig").Device = &.{},
@@ -75,6 +77,8 @@ pub fn prepare(config: InitConfig) !void {
     }
 
     try rlimit.apply(config.rlimits);
+    try @import("scheduler.zig").apply(config.scheduler);
+    try @import("io_priority.zig").apply(config.io_priority);
 
     // 3. Switch to the OCI process credentials.
     if (config.no_new_privileges) {

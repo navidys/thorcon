@@ -10,6 +10,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
         \\-b, --bundle <str>  path to the root of the bundle dir
         \\  --no-pivot        do not use pivot_root
         \\  --pid-file <str>  where to write the PID of the container
+        \\  --pidfd-socket <str>  send the process pidfd to a Unix socket
         \\  --console-socket <str> path to a socket that will receive the ptmx end of the tty
         \\-f, --config <str>  override the config file name
         \\    --preserve-fds <u32>  pass additional FDs to the container
@@ -56,6 +57,7 @@ pub fn loadConfig(init: std.process.Init, main_args: anytype, res: anytype, mana
         .cgroup_manager = manager,
         .spec = try libcontainer.config.Config.load(arena, bundle, res.args.config),
         .pid_file = res.args.@"pid-file",
+        .pidfd_socket = res.args.@"pidfd-socket",
         .no_pivot = res.args.@"no-pivot" != 0,
         .state_root = main_args.args.root orelse libcontainer.state.default_root,
         .console_socket = res.args.@"console-socket",
@@ -71,6 +73,7 @@ fn usage(io: std.Io) !void {
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\      --no-pivot               do not use pivot_root
         \\      --pid-file=FILE          where to write the PID of the container
+        \\      --pidfd-socket=SOCK    send the process pidfd to an absolute Unix socket path
         \\      --preserve-fds=N         pass additional FDs to the container
         \\  -h, --help                   display help and exit
         \\

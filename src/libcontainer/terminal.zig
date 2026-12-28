@@ -57,6 +57,27 @@ pub fn validateSocketPath(path: []const u8) TerminalError!void {
         return error.InvalidConsoleSocket;
 }
 
+pub fn validatePidfdSocket(path: []const u8) !void {
+    validateSocketPath(path) catch return error.InvalidPidfdSocket;
+}
+
+/// The caller keeps the workload blocked until the host sends its pidfd.
+pub fn sendPidfd(path: []const u8, pid: c_int, timeout_ms: u32) !void {
+    const raw = linux.syscall2(.pidfd_open, @intCast(pid), 0);
+
+    if (linux.errno(raw) != .SUCCESS) {
+        std.log.err("pidfd_open failed: {t}", .{linux.errno(raw)});
+
+        return error.PidfdOpenFailed;
+    }
+
+    const fd: c_int = @intCast(raw);
+    defer _ = c.close(fd);
+    var socket = try ChildConsole.connect(path, .{}, timeout_ms);
+    defer socket.deinit();
+    try socket.sendDescriptor(fd, 'P');
+}
+
 pub const ChildConsole = struct {
     fd: c_int,
     size: WindowSize,
@@ -68,7 +89,7 @@ pub const ChildConsole = struct {
         const deadline = try Deadline.init(timeout_ms);
         const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
 
-        if (fd < 0) return failed("socket(console)", error.SocketFailed);
+        if (fd < 0) return failed("socket(AF_UNIX)", error.SocketFailed);
         errdefer _ = c.close(fd);
 
         var addr = std.mem.zeroes(c.struct_sockaddr_un);
@@ -80,7 +101,7 @@ pub const ChildConsole = struct {
             const err = std.c._errno().*;
 
             if (err != c.EINPROGRESS)
-                return failed("connect(console)", error.ConnectFailed);
+                return failed("connect(AF_UNIX)", error.ConnectFailed);
             try waitWritable(fd, deadline);
             var so_error: c_int = 0;
             var optlen: c.socklen_t = @sizeOf(c_int);
@@ -89,7 +110,7 @@ pub const ChildConsole = struct {
                 return failed("getsockopt(SO_ERROR)", error.ConnectFailed);
 
             if (so_error != 0) {
-                std.log.err("connect(console): errno={d}", .{so_error});
+                std.log.err("connect(AF_UNIX): errno={d}", .{so_error});
                 return error.ConnectFailed;
             }
         }
@@ -116,11 +137,11 @@ pub const ChildConsole = struct {
         // Only the primary console is mounted onto /dev/console.
         if (host_pts == null) try bindConsole(pty.slave);
         try pty.attachControllingTerminal();
-        try self.sendMaster(pty.master);
+        try self.sendDescriptor(pty.master, 'T');
         try pty.redirectStdio();
     }
 
-    fn sendMaster(self: *ChildConsole, master: c_int) TerminalError!void {
+    fn sendDescriptor(self: *ChildConsole, descriptor: c_int, tag: u8) TerminalError!void {
         // Linux CMSG_ALIGN uses sizeof(size_t), including on x86_64.
         const alignment = @sizeOf(usize);
         const offset = comptime std.mem.alignForward(usize, @sizeOf(c.struct_cmsghdr), alignment);
@@ -130,10 +151,10 @@ pub const ChildConsole = struct {
         header.cmsg_len = offset + @sizeOf(c_int);
         header.cmsg_level = c.SOL_SOCKET;
         header.cmsg_type = c.SCM_RIGHTS;
-        @memcpy(control[offset..][0..@sizeOf(c_int)], std.mem.asBytes(&master));
+        @memcpy(control[offset..][0..@sizeOf(c_int)], std.mem.asBytes(&descriptor));
 
         // A stream ancillary message must include at least one data byte.
-        var payload = [_]u8{'T'};
+        var payload = [_]u8{tag};
         var iov: c.struct_iovec = .{ .iov_base = &payload, .iov_len = payload.len };
         var message = std.mem.zeroes(c.struct_msghdr);
         message.msg_iov = &iov;
@@ -243,7 +264,7 @@ pub fn hostDevptsDevice() TerminalError!u64 {
 /// Ownership of the socket and master remains with the caller.
 pub fn sendPtyMaster(socket_fd: c_int, master: c_int, timeout_ms: u32) TerminalError!void {
     var handoff = ChildConsole{ .fd = socket_fd, .size = .{}, .timeout_ms = timeout_ms };
-    try handoff.sendMaster(master);
+    try handoff.sendDescriptor(master, 'T');
 }
 
 /// Host-side receive on the trusted internal Unix socketpair. Returns
@@ -452,7 +473,7 @@ fn waitWritable(fd: c_int, deadline: Deadline) TerminalError!void {
 
         if (n == 0) continue;
         if (std.c._errno().* == c.EINTR) continue;
-        return failed("poll(console)", error.PollFailed);
+        return failed("poll(AF_UNIX)", error.PollFailed);
     }
 }
 
@@ -464,6 +485,8 @@ fn failed(operation: []const u8, err: TerminalError) TerminalError {
 
 test "console socket pathname validation" {
     try validateSocketPath("/run/thorcon/console.sock");
+    try validatePidfdSocket("/run/thorcon/pidfd.sock");
+    try std.testing.expectError(error.InvalidPidfdSocket, validatePidfdSocket("relative.sock"));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath(""));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("relative.sock"));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/run/a\x00b"));

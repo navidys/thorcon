@@ -27,6 +27,7 @@ pub const RuntimeConfig = struct {
     preserve_fds: u32 = 0,
     // Host path relative to the caller, independent of the OCI bundle.
     pid_file: ?[]const u8 = null,
+    pidfd_socket: ?[]const u8 = null,
     no_pivot: bool = false,
     // run only. Detached runs retain state for explicit deletion.
     detach: bool = false,
@@ -251,7 +252,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     var out: c_int = -1;
     var errout: c_int = -1;
     const code = (if (mon.handoff >= 0)
-        monitor.superviseTty(pid, &owned, &mon, &out, &errout, &mon.handoff, true)
+        monitor.superviseTty(pid, &owned, &mon, &out, &errout, &mon.handoff, true, true)
     else
         mon.wait(pid)) catch |err| {
         return reported("container wait", err, error.MonitorFailed);
@@ -621,6 +622,8 @@ const Caller = enum { host_root, mapped_root, unprivileged };
 fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch {
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
+
+    if (config.pidfd_socket) |path| try terminal.validatePidfdSocket(path);
 
     if (config.pid_file) |path| {
         if (path.len == 0) return error.InvalidConfiguration;
@@ -1048,6 +1051,8 @@ fn launchLocked(
             }
 
             const init_config = init.InitConfig{
+                .scheduler = if (spec.process) |proc| proc.scheduler else null,
+                .io_priority = if (spec.process) |proc| proc.ioPriority else null,
                 .container_hooks = if (ns_config.new_mount) stage else null,
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
@@ -1191,6 +1196,8 @@ fn launchLocked(
 
             try rec.markCreated(pid);
             try dir.save(&rec);
+            if (config.pidfd_socket) |socket| try terminal.sendPidfd(socket, pid, config.create_timeout_ms);
+
             try ready.commit(config.create_timeout_ms, pid);
             ready.deinit();
 
@@ -1211,7 +1218,7 @@ fn launchLocked(
     }
 }
 
-fn setOomScoreAdj(pid: c_int, score: i32) !void {
+pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/oom_score_adj", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
