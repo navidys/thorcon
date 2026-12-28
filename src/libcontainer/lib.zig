@@ -3,6 +3,7 @@ pub const cgroup = @import("cgroup.zig");
 pub const config = @import("config.zig");
 pub const credentials = @import("credentials.zig");
 pub const devices = @import("devices.zig");
+pub const devnodes = @import("devnodes.zig");
 pub const exec = @import("exec.zig");
 pub const hooks = @import("hooks.zig");
 pub const idmap = @import("idmap.zig");

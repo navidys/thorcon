@@ -304,6 +304,26 @@ fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     return parsed;
 }
 
+fn normalizeFifos(a: Allocator, tree: *std.json.Value) !bool {
+    const linux = tree.object.getPtr("linux") orelse return false;
+    if (linux.* != .object) return false;
+    const list = linux.object.getPtr("devices") orelse return false;
+    if (list.* != .array) return false;
+    var changed = false;
+    for (list.array.items) |*entry| {
+        if (entry.* != .object) continue;
+        const kind = entry.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "p")) continue;
+        inline for (.{ "major", "minor" }) |key| {
+            if (!entry.object.contains(key)) {
+                try entry.object.put(a, key, .{ .integer = 0 });
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
 fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
     return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
@@ -315,6 +335,15 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
         defer tree.deinit();
 
         if (tree.value != .object) return err;
+        // ocispec 0.6 requires both numbers even for FIFOs, where OCI
+        // allows them to be omitted. Normalize only those entries.
+        if (err == error.MissingField) {
+            const scratch = tree.arena.allocator();
+            if (try normalizeFifos(scratch, &tree.value)) {
+                const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
+                return parseOciSpec(allocator, normalized);
+            }
+        }
         const proc = tree.value.object.getPtr("process") orelse return err;
 
         if (proc.* != .object) return err;
@@ -381,7 +410,13 @@ pub fn validateHooks(list: []const ocispec.runtime.Hook) !void {
     }
 }
 
+pub fn deviceNodes(spec: *const Spec) []const ocispec.runtime.LinuxDevice {
+    const linux = spec.linux orelse return &.{};
+    return linux.devices orelse &.{};
+}
+
 fn validate(spec: *const Spec) !void {
+    try @import("devnodes.zig").validate(deviceNodes(spec));
     if (spec.hooks) |hooks| {
         try validateHooks(hooks.prestart orelse &.{});
         try validateHooks(hooks.create_runtime orelse &.{});
@@ -842,4 +877,19 @@ test "prestart is accepted independently and validated at create time" {
     const hook = &parsed.value.hooks.?.prestart.?[0];
     hook.path = "relative";
     try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
+}
+
+test "only FIFO devices can omit major and minor numbers" {
+    const parsed = try parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"linux":{"devices":[{"path":"/dev/test3","type":"p","fileMode":432}]}}
+    );
+    defer parsed.deinit();
+    try validate(&parsed.value);
+    const fifo = deviceNodes(&parsed.value)[0];
+    try std.testing.expectEqual(0o660, fifo.fileMode.?);
+    try std.testing.expectEqual(0, fifo.major);
+    try std.testing.expectEqual(0, fifo.minor);
+    try std.testing.expectError(error.MissingField, parseSpec(std.testing.allocator,
+        \\{"root":{"path":"rootfs"},"linux":{"devices":[{"path":"/dev/test1","type":"c"}]}}
+    ));
 }

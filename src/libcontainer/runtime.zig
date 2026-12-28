@@ -667,7 +667,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     // Inherited and joined mount namespaces share a mount table. Only a
     // process-local chroot is safe here. Never mount over host paths.
     if (!ns.new_mount) {
-        if (runconfig.rootfsPropagation(oci) != null or runconfig.maskedPaths(oci).len != 0 or
+        if (runconfig.deviceNodes(oci).len != 0 or runconfig.rootfsPropagation(oci) != null or runconfig.maskedPaths(oci).len != 0 or
             runconfig.readonlyPaths(oci).len != 0 or (!seen.contains(.Mount) and config.spec.terminal()))
             return error.MountNamespaceRequired;
 
@@ -1018,6 +1018,7 @@ fn launchLocked(
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
+                .device_nodes = runconfig.deviceNodes(spec),
                 .propagation = runconfig.rootfsPropagation(config.spec.spec()) orelse .Private,
                 .masked_paths = runconfig.maskedPaths(config.spec.spec()),
                 .readonly_paths = runconfig.readonlyPaths(config.spec.spec()),

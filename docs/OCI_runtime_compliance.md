@@ -11,7 +11,7 @@ Based on [opencontainers runtime tools](https://github.com/opencontainers/runtim
 | delete_only_create_resources                  | ✅    |
 | delete_resources                              | ✅    |
 | hooks                                         |       |
-| hooks_stding                                  |       |
+| hooks_stdin                                   |       |
 | hostname                                      | ✅    |
 | kill                                          | ✅    |
 | kill_no_effect                                | ✅    |

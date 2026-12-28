@@ -6,6 +6,7 @@ on:
 
 env:
   ZIG_VERSION: '0.17.1'
+  GO_VERSION: '1.26.8'
 
 jobs:
   pre-commit:
@@ -44,6 +45,21 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       - run: |
           make fmt
+
+  oci_runtime_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - run: |
+          make build
+          make test.oci
+        
 
   unit_test:
     runs-on: ubuntu-latest

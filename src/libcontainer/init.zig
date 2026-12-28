@@ -11,6 +11,7 @@ const c = @import("linux_c");
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
+    device_nodes: []const @import("devnodes.zig").Device = &.{},
     propagation: rootfs.Propagation = .Private,
     masked_paths: []const []const u8 = &.{},
     readonly_paths: []const []const u8 = &.{},
@@ -61,6 +62,7 @@ pub fn prepare(config: InitConfig) !void {
             .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
             .container_hooks = config.container_hooks,
+            .device_nodes = config.device_nodes,
         });
     }
 

@@ -13,6 +13,7 @@ SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo
 DESTDIR = /usr/bin
 RELEASE_MODE = -Doptimize=ReleaseSafe
 BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
+ROOT_DIR = $(shell pwd)
 
 .PHONY: build
 build: ## Build binary
@@ -76,6 +77,11 @@ install.tools: .install.pre-commit .install.codespell .install.kcov .install.hyp
 .PHONY: test
 test: ## Run unit tests
 	$(ZIG) build test
+
+.PHONY: test.oci
+test.oci: ## Run OCI runtime tool tests
+	GO111MODULE=auto GOPATH=$(ROOT_DIR)/tests/oci-runtime-tests make
+	sh tools/oci_runtime_tests.sh
 
 .PHONY: coverage
 coverage: test ## Measure unit tests and CLI help against the Thorcon executable
