@@ -66,16 +66,19 @@ $ podman run --runtime /workspaces/thorcon/thorcon -it busybox /bin/sh
 
 ### Requirements
 
-* Fedora latest and rawhide
 * Zig version >= 0.17.1
 
 ### Dependencies
 
+#### Fedora
 ```
-$ sudo dnf install zig git-core libseccomp libseccomp-devel
+$ sudo dnf install -y zig git-core libseccomp libseccomp-devel
 ```
 
-
+#### Ubuntu
+```
+$ sudo apt-get install -y make git libseccomp2 libseccomp-dev
+```
 
 ### Build
 
