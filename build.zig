@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const MIN_ZIG_VERSION = "0.17.1";
+const LinuxAbi = enum { gnu, musl };
 
 // Although this function looks imperative, note that its job is to
 // declaratively construct a build graph that will be executed by an external
@@ -9,13 +10,37 @@ pub fn build(b: *std.Build) void {
     if (comptime !checkVersion())
         @compileError("Please! Update zig toolchain >= " ++ MIN_ZIG_VERSION ++ "!");
 
-    const qtarget = std.Target.Query{
-        .cpu_arch = .x86_64,
+    const cpu_arch = b.option(std.Target.Cpu.Arch, "cpu_arch", "Linux CPU architecture (defaults to the host architecture)");
+    const abi = b.option(LinuxAbi, "abi", "Linux C ABI (defaults to musl)");
+    var query = b.standardTargetOptionsQueryOnly(.{ .default_target = .{
+        .cpu_arch = cpu_arch orelse b.graph.host.result.cpu.arch,
         .os_tag = .linux,
-        .abi = .gnu,
-    };
+    } });
+    if (abi) |value| {
+        const selected: std.Target.Abi = switch (value) {
+            .gnu => .gnu,
+            .musl => .musl,
+        };
+        if (query.abi != null and query.abi != selected) {
+            std.log.err("Target ABI conflicts with -Dabi={s}. Use -Dtarget alone to specify the full target.", .{@tagName(value)});
+            std.process.exit(1);
+        }
+        query.abi = selected;
+    } else if (query.abi == null) {
+        query.abi = .musl;
+    }
 
-    const target = b.standardTargetOptions(.{ .default_target = qtarget });
+    const target = b.resolveTargetQuery(query);
+    if (target.result.os.tag != .linux) {
+        std.log.err("Thorcon requires a Linux target", .{});
+        std.process.exit(1);
+    }
+    if (cpu_arch) |arch| {
+        if (target.result.cpu.arch != arch) {
+            std.log.err("Target conflicts with -Dcpu_arch={s}. Use -Dtarget alone to specify the full target.", .{@tagName(arch)});
+            std.process.exit(1);
+        }
+    }
     const optimize = b.standardOptimizeOption(.{});
 
     const ocispec = b.dependency("ocispec", .{});
@@ -26,7 +51,6 @@ pub fn build(b: *std.Build) void {
         // In this case the main source file is merely a path, however, in more
         // complicated build scripts, this could be a generated file.
         .root_source_file = b.path("src/libcontainer/lib.zig"),
-        //.target = b.resolveTargetQuery(target),
         .target = target,
         .optimize = optimize,
     });

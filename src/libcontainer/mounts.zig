@@ -170,11 +170,11 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
 }
 
 fn mountId(fd: c_int) !u64 {
-    var st: c.struct_statx = undefined;
-
-    if (c.syscall(c.SYS_statx, fd, @as([*:0]const u8, ""), @as(c_int, c.AT_EMPTY_PATH), @as(c_uint, c.STATX_MNT_ID), &st) != 0 or
-        st.stx_mask & c.STATX_MNT_ID == 0) return error.MountIdUnavailable;
-    return st.stx_mnt_id;
+    const linux = std.os.linux;
+    var st: linux.Statx = undefined;
+    if (linux.statx(fd, "", c.AT_EMPTY_PATH, .{ .MNT_ID = true }, &st) != 0 or
+        !st.mask.MNT_ID) return error.MountIdUnavailable;
+    return st.mnt_id;
 }
 
 // Walk through pinned directories. Never follow container-controlled

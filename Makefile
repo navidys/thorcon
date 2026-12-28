@@ -13,13 +13,29 @@ SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo
 DESTDIR = /usr/bin
 RELEASE_MODE = -Doptimize=ReleaseSafe
 BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
-ROOT_DIR = $(shell pwd)
+CPU_ARCH ?=
+ABI ?= musl
+LINUX_BUILDS := build.x86_64.gnu build.x86_64.musl build.aarch64.gnu build.aarch64.musl
 
 .PHONY: build
-build: ## Build binary
-	$(ZIG) build $(RELEASE_MODE)
+build: ## Build bin/thorcon (CPU_ARCH defaults to host, ABI defaults to musl)
+	$(ZIG) build $(RELEASE_MODE) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI)
 	@mkdir -p $(BIN)
 	@cp -f $(ZIG_OUT)/bin/$(TARGET) $(BIN)
+
+.PHONY: build.all $(LINUX_BUILDS)
+build.all: $(LINUX_BUILDS) ## Build all four Linux binaries in bin/
+
+build.x86_64.gnu:   ## Build Linux x86_64 with glibc
+build.x86_64.musl:  ## Build Linux x86_64 with musl
+build.aarch64.gnu:  ## Build Linux ARM64 with glibc
+build.aarch64.musl: ## Build Linux ARM64 with musl
+
+# Separate install prefixes keep parallel builds independent of bin/thorcon.
+$(LINUX_BUILDS): build.%:
+	$(ZIG) build $(RELEASE_MODE) -Dtarget=$(subst .,-linux-,$*) --prefix $(ZIG_OUT)$*
+	@mkdir -p $(BIN)
+	@cp -f $(ZIG_OUT)$*/bin/$(TARGET) $(BIN)$(TARGET)-$(subst .,-linux-,$*)
 
 .PHONY: docs
 docs: ## Generate documentations
@@ -79,8 +95,7 @@ test: ## Run unit tests
 	$(ZIG) build test
 
 .PHONY: test.oci
-test.oci: ## Run OCI runtime tool tests
-	GO111MODULE=auto GOPATH=$(ROOT_DIR)/tests/oci-runtime-tests make
+test.oci: build ## Run OCI runtime tool tests
 	bash tools/oci_runtime_tests.sh
 
 .PHONY: coverage

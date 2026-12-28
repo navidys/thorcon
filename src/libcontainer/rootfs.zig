@@ -548,7 +548,7 @@ fn openNullDevice() !c_int {
     var info: c.struct_stat = undefined;
 
     if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
-        info.st_rdev != c.gnu_dev_makedev(1, 3)) return error.InvalidNullDevice;
+        info.st_rdev != c.thorcon_makedev(1, 3)) return error.InvalidNullDevice;
     return fd;
 }
 
@@ -782,7 +782,7 @@ fn createDevices(nodes: []const devnodes.Node) RootfsError!void {
 }
 
 fn createDevice(device: Device) RootfsError!void {
-    const dev = c.gnu_dev_makedev(
+    const dev = c.thorcon_makedev(
         device.major,
         device.minor,
     );

@@ -14,7 +14,7 @@ fn kind(d: Device) c.mode_t {
 }
 
 fn number(d: Device) c.dev_t {
-    return if (d.type == .P) 0 else c.gnu_dev_makedev(@intCast(d.major), @intCast(d.minor));
+    return if (d.type == .P) 0 else c.thorcon_makedev(@intCast(d.major), @intCast(d.minor));
 }
 
 pub fn validate(list: []const Device) !void {
@@ -111,7 +111,7 @@ pub const Node = struct {
 test "device validation rejects invalid numbers, types, duplicate and unsafe paths" {
     var d = Device{ .path = "/dev/test", .type = .B, .major = 8, .minor = 666 };
     try validate(&.{d});
-    try std.testing.expectEqual(c.gnu_dev_makedev(8, 666), number(d));
+    try std.testing.expectEqual(c.thorcon_makedev(8, 666), number(d));
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFBLK), kind(d));
     try std.testing.expectError(error.DuplicateDevice, validate(&.{ d, d }));
     d.minor = 1 << 20;

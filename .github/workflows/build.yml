@@ -28,13 +28,18 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [ "x86_64", "aarch64" ]
+        libc: [ "gnu", "musl" ]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: |
-          make build
+          make build.${{ matrix.arch }}.${{ matrix.libc }}
+          file bin/thorcon-${{ matrix.arch }}-${{ matrix.libc }}
 
   fmt:
     runs-on: ubuntu-latest
@@ -50,15 +55,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-      - run: |
-          make build
-          make test.oci
+      - run: make test.oci
 
 
   unit_test:

@@ -162,7 +162,7 @@ fn resetSignalDispositions() ProcessError!void {
         if (sig == c.SIGKILL or sig == c.SIGSTOP)
             continue;
 
-        if (c.signal(sig, c.SIG_DFL) == c.SIG_ERR) {
+        if (@intFromPtr(c.signal(sig, null)) == std.math.maxInt(usize)) {
             const err = std.c._errno().*;
             // Reserved glibc thread signals can return EINVAL.
             if (err == c.EINVAL)

@@ -2,7 +2,8 @@
 ROOT=$(git rev-parse --show-toplevel)
 RUNTIME=${1:-$ROOT}/bin/thorcon
 PATTERN=${2:-.}
-OCI_TEST_DIR=${ROOT}/tests/oci-runtime-tests/src/github.com/opencontainers/runtime-tools
+OCI_TEST_PATH=tests/oci-runtime-tests/src/github.com/opencontainers/runtime-tools
+OCI_TEST_DIR="$ROOT/$OCI_TEST_PATH"
 
 test_cases=(
     "config_updates_without_affect/config_updates_without_affect.t"
@@ -65,6 +66,9 @@ if [[ ! -e ${RUNTIME} ]]; then
 fi
 
 CUR_DIR=$(pwd)
+if [[ ! -f "$OCI_TEST_DIR/Makefile" ]]; then
+  git -C "$ROOT" submodule update --init -- "$OCI_TEST_PATH" || exit 1
+fi
 cd "${OCI_TEST_DIR}" || exit 1
 
 for case in "${test_cases[@]}"; do
