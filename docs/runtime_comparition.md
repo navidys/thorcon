@@ -189,14 +189,14 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Terminal resize | ✅ | ✅ | ✅ | ✅ |
 | PID file support | ✅ | ✅ | ✅ | ✅ |
 | PID file reuse on restart | ✅ | ✅ | — | ✅ |
-| `exec --process` | 🟡 | ✅ | ✅ | ✅ |
+| `exec --process` | ✅ | ✅ | ✅ | ✅ |
 | `exec --user` | ✅ | ✅ | ✅ | ✅ |
 | `exec --env` | ✅ | ✅ | ✅ | ✅ |
 | `exec --cwd` | ✅ | ✅ | ✅ | ✅ |
 | `exec --no-new-privs` | ✅ | ✅ | ✅ | ✅ |
-| `exec --cap` | ❌ | ✅ | ✅ | ✅ |
+| `exec --cap` | ✅ | ✅ | ✅ | ✅ |
 | `--preserve-fds` | ✅ | ✅ | ✅ | ✅ |
-| `--pidfd-socket` | ❌ | ❌ | ❌ | ✅ |
+| `--pidfd-socket` | ✅ | ❌ | ❌ | ✅ |
 | Exit status propagation | ✅ | ✅ | ✅ | ✅ |
 | Signal forwarding | ✅ | ✅ | ✅ | ✅ |
 | `run --keep` | ✅ | ✅ | ✅ | ✅ |
@@ -216,9 +216,9 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Configurable rootless `noNewPrivileges` | ✅ | ✅ | ✅ | ✅ |
 | Process umask | ✅ | ✅ | ✅ | ✅ |
 | SELinux process labels | 🟡 | ✅ | ❌ | ✅ |
-| AppArmor profiles | ❌ | ✅ | ✅ | ✅ |
+| AppArmor profiles | 🟡 | ✅ | ✅ | ✅ |
 | OCI sysctl configuration | ✅ | ✅ | ✅ | ✅ |
-| Per-process scheduling configuration | ❌ | ✅ | — | ✅ |
+| Per-process scheduling configuration | 🟡 | ✅ | — | ✅ |
 
 ### 10.1. Seccomp
 

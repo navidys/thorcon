@@ -58,6 +58,19 @@ fn mask(caps: ?[]const oci.Capability) u64 {
     return bits;
 }
 
+pub fn parseNames(arena: std.mem.Allocator, names: []const []const u8) !u64 {
+    var bits: u64 = 0;
+
+    for (names) |name| {
+        const full = if (std.mem.startsWith(u8, name, "CAP_")) name else try std.fmt.allocPrint(arena, "CAP_{s}", .{name});
+        const json = try std.json.Stringify.valueAlloc(arena, full, .{});
+        const cap = std.json.parseFromSliceLeaky(oci.Capability, arena, json, .{}) catch return error.InvalidCapability;
+        bits |= @as(u64, 1) << number(cap);
+    }
+
+    return bits;
+}
+
 pub const Sets = struct {
     bounding: u64 = 0,
     effective: u64 = 0,
@@ -190,4 +203,12 @@ test "capabilities default to empty and validate effective and ambient subsets" 
     caps.effective = null;
     caps.permitted = null;
     try std.testing.expectError(error.InvalidAmbientCapabilities, Sets.fromSpec(caps));
+}
+
+test "exec capability names accept optional prefix and reject unknown capabilities" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(32, try parseNames(a, &.{ "CAP_KILL", "KILL" }));
+    try std.testing.expectError(error.InvalidCapability, parseNames(a, &.{"UNKNOWN"}));
 }

@@ -324,6 +324,16 @@ fn normalizeFifos(a: Allocator, tree: *std.json.Value) !bool {
     return changed;
 }
 
+// OCI allows an omitted I/O priority level. The bindings require a value.
+pub fn normalizeIoPriority(a: Allocator, proc: *std.json.Value) !bool {
+    const io = proc.object.getPtr("ioPriority") orelse return false;
+
+    if (io.* != .object or io.object.contains("priority")) return false;
+    try io.object.put(a, "priority", .{ .integer = 0 });
+
+    return true;
+}
+
 fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
     return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
@@ -348,6 +358,12 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
 
         if (proc.* != .object) return err;
         const scratch = tree.arena.allocator();
+
+        if (err == error.MissingField and try normalizeIoPriority(scratch, proc)) {
+            const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
+
+            return parseOciSpec(allocator, normalized);
+        }
 
         // The OCI enum parser reports unknown limit names as SyntaxError.
         if (proc.object.get("rlimits")) |limits| {
@@ -415,6 +431,16 @@ pub fn deviceNodes(spec: *const Spec) []const ocispec.runtime.LinuxDevice {
     return linux.devices orelse &.{};
 }
 
+pub fn validateProcessSettings(proc: ocispec.runtime.Process) !void {
+    if (proc.oomScoreAdj) |score| {
+        if (score < -1000 or score > 1000) return error.InvalidOomScoreAdj;
+    }
+
+    try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
+    try @import("scheduler.zig").validate(proc.scheduler);
+    try @import("io_priority.zig").validate(proc.ioPriority);
+}
+
 fn validate(spec: *const Spec) !void {
     try @import("devnodes.zig").validate(deviceNodes(spec));
     if (spec.hooks) |hooks| {
@@ -440,11 +466,7 @@ fn validate(spec: *const Spec) !void {
     // A process is optional until start. Validate it whenever supplied.
     const proc = spec.process orelse return;
 
-    if (proc.oomScoreAdj) |score| {
-        if (score < -1000 or score > 1000) return error.InvalidOomScoreAdj;
-    }
-
-    try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
+    try validateProcessSettings(proc);
 
     const args = proc.args orelse
         return error.MissingProcessArgs;

@@ -18,7 +18,7 @@ fn index(value: []const u8) !u32 {
 
 const Range = struct { first: u32, last: u32 };
 
-fn range(value: []const u8) !Range {
+pub fn range(value: []const u8) !Range {
     var parts = std.mem.splitScalar(u8, value, '-');
     const first = try index(parts.next().?);
     const last = if (parts.next()) |end| try index(end) else first;
