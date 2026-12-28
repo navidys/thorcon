@@ -32,7 +32,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | `spec` | ✅ | ✅ | ✅ | ✅ |
 | `update` resource limits | ❌ | ✅ | ✅ | ✅ |
 | `events` | ❌ | ❌ | ✅ | ✅ |
-| `features` | ❌ | ✅ | ✅ | ✅ |
+| `features` | ✅ | ✅ | ✅ | ✅ |
 | `mounts` add/remove | ✅ | ✅ | ❌ | ❌ |
 | `checkpoint` | ❌ | ✅ | 🟡 | ✅ |
 | `restore` | ❌ | ✅ | ❌ | ✅ |
@@ -229,7 +229,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Filter by syscall arguments | ✅ | ✅ | 🟡 | ✅ |
 | Architecture-specific filtering | ✅ | ✅ | 🟡 | ✅ |
 | User notification (`SCMP_ACT_NOTIFY`) | ❌ | ✅ | 🟡 | ✅ |
-| Report seccomp support through `features` | ❌ | ✅ | ❌ | ✅ |
+| Report seccomp support through `features` | ✅ | ✅ | ❌ | ✅ |
 
 
 ### 10.2. OCI lifecycle hooks

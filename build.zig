@@ -75,6 +75,8 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     const version = b.option([]const u8, "version", "Override the Thorcon version from build.zig.zon") orelse @import("build.zig.zon").version;
     options.addOption([]const u8, "version", version);
+    const commit = b.option([]const u8, "commit", "Override the Thorcon Git commit") orelse gitCommit(b);
+    options.addOption([]const u8, "commit", commit);
     exe.root_module.addOptions("build_options", options);
 
     const clap = b.dependency("clap", .{});
@@ -188,6 +190,14 @@ pub fn build(b: *std.Build) void {
         }));
     }
     cov_step.dependOn(&cov_run.step);
+}
+
+fn gitCommit(b: *std.Build) []const u8 {
+    // Never pick up a parent repository when building a source archive.
+    return switch (b.runFallible(&.{ "git", "--git-dir", b.root.joinString(b.allocator, ".git") catch return "unknown", "rev-parse", "--verify", "HEAD" }, .{ .stderr_behavior = .ignore })) {
+        .success => |out| std.mem.trim(u8, out, " \r\n"),
+        else => "unknown",
+    };
 }
 
 fn checkVersion() bool {

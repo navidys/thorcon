@@ -77,6 +77,26 @@ const flags = [_]Flag{
     .{ .set = "lazytime", .clear = "nolazytime", .mask = c.MS_LAZYTIME },
 };
 
+const propagation_names = .{ "private", "shared", "slave", "unbindable" };
+
+pub const mount_options = blk: {
+    const names = [_][]const u8{ "defaults", "bind", "rbind", "atime", "noatime", "relatime", "strictatime", "newinstance" };
+    var options: [names.len + 2 * (flags.len + propagation_names.len)][]const u8 = undefined;
+    @memcpy(options[0..names.len], &names);
+    var i = names.len;
+    for (flags) |flag| {
+        options[i] = flag.set;
+        options[i + 1] = flag.clear;
+        i += 2;
+    }
+    for (propagation_names) |name| {
+        options[i] = name;
+        options[i + 1] = "r" ++ name;
+        i += 2;
+    }
+    break :blk options;
+};
+
 fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     try validateTarget(m.destination);
     const kind = m.type orelse "bind";
@@ -102,7 +122,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
         const recursive = opt[0] == 'r';
         const mode = if (recursive) opt[1..] else opt;
 
-        inline for (.{ "private", "shared", "slave", "unbindable" }, .{ c.MS_PRIVATE, c.MS_SHARED, c.MS_SLAVE, c.MS_UNBINDABLE }) |name, flag| {
+        inline for (propagation_names, .{ c.MS_PRIVATE, c.MS_SHARED, c.MS_SLAVE, c.MS_UNBINDABLE }) |name, flag| {
             if (eq(mode, name)) {
                 result.propagation = flag;
                 if (recursive) result.propagation |= c.MS_REC;
