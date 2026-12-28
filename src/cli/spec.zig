@@ -27,8 +27,7 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, _: anytype
             .allocator = allocator,
         },
     ) catch |err| {
-        try diag.reportToFile(init.io, .stderr(), err);
-        return err;
+        return libcontainer.logger.diagnostic(diag, err);
     };
     defer res.deinit();
 

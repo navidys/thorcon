@@ -262,9 +262,9 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Feature or behaviour | Thorcon | crun | youki | runc |
 |---|---|---|---|---|
 | Debug option | ✅ | ✅ | ✅ | ✅ |
-| Configurable log destination | ❌ | ✅ | ✅ | ✅ |
-| JSON logging | ❌ | ✅ | ✅ | ✅ |
-| Configurable log levels | ❌ | ✅ | ✅ | ✅ |
+| Configurable log destination | ✅ | ✅ | ✅ | ✅ |
+| JSON logging | ✅ | ✅ | ✅ | ✅ |
+| Configurable log levels | ✅ | ✅ | ✅ | ✅ |
 | OCI feature discovery | ❌ | ✅ | ✅ | ✅ |
 | Resource statistics | ❌ | ❌ | ✅ | ✅ |
 | OOM event monitoring CLI | ❌ | ❌ | 🟡 | ✅ |

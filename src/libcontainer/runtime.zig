@@ -6,6 +6,7 @@
 const std = @import("std");
 const ocispec = @import("ocispec");
 
+const logger = @import("logger.zig");
 const monitor = @import("monitor.zig");
 const idmap = @import("idmap.zig");
 const namespace = @import("namespace.zig");
@@ -114,10 +115,14 @@ pub const ExecConfig = exec_process.ExecConfig;
 /// Run an additional foreground command in an already-running container.
 /// This does not change the recorded PID 1 or its OCI lifecycle state.
 pub fn exec(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
+    logger.lifecycle("exec in", config.container_id);
+
     return exec_process.run(allocator, config);
 }
 
 pub fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !void {
+    logger.lifecycle("create", config.container_id);
+
     return launchDetached(allocator, config, .create);
 }
 
@@ -134,6 +139,8 @@ fn launchDetached(allocator: std.mem.Allocator, config: RuntimeConfig, mode: Mod
 }
 
 pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, limits: cgroup.Update) !void {
+    logger.lifecycle("update", id);
+
     try limits.validate();
     var dir = try state.StateDir.open(allocator, root, id);
     defer dir.deinit();
@@ -152,10 +159,14 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, li
 }
 
 pub fn pause(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
+    logger.lifecycle("pause", id);
+
     try setPaused(allocator, root, id, true);
 }
 
 pub fn @"resume"(allocator: std.mem.Allocator, root: []const u8, id: []const u8) !void {
+    logger.lifecycle("resume", id);
+
     try setPaused(allocator, root, id, false);
 }
 
@@ -200,6 +211,8 @@ pub fn startAt(
     container_id: []const u8,
     timeout_ms: u32,
 ) !void {
+    logger.lifecycle("start", container_id);
+
     var dir = try state.StateDir.open(allocator, state_root, container_id);
     defer dir.deinit();
 
@@ -209,6 +222,8 @@ pub fn startAt(
 }
 
 pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
+    logger.lifecycle("run", config.container_id);
+
     if (config.detach) {
         try launchDetached(allocator, config, .detached);
         return 0;
@@ -302,6 +317,8 @@ pub fn killAt(
     container_id: []const u8,
     signal_number: c_int,
 ) !void {
+    logger.lifecycle("signal", container_id);
+
     if (signal_number <= 0 or signal_number >= c.NSIG)
         return error.InvalidSignal;
     var dir = try state.StateDir.open(allocator, state_root, container_id);
@@ -388,6 +405,8 @@ pub fn deleteWithForce(
     container_id: []const u8,
     force: bool,
 ) !void {
+    logger.lifecycle("delete", container_id);
+
     var dir = state.StateDir.open(allocator, state_root, container_id) catch |err| {
         if (force and err == error.ContainerNotFound) return;
         return err;
