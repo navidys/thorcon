@@ -7,7 +7,7 @@
         .libseccomp = .{
             .lazy = true,
             .url = "https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz",
-            .hash = "N-V-__8AAOdPMwBa3EZSXwojINHmSbUchPQrBcZ5FgbUIEFM",
+            .hash = "N-V-__8AAOdPMwBZnffW63MiDsxP6ufIRlhYiAk11YYPsb_q",
         },
         .clap = .{
             .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.13.0.tar.gz",

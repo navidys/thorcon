@@ -129,15 +129,14 @@ pub fn build(b: *std.Build) void {
         lib_mod.linkSystemLibrary("seccomp", .{});
         libcontainer_unit_tests.root_module.linkSystemLibrary("seccomp", .{});
     } else {
-        const seccomp_dep = b.lazyDependency("libseccomp", .{}) orelse return;
-        const seccomp = seccomp_dep.path("libseccomp-2.6.1");
-        b.getInstallStep().dependOn(&b.addInstallFile(seccomp.path(b, "LICENSE"), "share/licenses/libseccomp/LICENSE").step);
+        const seccomp = b.lazyDependency("libseccomp", .{}) orelse return;
+        b.getInstallStep().dependOn(&b.addInstallFile(seccomp.path("LICENSE"), "share/licenses/libseccomp/LICENSE").step);
         const filter = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-        filter.addIncludePath(seccomp.path(b, "include"));
+        filter.addIncludePath(seccomp.path("include"));
         const headers = b.addWriteFiles();
         _ = headers.add("configure.h", "#define HAVE_LINUX_SECCOMP_H 1\n");
         filter.addIncludePath(headers.getDirectory());
-        filter.addCSourceFiles(.{ .root = seccomp.path(b, "src"), .files = &.{
+        filter.addCSourceFiles(.{ .root = seccomp.path("src"), .files = &.{
             "api.c",
             "arch-aarch64.c",
             "arch-arm.c",
@@ -171,7 +170,7 @@ pub fn build(b: *std.Build) void {
         lib_mod.linkLibrary(library);
         libcontainer_unit_tests.root_module.linkLibrary(library);
 
-        translate.addIncludePath(seccomp.path(b, "include"));
+        translate.addIncludePath(seccomp.path("include"));
     }
     const bindings = translate.createModule();
     for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module, exe.root_module }) |mod| {
