@@ -57,7 +57,6 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Private network namespace in rootless spec | ✅ | ✅ | ❌ | ❌ |
 | User namespace in rootless spec | ✅ | ✅ | ✅ | ✅ |
 | Explicit single UID mapping in rootless spec | ✅ | ❌ | ✅ | ✅ |
-| `spec --rootless --subids` | ✅ | ❌ | ❌ | ❌ |
 
 
 ## 3. Namespace support
@@ -202,7 +201,6 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Signal forwarding | ✅ | ✅ | ✅ | ✅ |
 | `run --keep` | ✅ | ✅ | ✅ | ✅ |
 
-Thorcon's `exec --process` implementation targets the detached OCI monitor workflow used by Podman. It requires `--detach` and `--pid-file`, plus `--console-socket` for terminal processes.
 
 ## 10. Security and process isolation
 
@@ -233,14 +231,6 @@ Thorcon's `exec --process` implementation targets the detached OCI monitor workf
 | User notification (`SCMP_ACT_NOTIFY`) | ❌ | ✅ | 🟡 | ✅ |
 | Report seccomp support through `features` | ❌ | ✅ | ❌ | ✅ |
 
-Thorcon does not install OCI syscall filters. Its [exec implementation](../src/libcontainer/exec.zig)
-returns `ExecSeccompUnsupported` when the container's init process already has seccomp enabled.
-Joining the container's namespaces does not copy that filter to the new process.
-
-The installed crun and runc binaries report seccomp enabled and advertise the notification action.
-[Youki implements filtering](https://github.com/youki-dev/youki/blob/main/crates/libcontainer/src/seccomp/mod.rs)
-when built with libseccomp support. Its [feature reporter](https://github.com/youki-dev/youki/blob/main/crates/youki/src/commands/features.rs)
-omits seccomp details, so support in the installed youki binary remains unverified.
 
 ### 10.2. OCI lifecycle hooks
 
@@ -278,24 +268,3 @@ omits seccomp details, so support in the installed youki binary remains unverifi
 | OCI feature discovery | ❌ | ✅ | ✅ | ✅ |
 | Resource statistics | ❌ | ❌ | ✅ | ✅ |
 | OOM event monitoring CLI | ❌ | ❌ | 🟡 | ✅ |
-
-## 13. Development priorities
-
-These priorities reflect the scope of this comparison.
-
-| Priority | Feature | Benefit |
-|---|---|---|
-| P0 | Complete SELinux support | Stronger isolation and Fedora/Podman compatibility |
-| P0 | OCI sysctl configuration | Better compatibility with container managers |
-| P0 | Complete OCI exec process configuration | Improved Podman and Docker interoperability |
-| P0 | `features` command | Standard runtime capability discovery |
-| P1 | `update` command | Modify running container resource limits |
-| P1 | AppArmor support | Ubuntu and Debian compatibility |
-| P1 | ID-mapped mounts | Improved rootless filesystem support |
-| P1 | Structured logging and `--log-format` | Container manager integration and diagnostics |
-| P1 | `events` command | Resource statistics and monitoring |
-| P1 | `--pidfd-socket` | Modern process supervisor integration |
-| P2 | `exec --cap` | More flexible process execution |
-| P2 | Keep-original-groups annotation | Rootless Podman device access |
-| P2 | CRIU checkpoint and restore | Container migration and recovery |
-| P2 | Process scheduling and I/O priority | Broader OCI specification coverage |
