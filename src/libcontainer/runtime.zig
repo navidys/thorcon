@@ -10,6 +10,7 @@ const monitor = @import("monitor.zig");
 const idmap = @import("idmap.zig");
 const namespace = @import("namespace.zig");
 const cgroup = @import("cgroup.zig");
+const sysctl = @import("sysctl.zig");
 const systemd = @import("systemd.zig");
 const init = @import("init.zig");
 const process = @import("process.zig");
@@ -709,6 +710,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         std.log.warn("preserving hostname and domain name of joined UTS namespace", .{});
     }
 
+    if (oci.linux) |linux| try sysctl.configure(linux.sysctl, &ns);
+
     // Detached terminal mode needs an independent receiver to retain
     // the PTY master after the create CLI exits.
     if (config.console_socket) |path| {
@@ -983,6 +986,10 @@ fn launchLocked(
         .ready = &ready,
     };
 
+    const settings = if (spec.linux) |linux| linux.sysctl else null;
+    var sysctl_proc = try sysctl.openProc(settings);
+    defer closeFd(&sysctl_proc);
+
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
         return reported("namespace creation", err, error.NamespaceCreationFailed);
 
@@ -1013,6 +1020,11 @@ fn launchLocked(
                     childError(&ready, "redirect stdio", 103);
                 closeFd(&null_fd);
                 closeFd(&log_fd);
+            }
+
+            if (sysctl_proc >= 0) {
+                sysctl.apply(sysctl_proc, settings.?) catch childError(&ready, "sysctl", 107);
+                closeFd(&sysctl_proc);
             }
 
             if (stage) |container| {
@@ -1118,6 +1130,7 @@ fn launchLocked(
             closeFd(&null_fd);
             closeFd(&log_fd);
 
+            closeFd(&sysctl_proc);
             try verifyIsolation(pid, host_mount, ns_config);
 
             if (manager == .systemd) {
