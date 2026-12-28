@@ -49,33 +49,43 @@ fn contains(list: std.json.Value, name: []const u8) bool {
     for (list.array.items) |item| {
         if (std.mem.eql(u8, item.string, name)) return true;
     }
+
     return false;
 }
 
 test "OCI feature report uses wire names and the supplied build version" {
     const a = std.testing.allocator;
     const bytes = try json(a, "1.2.3-test", "abc1234");
+
     defer a.free(bytes);
+
     const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+
     defer parsed.deinit();
+
     const report = parsed.value.object;
     const testing = std.testing;
+
     try testing.expectEqualStrings("1.0.0", report.get("ociVersionMin").?.string);
     try testing.expectEqualStrings("1.3.0", report.get("ociVersionMax").?.string);
     try testing.expectEqualStrings("1.2.3-test", report.get("annotations").?.object.get("io.github.thorcon.version").?.string);
     try testing.expectEqualStrings("abc1234", report.get("annotations").?.object.get("io.github.thorcon.commit").?.string);
     try testing.expectEqual(0, report.get("potentiallyUnsafeConfigAnnotations").?.array.items.len);
     const hooks = report.get("hooks").?;
+
     try testing.expectEqual(6, hooks.array.items.len);
     try testing.expect(contains(hooks, "startContainer"));
     try testing.expect(contains(report.get("mountOptions").?, "rprivate"));
     const linux = report.get("linux").?.object;
+
     try testing.expect(contains(linux.get("namespaces").?, "network"));
     try testing.expect(contains(linux.get("capabilities").?, "CAP_SYS_ADMIN"));
     const cgroup = linux.get("cgroup").?.object;
+
     try testing.expect(!cgroup.get("v1").?.bool and cgroup.get("v2").?.bool);
     try testing.expect(!linux.get("selinux").?.object.get("enabled").?.bool);
     const policy = linux.get("memoryPolicy").?.object;
+
     try testing.expectEqual(0, policy.get("modes").?.array.items.len);
     try testing.expectEqual(0, policy.get("flags").?.array.items.len);
 }
@@ -83,10 +93,15 @@ test "OCI feature report uses wire names and the supplied build version" {
 test "seccomp report distinguishes recognized flags from enforceable rules" {
     const a = std.testing.allocator;
     const bytes = try json(a, "dev", "unknown");
+
     defer a.free(bytes);
+
     const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+
     defer parsed.deinit();
+
     const filter = parsed.value.object.get("linux").?.object.get("seccomp").?.object;
+
     try std.testing.expect(filter.get("enabled").?.bool);
     try std.testing.expect(contains(filter.get("actions").?, "SCMP_ACT_ERRNO"));
     try std.testing.expect(!contains(filter.get("actions").?, "SCMP_ACT_NOTIFY"));
@@ -94,6 +109,7 @@ test "seccomp report distinguishes recognized flags from enforceable rules" {
     try std.testing.expect(contains(filter.get("archs").?, "SCMP_ARCH_AARCH64"));
     try std.testing.expect(contains(filter.get("supportedFlags").?, "SECCOMP_FILTER_FLAG_TSYNC"));
     const wait = "SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV";
+
     try std.testing.expect(contains(filter.get("knownFlags").?, wait));
     try std.testing.expect(!contains(filter.get("supportedFlags").?, wait));
 }

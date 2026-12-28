@@ -36,10 +36,13 @@ pub const RuntimeCreate = struct {
         if (self.prestart.len != 0) {
             // Legacy prestart expects "created" before the actual create commit.
             var legacy = input;
+
             legacy.status = .created;
             try execute(allocator, self.prestart, legacy, .prestart, null);
         }
-        if (self.create_runtime.len != 0) try createRuntime(allocator, self.create_runtime, input);
+
+        if (self.create_runtime.len != 0)
+            try createRuntime(allocator, self.create_runtime, input);
     }
 };
 
@@ -55,6 +58,7 @@ pub const Container = struct {
 
     pub fn invoke(self: Container) !void {
         var input = self.input;
+
         input.pid = @intCast(try self.ready.waitForHooks());
         try execute(std.heap.page_allocator, self.list, input, .createContainer, self.files);
         try self.ready.containerHooksDone();
@@ -65,14 +69,21 @@ pub const Container = struct {
 pub fn openFiles(a: std.mem.Allocator, list: []const Hook) ![]c_int {
     const files = try a.alloc(c_int, list.len);
     var count: usize = 0;
+
     errdefer closeFiles(a, files, count);
+
     for (list, files) |hook, *fd| {
         const path = try a.dupeSentinel(u8, hook.path, 0);
+
         defer a.free(path);
         fd.* = c.open(path.ptr, c.O_PATH | c.O_CLOEXEC);
-        if (fd.* < 0) return error.OpenContainerHookFailed;
+
+        if (fd.* < 0)
+            return error.OpenContainerHookFailed;
+
         count += 1;
     }
+
     return files;
 }
 
@@ -88,15 +99,22 @@ fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciSt
         break :blk version.major == 1 and version.minor < 3;
     } else stage == .poststop;
     const json = try std.json.Stringify.valueAlloc(allocator, input, .{ .emit_null_optional_fields = false });
+
     defer allocator.free(json);
+
     for (hooks, 0..) |hook, index| {
         // The host bundle is only metadata after the root switch.
         // Never inherit runtime environment variables into the container.
         var command = hook;
-        if (stage == .startContainer and command.env == null) command.env = &.{};
+
+        if (stage == .startContainer and command.env == null)
+            command.env = &.{};
+
         run(allocator, command, if (stage == .startContainer) "/" else input.bundle, json, if (files) |fds| fds[index] else null) catch |err| {
             std.log.warn("{s} hook {d} ({s}) failed: {s}", .{ @tagName(stage), index, hook.path, @errorName(err) });
+
             if (warn_only) continue;
+
             return err;
         };
     }
@@ -104,34 +122,57 @@ fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciSt
 
 fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: []const u8, executable: ?c_int) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     const path = try a.dupeSentinel(u8, hook.path, 0);
     const cwd = try a.dupeSentinel(u8, working_dir, 0);
     const args: []const []const u8 = hook.args orelse &.{};
     const argv = try config.makeCStringArray(a, if (args.len == 0) &.{hook.path} else args);
-    const envp = if (hook.env) |env| try config.makeCStringArray(a, env) else null;
+    const envp = if (hook.env) |env|
+        try config.makeCStringArray(a, env)
+    else
+        null;
 
     // A separate anonymous file per hook avoids blocking on a full pipe
     // when a hook ignores stdin or the annotations are large.
     const fd = c.memfd_create("oci-state", c.MFD_CLOEXEC);
-    if (fd < 0) return error.HookInputFailed;
+
+    if (fd < 0)
+        return error.HookInputFailed;
+
     defer _ = c.close(fd);
+
     var remaining = json;
+
     while (remaining.len != 0) {
         const n = c.write(fd, remaining.ptr, remaining.len);
+
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
-        if (n <= 0) return error.HookInputFailed;
+
+        if (n <= 0)
+            return error.HookInputFailed;
+
         remaining = remaining[@intCast(n)..];
     }
-    if (c.lseek(fd, 0, c.SEEK_SET) < 0) return error.HookInputFailed;
+
+    if (c.lseek(fd, 0, c.SEEK_SET) < 0)
+        return error.HookInputFailed;
 
     const pid = c.fork();
-    if (pid < 0) return error.HookForkFailed;
+
+    if (pid < 0)
+        return error.HookForkFailed;
+
     if (pid == 0) {
-        if (c.setpgid(0, 0) != 0 or c.dup2(fd, 0) < 0 or c.fcntl(0, c.F_SETFD, @as(c_int, 0)) < 0) c._exit(126);
+        if (c.setpgid(0, 0) != 0 or c.dup2(fd, 0) < 0 or c.fcntl(0, c.F_SETFD, @as(c_int, 0)) < 0)
+            c._exit(126);
+
         process.prepareContext(cwd, 0) catch c._exit(126);
+
         if (envp) |env| std.c.environ = env;
+
         if (executable) |file| {
             _ = c.fexecve(file, @ptrCast(argv.ptr), @ptrCast(std.c.environ));
             // A shebang interpreter needs the script descriptor after exec.
@@ -145,10 +186,13 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
         _ = c.kill(-pid, c.SIGKILL);
         _ = c.kill(pid, c.SIGKILL);
         _ = reap(pid) catch {};
+
         return err;
     };
+
     if (status != 0) {
         std.log.warn("hook {s} exited with code {d}, signal {d}", .{ hook.path, (status >> 8) & 255, status & 127 });
+
         return error.HookFailed;
     }
 }
@@ -156,28 +200,37 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 fn wait(pid: c_int, timeout: ?i64) !c_int {
     if (timeout) |seconds| {
         const fd = c.syscall(c.SYS_pidfd_open, @as(c_long, pid), @as(c_long, 0));
-        if (fd < 0) return error.HookWaitFailed;
+
+        if (fd < 0)
+            return error.HookWaitFailed;
+
         defer _ = c.close(@intCast(fd));
         sync.waitReadable(@intCast(fd), @intCast(seconds * 1000)) catch |err| switch (err) {
             error.Timeout => return error.HookTimeout,
             else => return err,
         };
     }
+
     return reap(pid);
 }
 
 fn reap(pid: c_int) !c_int {
     var status: c_int = 0;
+
     while (c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.HookWaitFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.HookWaitFailed;
     }
+
     return status;
 }
 
 test "createRuntime supplies OCI state, argv and environment to each hook" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var buffer: [4096]u8 = undefined;
     const bundle = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
     const input = state.OciState{ .ociVersion = "1.1.0", .id = "demo", .status = .creating, .pid = 123, .bundle = bundle };
@@ -190,11 +243,16 @@ test "createRuntime supplies OCI state, argv and environment to each hook" {
     var env = [_][]const u8{"CHECK=yes"};
     const hook = Hook{ .path = "/bin/sh", .args = &args, .env = &env, .timeout = 5 };
     var next = [_][]const u8{ "sh", "-c", "test -s first && cat > second" };
+
     try createRuntime(a, &.{ hook, .{ .path = "/bin/sh", .args = &next } }, input);
+
     for ([_][]const u8{ "first", "second" }) |name| {
         const data = try tmp.dir.readFileAlloc(std.testing.io, name, a, .unlimited);
+
         defer a.free(data);
+
         const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+
         defer parsed.deinit();
         try std.testing.expectEqualDeep(input, parsed.value);
     }
@@ -202,28 +260,38 @@ test "createRuntime supplies OCI state, argv and environment to each hook" {
 
 test "hook failure and timeout abort execution" {
     const a = std.testing.allocator;
+
     try std.testing.expectError(error.HookFailed, run(a, .{ .path = "/bin/false" }, "/", "{}", null));
     var args = [_][]const u8{ "sleep", "10" };
+
     try std.testing.expectError(error.HookTimeout, run(a, .{ .path = "/bin/sleep", .args = &args, .timeout = 1 }, "/", "{}", null));
 }
 
 test "createContainer waits for createRuntime and uses the runtime PID and pinned executable" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var buffer: [4096]u8 = undefined;
     const bundle = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
     var pair = try sync.ReadyPair.init();
+
     defer pair.deinit();
+
     var input = state.OciState{ .ociVersion = "1.1.0", .id = "demo", .status = .creating, .pid = 0, .bundle = bundle };
     var args = [_][]const u8{ "sh", "-c", "test -s runtime && cat > container" };
     var list = [_]Hook{.{ .path = "/bin/sh", .args = &args, .timeout = 5 }};
     const files = try openFiles(a, &list);
+
     defer closeFiles(a, files, files.len);
     list[0].path = "/unavailable-in-container";
     const stage = Container{ .list = &list, .files = files, .input = input, .ready = &pair };
     const pid = c.fork();
-    if (pid < 0) return error.ForkFailed;
+
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
         pair.childCloseParent();
         stage.invoke() catch c._exit(1);
@@ -234,16 +302,21 @@ test "createContainer waits for createRuntime and uses the runtime PID and pinne
         pair.deinit();
         _ = reap(pid) catch {};
     }
+
     try pair.waitForNamespaces(5000);
     input.pid = @intCast(pid);
     var runtime_args = [_][]const u8{ "sh", "-c", "cat > runtime" };
+
     try createRuntime(a, &.{.{ .path = "/bin/sh", .args = &runtime_args }}, input);
     try pair.finishHooks(pid);
     try pair.waitContainerHooks();
     try std.testing.expectEqual(0, try reap(pid));
     const data = try tmp.dir.readFileAlloc(std.testing.io, "container", a, .unlimited);
+
     defer a.free(data);
+
     const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+
     defer parsed.deinit();
     try std.testing.expectEqualDeep(input, parsed.value);
 }
@@ -253,6 +326,7 @@ test "createContainer stops at the first failing executable" {
     const input = state.OciState{ .ociVersion = "1.1.0", .id = "test", .status = .creating, .pid = 12, .bundle = "/" };
     const list = [_]Hook{ .{ .path = "/bin/false" }, .{ .path = "/bin/true" } };
     const files = try openFiles(a, &list);
+
     defer closeFiles(a, files, files.len);
     try std.testing.expectError(error.HookFailed, execute(a, &list, input, .createContainer, files));
 }
@@ -264,6 +338,7 @@ test "startContainer uses the container root and keeps the host bundle in state"
         \\[ "$PWD" = / ] && [ "$CHECK" = yes ] && grep -q /missing-host-bundle
     };
     var env = [_][]const u8{"CHECK=yes"};
+
     try startContainer(&.{.{ .path = "/bin/sh", .args = &args, .env = &env }}, input);
     try std.testing.expectError(error.HookFailed, startContainer(&.{.{ .path = "/bin/false" }}, input));
 }
@@ -271,18 +346,24 @@ test "startContainer uses the container root and keeps the host bundle in state"
 test "poststart continues after failure through OCI 1.2 and stops at failure from 1.3" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var buffer: [4096]u8 = undefined;
     const bundle = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
     var input = state.OciState{ .ociVersion = "1.2.1", .id = "demo", .status = .running, .pid = 123, .bundle = bundle };
     var args = [_][]const u8{ "sh", "-c", "cat >> received" };
     const list = [_]Hook{ .{ .path = "/bin/false" }, .{ .path = "/bin/sh", .args = &args } };
+
     try poststart(a, &list, input);
     input.ociVersion = "1.3.0";
     try std.testing.expectError(error.HookFailed, poststart(a, &list, input));
     const data = try tmp.dir.readFileAlloc(std.testing.io, "received", a, .unlimited);
+
     defer a.free(data);
+
     const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+
     defer parsed.deinit();
     input.ociVersion = "1.2.1";
     try std.testing.expectEqualDeep(input, parsed.value);
@@ -291,7 +372,9 @@ test "poststart continues after failure through OCI 1.2 and stops at failure fro
 test "prestart runs alone or before createRuntime and failure stops both lists" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var path: [4096]u8 = undefined;
     const bundle = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const input = state.OciState{ .ociVersion = "1.2.1", .id = "demo", .status = .creating, .pid = 123, .bundle = bundle };
@@ -299,6 +382,7 @@ test "prestart runs alone or before createRuntime and failure stops both lists" 
     var late = [_][]const u8{ "sh", "-c", "cat > createRuntime && printf R >> order" };
     const hook = Hook{ .path = "/bin/sh", .args = &early };
     var stages = RuntimeCreate{ .prestart = &.{hook} };
+
     try std.testing.expect(stages.enabled());
     try stages.invoke(a, input);
     stages.create_runtime = &.{.{ .path = "/bin/sh", .args = &late }};
@@ -306,14 +390,21 @@ test "prestart runs alone or before createRuntime and failure stops both lists" 
     stages.prestart = &.{ .{ .path = "/bin/false" }, hook };
     try std.testing.expectError(error.HookFailed, stages.invoke(a, input));
     const order = try tmp.dir.readFileAlloc(std.testing.io, "order", a, .unlimited);
+
     defer a.free(order);
     try std.testing.expectEqualStrings("PPR", order);
+
     for ([_][]const u8{ "prestart", "createRuntime" }, [_]state.Status{ .created, .creating }) |name, status| {
         const data = try tmp.dir.readFileAlloc(std.testing.io, name, a, .unlimited);
+
         defer a.free(data);
+
         const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+
         defer parsed.deinit();
+
         var expected = input;
+
         expected.status = status;
         try std.testing.expectEqualDeep(expected, parsed.value);
     }

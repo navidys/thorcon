@@ -9,7 +9,9 @@ pub fn generate(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_f
 }
 
 pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []const u8, spec_file: ?[]const u8, rootless: bool, subids: bool) !void {
-    if (subids and !rootless) return error.SubidsRequireRootless;
+    if (subids and !rootless)
+        return error.SubidsRequireRootless;
+
     if (bundle_dir.len == 0 or
         !std.fs.path.isAbsolute(bundle_dir))
     {
@@ -54,7 +56,10 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
     // mounts
     var dev_options = [_][]const u8{ "nosuid", "strictatime", "mode=755", "size=65536k" };
     var dev_pts_options = [_][]const u8{ "nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5" };
-    const pts_options: [][]const u8 = if (rootless) dev_pts_options[0 .. dev_pts_options.len - 1] else &dev_pts_options;
+    const pts_options: [][]const u8 = if (rootless)
+        dev_pts_options[0 .. dev_pts_options.len - 1]
+    else
+        &dev_pts_options;
 
     var dev_shm_options = [_][]const u8{ "nosuid", "noexec", "nodev", "mode=1777", "size=65536k" };
     var dev_mqueue_options = [_][]const u8{ "nosuid", "noexec", "nodev" };
@@ -73,6 +78,7 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
     // linux namespace
     var uid_map: [2]idmap.Entry = undefined;
     var gid_map: [2]idmap.Entry = undefined;
+
     uid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.geteuid(), .size = 1 };
     gid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.getegid(), .size = 1 };
 
@@ -82,6 +88,7 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
         try idmap.validate(&uid_map, uid_map[0].hostID);
         try idmap.validate(&gid_map, gid_map[0].hostID);
     }
+
     const count: usize = if (subids) 2 else 1;
     var namespace_options = [_]ocispec.runtime.LinuxNamespace{
         .{ .type = .Pid },
@@ -93,7 +100,10 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
         .{ .type = .User },
     };
 
-    const namespaces = if (rootless) &namespace_options else namespace_options[0 .. namespace_options.len - 1];
+    const namespaces = if (rootless)
+        &namespace_options
+    else
+        namespace_options[0 .. namespace_options.len - 1];
 
     // linux resources
     var resource_devices = [_]ocispec.runtime.LinuxDeviceCgroup{
@@ -142,7 +152,10 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
         .linux = .{
             .uidMappings = if (rootless) uid_map[0..count] else null,
             .gidMappings = if (rootless) gid_map[0..count] else null,
-            .resources = if (rootless) null else .{ .devices = &resource_devices },
+            .resources = if (rootless)
+                null
+            else
+                .{ .devices = &resource_devices },
             .namespaces = namespaces,
             .readonlyPaths = &readonly_paths,
             .maskedPaths = &masked_paths,
@@ -151,9 +164,11 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
 
     // write spec file
     const json = try spec.toStringPretty(allocator);
+
     defer allocator.free(json);
 
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+
     defer file.close(io);
 
     try file.writeStreamingAll(io, json);

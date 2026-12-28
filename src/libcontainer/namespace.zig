@@ -28,7 +28,8 @@ pub const TimeNamespace = struct {
             const value = entry.value_ptr.*;
             const nanos = value.nanosecs orelse 0;
 
-            if (nanos < 0 or nanos >= std.time.ns_per_s) return error.InvalidTimeOffset;
+            if (nanos < 0 or nanos >= std.time.ns_per_s)
+                return error.InvalidTimeOffset;
 
             const offset = Offset{ .secs = value.secs orelse 0, .nanosecs = @intCast(nanos) };
 
@@ -38,19 +39,22 @@ pub const TimeNamespace = struct {
                 result.boottime = offset;
             } else return error.UnsupportedTimeClock;
         }
+
         return result;
     }
 
     // unshare changes time_for_children only. Offsets become immutable
     // when the first child enters the namespace.
     fn prepare(self: TimeNamespace) !void {
-        if (c.unshare(c.CLONE_NEWTIME) != 0) return error.TimeNamespaceFailed;
+        if (c.unshare(c.CLONE_NEWTIME) != 0)
+            return error.TimeNamespaceFailed;
 
         var buf: [80]u8 = undefined;
 
         inline for (.{ "monotonic", "boottime" }) |clock| {
             if (@field(self, clock)) |offset| {
                 const line = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ clock, offset.secs, offset.nanosecs });
+
                 try writeProcFile("/proc/self/timens_offsets", line);
             }
         }
@@ -77,17 +81,20 @@ fn flag(kind: Kind) c_int {
 
 pub fn validatePath(path: []const u8) !void {
     if (path.len == 0 or path[0] != '/' or path.len >= 4096 or
-        std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNamespacePath;
+        std.mem.indexOfScalar(u8, path, 0) != null)
+        return error.InvalidNamespacePath;
 }
 
 // Open all targets in the original mount namespace. A named namespace
 // bind mount and a /proc/PID/ns link both resolve to an nsfs descriptor.
 fn openTargets(paths: Paths) !Handles {
     var handles = Handles.initFill(-1);
+
     errdefer closeTargets(handles);
 
     for (order) |kind| {
         const path = paths.get(kind) orelse continue;
+
         try validatePath(path);
         var buf: [4096]u8 = undefined;
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
@@ -95,6 +102,7 @@ fn openTargets(paths: Paths) !Handles {
 
         if (fd < 0) {
             std.log.err("open {s} namespace {s}: errno={d}", .{ @tagName(kind), path, std.c._errno().* });
+
             return error.OpenNamespaceFailed;
         }
         handles.set(kind, fd);
@@ -104,6 +112,7 @@ fn openTargets(paths: Paths) !Handles {
         if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x6e736673 or c.ioctl(fd, c.NS_GET_NSTYPE) != flag(kind))
             return error.WrongNamespaceType;
     }
+
     return handles;
 }
 
@@ -120,8 +129,10 @@ fn joinTargets(handles: Handles, mount_only: bool) !void {
         const fd = handles.get(kind);
 
         if (fd < 0 or (kind == .Mount) != mount_only) continue;
+
         if (c.setns(fd, flag(kind)) != 0) {
             std.log.err("setns({s}): errno={d}", .{ @tagName(kind), std.c._errno().* });
+
             return error.JoinNamespaceFailed;
         }
     }
@@ -130,16 +141,23 @@ fn joinTargets(handles: Handles, mount_only: bool) !void {
 fn groupsLocked() !bool {
     const fd = c.open("/proc/self/setgroups", c.O_RDONLY | c.O_CLOEXEC);
 
-    if (fd < 0) return error.ReadSetgroupsFailed;
+    if (fd < 0)
+        return error.ReadSetgroupsFailed;
+
     defer _ = c.close(fd);
+
     var buf: [16]u8 = undefined;
     const n = c.read(fd, &buf, buf.len);
 
-    if (n <= 0) return error.ReadSetgroupsFailed;
+    if (n <= 0)
+        return error.ReadSetgroupsFailed;
+
     const mode = std.mem.trim(u8, buf[0..@intCast(n)], "\n");
 
     if (std.mem.eql(u8, mode, "deny")) return true;
+
     if (std.mem.eql(u8, mode, "allow")) return false;
+
     return error.ReadSetgroupsFailed;
 }
 
@@ -234,6 +252,7 @@ pub fn createPaused(
 
     if (pid != 0) {
         _ = c.close(ready_read_fd);
+
         return .{ .parent = pid };
     }
 
@@ -268,7 +287,8 @@ fn validateConfig(config: NamespaceConfig) NamespaceError!void {
             else => namespaceFlags(config) & @as(usize, @intCast(flag(kind))) != 0,
         };
 
-        if (create) return error.ConflictingNamespace;
+        if (create)
+            return error.ConflictingNamespace;
     }
 
     if (!config.new_uts) {
@@ -279,6 +299,7 @@ fn validateConfig(config: NamespaceConfig) NamespaceError!void {
         {
             return error.InvalidUTSConfiguration;
         }
+
         return;
     }
 
@@ -322,23 +343,28 @@ fn namespaceFlags(config: NamespaceConfig) usize {
 fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
     const fd = c.open(path, c.O_WRONLY | c.O_CLOEXEC);
 
-    if (fd < 0) return error.OpenProcFileFailed;
+    if (fd < 0)
+        return error.OpenProcFileFailed;
+
     defer _ = c.close(fd);
 
-    if (c.write(fd, value.ptr, value.len) != value.len) return error.WriteProcFileFailed;
+    if (c.write(fd, value.ptr, value.len) != value.len)
+        return error.WriteProcFileFailed;
 }
 
 fn signalMapping(fd: c_int) !void {
     const token: u8 = 1;
 
-    if (c.send(fd, &token, 1, c.MSG_NOSIGNAL) != 1) return error.MappingSyncFailed;
+    if (c.send(fd, &token, 1, c.MSG_NOSIGNAL) != 1)
+        return error.MappingSyncFailed;
 }
 
 fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
     const uid = c.geteuid();
     const gid = c.getegid();
 
-    if (c.unshare(c.CLONE_NEWUSER) != 0) return error.UserNamespaceFailed;
+    if (c.unshare(c.CLONE_NEWUSER) != 0)
+        return error.UserNamespaceFailed;
 
     var buf: [64]u8 = undefined;
 
@@ -383,18 +409,25 @@ fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fall
 
 fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
     defer _ = c.close(fd);
+
     var token: u8 = 0;
 
-    if (c.read(fd, &token, 1) != 1 or token != 1) return error.MappingSyncFailed;
+    if (c.read(fd, &token, 1) != 1 or token != 1)
+        return error.MappingSyncFailed;
 
     if (c.geteuid() == 0) {
         try writeIdMap(pid, "uid_map", config.uid_map, c.geteuid());
         try writeIdMap(pid, "gid_map", config.gid_map, c.getegid());
+
         return signalMapping(fd);
     }
 
-    if (config.uid_map.len > 1) try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
-    if (config.gid_map.len > 1) try idmap.install("/usr/bin/newgidmap", pid, config.gid_map);
+    if (config.uid_map.len > 1)
+        try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
+
+    if (config.gid_map.len > 1)
+        try idmap.install("/usr/bin/newgidmap", pid, config.gid_map);
+
     try signalMapping(fd);
 }
 
@@ -406,8 +439,11 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
     const size = @sizeOf(c.pid_t);
     const mapping = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED | c.MAP_ANONYMOUS, -1, 0);
 
-    if (mapping == c.MAP_FAILED) return error.IntermediateSetupFailed;
+    if (mapping == c.MAP_FAILED)
+        return error.IntermediateSetupFailed;
+
     defer _ = c.munmap(mapping, size);
+
     const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
 
     var channel = [2]c_int{ -1, -1 };
@@ -423,6 +459,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
         for (channel) |fd| if (fd >= 0) {
             _ = c.close(fd);
         };
+
         return error.IntermediateSetupFailed;
     }
 
@@ -439,6 +476,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
             init_pid.* = -3;
             c._exit(setup_failure_exit);
         };
+
         if (config.join.get(.User) != null) {
             locked.* = groupsLocked() catch {
                 init_pid.* = -3;
@@ -467,6 +505,7 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
         const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
 
         if (pid != 0) c._exit(0);
+
         return 0;
     }
 
@@ -480,14 +519,24 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
 
     while (c.waitpid(intermediate, null, 0) < 0) {
         if (std.c._errno().* == c.EINTR) continue;
+
         if (init_pid.* > 0) return init_pid.*;
+
         return error.IntermediateWaitFailed;
     }
 
-    if (init_pid.* == -3) return error.NamespaceJoinFailed;
-    if (init_pid.* == -2) return error.TimeNamespaceSetupFailed;
-    if (init_pid.* == -1) return error.IntermediateSetupFailed;
-    if (init_pid.* <= 0) return error.CloneFailed;
+    if (init_pid.* == -3)
+        return error.NamespaceJoinFailed;
+
+    if (init_pid.* == -2)
+        return error.TimeNamespaceSetupFailed;
+
+    if (init_pid.* == -1)
+        return error.IntermediateSetupFailed;
+
+    if (init_pid.* <= 0)
+        return error.CloneFailed;
+
     return init_pid.*;
 }
 
@@ -529,6 +578,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError
 
     if (err != 0) {
         std.log.err("namespace clone failed: errno={d}", .{err});
+
         return error.CloneFailed;
     }
 
@@ -540,12 +590,14 @@ fn syscallErrno(result: usize) c_int {
 
     if (signed < 0 and signed >= -4095)
         return @intCast(-signed);
+
     return 0;
 }
 
 /// Parent must write exactly one release byte with value 1.
 fn waitForParent(fd: c_int) NamespaceError!void {
     defer _ = c.close(fd);
+
     var token: u8 = 0;
 
     while (true) {
@@ -554,6 +606,7 @@ fn waitForParent(fd: c_int) NamespaceError!void {
         if (result == 1) {
             if (token != release_token)
                 return error.ChildReleaseFailed;
+
             return;
         }
 
@@ -562,6 +615,7 @@ fn waitForParent(fd: c_int) NamespaceError!void {
 
             if (err == c.EINTR)
                 continue;
+
             std.log.err("namespace release read failed: errno={d}", .{err});
         }
 
@@ -574,6 +628,7 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
     if (c.sethostname(config.hostname.ptr, config.hostname.len) != 0) {
         const err = std.c._errno().*;
         std.log.err("sethostname failed: errno={d}", .{err});
+
         return error.HostnameFailed;
     }
 
@@ -583,6 +638,7 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
         if (c.setdomainname(domainname.ptr, domainname.len) != 0) {
             const err = std.c._errno().*;
             std.log.err("setdomainname failed: errno={d}", .{err});
+
             return error.DomainnameFailed;
         }
 
@@ -592,19 +648,26 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
 
 fn setupLoopback() NamespaceError!void {
     const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+
     if (fd < 0) return loopbackFailure("socket");
     defer _ = c.close(fd);
 
     var req = std.mem.zeroes(linux.ifreq);
     @memcpy(req.ifrn.name[0..2], "lo");
-    if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0) return loopbackFailure("SIOCGIFFLAGS");
+
+    if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0)
+        return loopbackFailure("SIOCGIFFLAGS");
+
     if (req.ifru.flags.UP) return;
     req.ifru.flags.UP = true;
-    if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0) return loopbackFailure("SIOCSIFFLAGS");
+
+    if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0)
+        return loopbackFailure("SIOCSIFFLAGS");
 }
 
 fn loopbackFailure(operation: []const u8) NamespaceError {
     std.log.err("loopback {s} failed: errno={d}", .{ operation, std.c._errno().* });
+
     return error.LoopbackSetupFailed;
 }
 
@@ -615,6 +678,7 @@ fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
     if (c.unshare(c.CLONE_NEWCGROUP) != 0) {
         const err = std.c._errno().*;
         std.log.err("unshare(CLONE_NEWCGROUP) failed: errno={d}", .{err});
+
         return error.CgroupNamespaceFailed;
     }
 
@@ -669,6 +733,7 @@ test "raw syscall errno decoding" {
 
 test "intermediate leaves paused init directly waitable by runtime" {
     var release: [2]c_int = undefined;
+
     try std.testing.expectEqual(0, c.pipe(&release));
     const runtime_pid = c.getpid();
     const result = try createPaused(.{
@@ -681,7 +746,9 @@ test "intermediate leaves paused init directly waitable by runtime" {
         .child => c._exit(if (c.getppid() == runtime_pid) 42 else 1),
         .parent => |pid| {
             defer _ = c.close(release[1]);
+
             var status: c_int = undefined;
+
             try std.testing.expectEqual(0, c.waitpid(pid, &status, c.WNOHANG));
             try std.testing.expectEqual(1, c.write(release[1], &release_token, 1));
             try std.testing.expectEqual(pid, c.waitpid(pid, &status, 0));
@@ -698,6 +765,7 @@ test "namespace targets must be absolute, typed namespace handles" {
     var paths = Paths.initFill(null);
     paths.set(.Network, "/proc/self/ns/net");
     const handles = try openTargets(paths);
+
     defer closeTargets(handles);
     try std.testing.expect(handles.get(.Network) >= 0);
     paths.set(.Network, "/proc/self/ns/ipc");
@@ -708,35 +776,53 @@ test "namespace targets must be absolute, typed namespace handles" {
 
 test "loopback comes up in an isolated network namespace" {
     const pid = c.fork();
-    if (pid < 0) return error.ForkFailed;
+
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
         if (c.unshare(c.CLONE_NEWUSER | c.CLONE_NEWNET) != 0) {
             const err = std.c._errno().*;
-            if (err == c.EPERM or err == c.EINVAL or err == c.ENOSYS) c._exit(77);
+
+            if (err == c.EPERM or err == c.EINVAL or err == c.ENOSYS)
+                c._exit(77);
+
             c._exit(1);
         }
+
         const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+
         if (fd < 0) c._exit(4);
         var req = std.mem.zeroes(linux.ifreq);
         @memcpy(req.ifrn.name[0..2], "lo");
         // Some runners permit unshare but deny network administration.
         // Probe permission with unchanged flags before testing activation.
         if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0) c._exit(6);
+
         if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0) {
             const err = std.c._errno().*;
+
             if (err == c.EPERM or err == c.EACCES) c._exit(77);
             c._exit(7);
         }
         setupLoopback() catch c._exit(2);
         setupLoopback() catch c._exit(3);
+
         if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0 or !req.ifru.flags.UP or !req.ifru.flags.LOOPBACK)
             c._exit(5);
+
         c._exit(0);
     }
+
     var status: c_int = undefined;
+
     while (c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.WaitFailed;
     }
-    if (status == 77 << 8) return error.SkipZigTest;
+
+    if (status == 77 << 8)
+        return error.SkipZigTest;
+
     try std.testing.expectEqual(0, status);
 }

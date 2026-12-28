@@ -2,15 +2,19 @@ const std = @import("std");
 
 // Map the OCI shares range onto cgroup v2's 1..10000 weight range.
 pub fn cpuWeight(shares: u64) !u64 {
-    if (shares < 2 or shares > 262144) return error.InvalidCpuShares;
+    if (shares < 2 or shares > 262144)
+        return error.InvalidCpuShares;
+
     return 1 + (shares - 2) * 9999 / 262142;
 }
 
 fn index(value: []const u8) !u32 {
-    if (value.len == 0) return error.InvalidCpuSet;
+    if (value.len == 0)
+        return error.InvalidCpuSet;
 
     for (value) |ch| {
-        if (!std.ascii.isDigit(ch)) return error.InvalidCpuSet;
+        if (!std.ascii.isDigit(ch))
+            return error.InvalidCpuSet;
     }
 
     return std.fmt.parseUnsigned(u32, value, 10) catch error.InvalidCpuSet;
@@ -23,7 +27,9 @@ pub fn range(value: []const u8) !Range {
     const first = try index(parts.next().?);
     const last = if (parts.next()) |end| try index(end) else first;
 
-    if (last < first or parts.next() != null) return error.InvalidCpuSet;
+    if (last < first or parts.next() != null)
+        return error.InvalidCpuSet;
+
     return .{ .first = first, .last = last };
 }
 
@@ -72,15 +78,19 @@ test "CPU shares and cpuset ranges" {
 const oci = @import("ocispec").runtime;
 
 fn bytes(value: i64) !u64 {
-    if (value < 0) return error.InvalidResourceLimit;
+    if (value < 0)
+        return error.InvalidResourceLimit;
+
     return @intCast(value);
 }
 
 fn parseBytes(value: []const u8) !u64 {
-    if (value.len == 0) return error.InvalidResourceLimit;
+    if (value.len == 0)
+        return error.InvalidResourceLimit;
 
     for (value) |ch| {
-        if (!std.ascii.isDigit(ch)) return error.InvalidResourceLimit;
+        if (!std.ascii.isDigit(ch))
+            return error.InvalidResourceLimit;
     }
 
     return std.fmt.parseUnsigned(u64, value, 10) catch error.InvalidResourceLimit;
@@ -101,7 +111,8 @@ pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
         if (limit != -1) limits.memory_max = try bytes(limit);
     }
 
-    if (memory.reservation) |reservation| limits.memory_low = try bytes(reservation);
+    if (memory.reservation) |reservation|
+        limits.memory_low = try bytes(reservation);
 
     if (resources.unified) |unified| {
         var it = unified.map.iterator();
@@ -120,24 +131,33 @@ pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
             } else if (std.mem.eql(u8, key, "memory.swap.high")) {
                 limits.memory_swap_high_unlimited = unlimited;
 
-                if (!unlimited) limits.memory_swap_high = try parseBytes(value);
+                if (!unlimited)
+                    limits.memory_swap_high = try parseBytes(value);
             } else if (std.mem.eql(u8, key, "memory.oom.group")) {
                 if (!std.mem.eql(u8, value, "0") and !std.mem.eql(u8, value, "1"))
                     return error.InvalidOomGroup;
+
                 limits.memory_oom_group = value[0] == '1';
             } else if (std.mem.eql(u8, key, "memory.low")) {
-                if (memory.reservation != null) return error.ConflictingMemoryLimit;
+                if (memory.reservation != null)
+                    return error.ConflictingMemoryLimit;
+
                 limits.memory_low = try parseBytes(value);
             } else if (std.mem.eql(u8, key, "memory.max")) {
-                if (memory.limit != null) return error.ConflictingMemoryLimit;
+                if (memory.limit != null)
+                    return error.ConflictingMemoryLimit;
+
                 limits.memory_max_unlimited = unlimited;
 
                 if (!unlimited) limits.memory_max = try parseBytes(value);
             } else if (std.mem.eql(u8, key, "memory.swap.max")) {
-                if (memory.swap != null) return error.ConflictingMemoryLimit;
+                if (memory.swap != null)
+                    return error.ConflictingMemoryLimit;
+
                 limits.memory_swap_unlimited = unlimited;
 
-                if (!unlimited) limits.memory_swap_max = try parseBytes(value);
+                if (!unlimited)
+                    limits.memory_swap_max = try parseBytes(value);
             } else _ = try controller(key);
         }
     }
@@ -149,19 +169,24 @@ pub fn applyMemory(limits: anytype, resources: oci.LinuxResources) !void {
             const budget = try bytes(total);
             const ram = limits.memory_max orelse return error.SwapRequiresMemoryLimit;
 
-            if (budget < ram) return error.InvalidMemorySwap;
+            if (budget < ram)
+                return error.InvalidMemorySwap;
+
             limits.memory_swap_max = budget - ram;
         }
     }
 
     if (limits.memory_max) |limit| {
-        if ((limits.memory_low orelse 0) > limit) return error.InvalidMemoryReservation;
+        if ((limits.memory_low orelse 0) > limit)
+            return error.InvalidMemoryReservation;
     }
 }
 
 // Map OCI blkio weights (10..1000) to the cgroup v2 io.weight scale.
 pub fn ioWeight(weight: u16) !u64 {
-    if (weight < 10 or weight > 1000) return error.InvalidIoWeight;
+    if (weight < 10 or weight > 1000)
+        return error.InvalidIoWeight;
+
     return 1 + @as(u64, weight - 10) * 9999 / 990;
 }
 
@@ -197,23 +222,29 @@ pub fn validateRdma(name: []const u8, limit: oci.LinuxRdma) !void {
         return error.InvalidRdmaLimit;
 
     for (name) |ch| {
-        if (ch <= ' ' or ch >= 127 or ch == '=' or ch == '/') return error.InvalidRdmaDevice;
+        if (ch <= ' ' or ch >= 127 or ch == '=' or ch == '/')
+            return error.InvalidRdmaDevice;
     }
 }
 
 // The slices and map borrow the parsed spec for the lifetime of launch.
 pub fn applyDevices(limits: anytype, resources: oci.LinuxResources) !void {
     if (resources.blockIO) |io| {
-        if (io.leafWeight != null) return error.UnsupportedLeafWeight;
+        if (io.leafWeight != null)
+            return error.UnsupportedLeafWeight;
+
         var requested = io.weight != null;
 
-        if (io.weight) |weight| _ = try ioWeight(weight);
+        if (io.weight) |weight|
+            _ = try ioWeight(weight);
 
         if (io.weightDevice) |devices| {
             try validateDevices(devices);
 
             for (devices) |device| {
-                if (device.leafWeight != null) return error.UnsupportedLeafWeight;
+                if (device.leafWeight != null)
+                    return error.UnsupportedLeafWeight;
+
                 _ = try ioWeight(device.weight orelse return error.InvalidIoWeight);
                 requested = true;
             }
@@ -224,7 +255,9 @@ pub fn applyDevices(limits: anytype, resources: oci.LinuxResources) !void {
                 try validateDevices(devices);
 
                 for (devices) |device| {
-                    if (device.rate == 0) return error.InvalidIoRate;
+                    if (device.rate == 0)
+                        return error.InvalidIoRate;
+
                     requested = true;
                 }
             }
@@ -238,7 +271,8 @@ pub fn applyDevices(limits: anytype, resources: oci.LinuxResources) !void {
             try validatePageSize(page.pageSize);
 
             for (pages[0..i]) |prev| {
-                if (std.mem.eql(u8, prev.pageSize, page.pageSize)) return error.DuplicateHugepageSize;
+                if (std.mem.eql(u8, prev.pageSize, page.pageSize))
+                    return error.DuplicateHugepageSize;
             }
         }
         limits.hugepages = pages;
@@ -259,6 +293,7 @@ pub fn typedMemory(key: []const u8) bool {
     for ([_][]const u8{ "memory.min", "memory.low", "memory.high", "memory.max", "memory.swap.high", "memory.swap.max", "memory.oom.group" }) |name| {
         if (std.mem.eql(u8, key, name)) return true;
     }
+
     return false;
 }
 
@@ -278,15 +313,21 @@ pub fn controller(key: []const u8) ![]const u8 {
     const name = key[0..dot];
 
     if (std.mem.eql(u8, name, "cgroup") and !std.mem.eql(u8, key, "cgroup.max.depth") and
-        !std.mem.eql(u8, key, "cgroup.max.descendants")) return error.UnsupportedUnifiedControl;
+        !std.mem.eql(u8, key, "cgroup.max.descendants"))
+        return error.UnsupportedUnifiedControl;
     return name;
 }
 
 pub fn applyUnified(limits: anytype, resources: oci.LinuxResources) !void {
     const rules = resources.devices orelse &.{};
     const devices = @import("devices.zig");
+
     try devices.validate(rules);
-    limits.device_rules = if (devices.requiresFilter(rules)) rules else &.{};
+    limits.device_rules = if (devices.requiresFilter(rules))
+        rules
+    else
+        &.{};
+
     const unified = resources.unified orelse return;
     var it = unified.map.iterator();
 
@@ -314,26 +355,32 @@ pub fn applyUnified(limits: anytype, resources: oci.LinuxResources) !void {
 
         if (limits.block_io) |io| {
             if ((eq(u8, key, "io.weight") or eq(u8, key, "io.bfq.weight")) and
-                (io.weight != null or io.weightDevice != null)) return error.ConflictingUnifiedControl;
+                (io.weight != null or io.weightDevice != null))
+                return error.ConflictingUnifiedControl;
 
             if (eq(u8, key, "io.max")) {
                 inline for (throttles) |field| {
-                    if (@field(io, field[0]) != null) return error.ConflictingUnifiedControl;
+                    if (@field(io, field[0]) != null)
+                        return error.ConflictingUnifiedControl;
                 }
             }
         }
 
         if (eq(u8, name, "hugetlb")) {
             var parts = std.mem.splitScalar(u8, key, '.');
+
             _ = parts.next();
             const size = parts.next().?;
 
             for (limits.hugepages) |page| {
-                if (eq(u8, size, page.pageSize)) return error.ConflictingUnifiedControl;
+                if (eq(u8, size, page.pageSize))
+                    return error.ConflictingUnifiedControl;
             }
         }
 
-        if (eq(u8, key, "cpuset.cpus") or eq(u8, key, "cpuset.mems")) try validateSet(value);
+        if (eq(u8, key, "cpuset.cpus") or eq(u8, key, "cpuset.mems"))
+            try validateSet(value);
+
         limits.unified = unified;
     }
 }

@@ -54,8 +54,11 @@ pub fn prepare(config: InitConfig) !void {
 
         var fs: c.struct_statfs = undefined;
 
-        if (c.chdir("/") != 0 or c.statfs("/", &fs) != 0) return error.JoinedRootFailed;
-        if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0) return error.JoinedRootWritable;
+        if (c.chdir("/") != 0 or c.statfs("/", &fs) != 0)
+            return error.JoinedRootFailed;
+
+        if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0)
+            return error.JoinedRootWritable;
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
             .readonly = config.readonly,
@@ -90,9 +93,11 @@ pub fn prepare(config: InitConfig) !void {
         if (config.seccomp) |filter| {
             if (process.protectDescriptors(if (config.process) |proc| proc.preserve_fds else 0) != 0)
                 return error.FileDescriptorSetupFailed;
+
             try filter.install();
         }
     }
+
     try config.capabilities.prepare(config.credentials.uid);
     try credentials.applyMapped(config.credentials, config.groups_locked);
     try config.capabilities.apply(config.credentials.uid);
@@ -116,6 +121,7 @@ pub fn run(config: InitConfig) noreturn {
 
 test "console ownership uses the process UID and primary GID" {
     const owner = consoleOwner(.{ .uid = 1001, .gid = 2002, .additional_gids = &.{3003} });
+
     try std.testing.expectEqual(1001, owner.uid);
     try std.testing.expectEqual(2002, owner.gid);
 }

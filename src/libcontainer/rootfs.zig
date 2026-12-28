@@ -61,12 +61,17 @@ fn validString(s: []const u8) bool {
 }
 
 pub fn validateTarget(path: []const u8) !void {
-    if (!validString(path) or path[0] != '/' or path.len >= 4096) return error.InvalidMountPoint;
-    if (eq(path, "/.oldroot") or std.mem.startsWith(u8, path, "/.oldroot/")) return error.InvalidMountPoint;
+    if (!validString(path) or path[0] != '/' or path.len >= 4096)
+        return error.InvalidMountPoint;
+
+    if (eq(path, "/.oldroot") or std.mem.startsWith(u8, path, "/.oldroot/"))
+        return error.InvalidMountPoint;
+
     var parts = std.mem.splitScalar(u8, path[1..], '/');
 
     while (parts.next()) |part| {
-        if (part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidMountPoint;
+        if (part.len == 0 or eq(part, ".") or eq(part, ".."))
+            return error.InvalidMountPoint;
     }
 }
 
@@ -169,7 +174,9 @@ fn parseFlag(m: *MountConfig, name: []const u8, recursive: bool) bool {
         if (recursive and flag.mask & bind_mask == 0) continue;
         const set = eq(name, flag.set);
 
-        if (!set and (flag.clear.len == 0 or !eq(name, flag.clear))) continue;
+        if (!set and (flag.clear.len == 0 or !eq(name, flag.clear)))
+            continue;
+
         changeFlag(m, flag.mask, if (set) flag.mask else 0, recursive);
 
         return true;
@@ -183,6 +190,7 @@ fn parseFlag(m: *MountConfig, name: []const u8, recursive: bool) bool {
         c.MS_RELATIME
     else
         return false;
+
     changeFlag(m, atime_mask, value, recursive);
 
     return true;
@@ -193,20 +201,27 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     const kind = m.type orelse "bind";
     const source = m.source orelse kind;
 
-    if (!validString(source) or !validString(kind)) return error.InvalidMount;
+    if (!validString(source) or !validString(kind))
+        return error.InvalidMount;
+
     var result = MountConfig{ .target = (try a.dupeSentinel(u8, m.destination, 0)).ptr };
     var bind = eq(kind, "bind");
 
     for (m.options orelse &.{}) |opt| {
         if (eq(opt, "bind") or eq(opt, "rbind")) bind = true;
     }
+
     var private_pts = false;
     var data: std.ArrayList(u8) = .empty;
     options: for (m.options orelse &.{}) |opt| {
-        if (!validString(opt) or std.mem.indexOfScalar(u8, opt, ',') != null) return error.InvalidMountOption;
+        if (!validString(opt) or std.mem.indexOfScalar(u8, opt, ',') != null)
+            return error.InvalidMountOption;
+
         if (eq(opt, "defaults")) continue;
+
         if (eq(opt, "bind") or eq(opt, "rbind")) {
             result.recursive = eq(opt, "rbind");
+
             continue;
         }
 
@@ -216,48 +231,68 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
         inline for (propagation_names, .{ c.MS_PRIVATE, c.MS_SHARED, c.MS_SLAVE, c.MS_UNBINDABLE }) |name, flag| {
             if (eq(mode, name)) {
                 result.propagation = flag;
+
                 if (recursive) result.propagation |= c.MS_REC;
                 continue :options;
             }
         }
 
         // A bind reuses its source filesystem, so tmpfs creation options have no effect.
-        if (bind and (std.mem.startsWith(u8, opt, "mode=") or std.mem.startsWith(u8, opt, "size="))) continue;
+        if (bind and (std.mem.startsWith(u8, opt, "mode=") or std.mem.startsWith(u8, opt, "size=")))
+            continue;
 
-        if (parseFlag(&result, opt, false) or (recursive and parseFlag(&result, mode, true))) continue;
+        if (parseFlag(&result, opt, false) or (recursive and parseFlag(&result, mode, true)))
+            continue;
 
         if (eq(opt, "tmpcopyup")) {
-            if (bind or !eq(kind, "tmpfs")) return error.InvalidMountOption;
+            if (bind or !eq(kind, "tmpfs"))
+                return error.InvalidMountOption;
+
             result.copy_up = true;
+
             continue;
         }
 
         if (eq(opt, "newinstance")) private_pts = true;
-        if (data.items.len != 0) try data.append(a, ',');
+
+        if (data.items.len != 0)
+            try data.append(a, ',');
+
         try data.appendSlice(a, opt);
     }
 
     if (bind) {
         if (m.source == null or data.items.len != 0 or result.flags & ~(bind_mask | c.MS_REMOUNT | c.MS_SILENT) != 0)
             return error.UnsupportedBindMount;
-        result.source = if (source[0] == '/') (try a.dupeSentinel(u8, source, 0)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
+
+        result.source = if (source[0] == '/')
+            (try a.dupeSentinel(u8, source, 0)).ptr
+        else
+            (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
         const fs = if (eq(kind, "cgroup")) "cgroup2" else kind;
 
         if (!eq(fs, "tmpfs") and !eq(fs, "proc") and !eq(fs, "sysfs") and !eq(fs, "devpts") and !eq(fs, "mqueue") and !eq(fs, "cgroup2"))
             return error.UnsupportedFilesystem;
 
-        if (eq(fs, "devpts") and !private_pts) return error.PrivateDevptsRequired;
+        if (eq(fs, "devpts") and !private_pts)
+            return error.PrivateDevptsRequired;
+
         if (eq(fs, "proc")) result.flags |= restricted;
-        if (eq(fs, "sysfs") or eq(fs, "cgroup2")) result.flags |= restricted | c.MS_RDONLY;
+
+        if (eq(fs, "sysfs") or eq(fs, "cgroup2"))
+            result.flags |= restricted | c.MS_RDONLY;
+
         result.source = (try a.dupeSentinel(u8, source, 0)).ptr;
         result.filesystem = (try a.dupeSentinel(u8, fs, 0)).ptr;
 
-        if (data.items.len != 0) result.data = (try a.dupeSentinel(u8, data.items, 0)).ptr;
+        if (data.items.len != 0)
+            result.data = (try a.dupeSentinel(u8, data.items, 0)).ptr;
     }
 
     if (eq(m.destination, "/dev") and (bind or !eq(kind, "tmpfs") or result.flags & (c.MS_NODEV | c.MS_RDONLY) != 0))
         return error.PrivateDevRequired;
+
     return result;
 }
 
@@ -270,23 +305,32 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
 
     for (entries, 0..) |entry, i| {
         const dest = entry.destination;
+
         result[i] = try parseMount(a, bundle, entry);
 
         for (result[0..i]) |prev| {
             const parent = std.mem.span(prev.target);
 
-            if (eq(dest, parent)) return error.DuplicateMount;
+            if (eq(dest, parent))
+                return error.DuplicateMount;
+
             // Never create mount points inside a host bind.
             if (prev.filesystem == null and std.mem.startsWith(u8, dest, parent) and dest.len > parent.len and dest[parent.len] == '/')
                 return error.NestedBindTarget;
         }
 
         if (eq(dest, "/dev")) dev = true;
-        if (eq(dest, "/dev/pts")) pts = dev and result[i].filesystem != null and eq(std.mem.span(result[i].filesystem.?), "devpts");
-        if (console and eq(dest, "/dev/console")) return error.InvalidMountPoint;
+
+        if (eq(dest, "/dev/pts"))
+            pts = dev and result[i].filesystem != null and eq(std.mem.span(result[i].filesystem.?), "devpts");
+
+        if (console and eq(dest, "/dev/console"))
+            return error.InvalidMountPoint;
     }
 
-    if (console and !pts) return error.PrivateDevptsRequired;
+    if (console and !pts)
+        return error.PrivateDevptsRequired;
+
     return result;
 }
 
@@ -300,6 +344,7 @@ pub fn cloneBind(m: *MountConfig) !void {
 
     if (fd < 0) {
         logErrno("open_tree", m.source.?);
+
         return error.BindSourceFailed;
     }
     m.tree = @intCast(fd);
@@ -308,6 +353,7 @@ pub fn cloneBind(m: *MountConfig) !void {
     // only affect the root of this detached tree.
     try bindAttributes(m.tree, m.subtree, m.subtree_changed, c.AT_RECURSIVE);
     const local = (m.changed | m.flags) & (~m.subtree_changed | (m.flags ^ m.subtree));
+
     try bindAttributes(m.tree, m.flags, local, 0);
 }
 
@@ -315,27 +361,35 @@ fn bindAttributes(fd: c_int, value: c_ulong, changed: c_ulong, scope: c_uint) !v
     if (changed & bind_mask == 0) return;
     var attr = std.mem.zeroes(c.struct_mount_attr);
     const low = restricted | c.MS_RDONLY;
+
     attr.attr_set = value & changed & low;
     attr.attr_clr = ~value & changed & low;
 
     if (changed & atime_mask != 0) {
         attr.attr_clr |= c.MOUNT_ATTR__ATIME;
 
-        if (value & c.MS_STRICTATIME != 0) attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
+        if (value & c.MS_STRICTATIME != 0)
+            attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
 
-        if (value & c.MS_NOATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NOATIME;
+        if (value & c.MS_NOATIME != 0)
+            attr.attr_set |= c.MOUNT_ATTR_NOATIME;
     }
 
     inline for (.{ c.MS_NODIRATIME, c.MS_NOSYMFOLLOW }, .{ c.MOUNT_ATTR_NODIRATIME, c.MOUNT_ATTR_NOSYMFOLLOW }) |ms, bit| {
         if (changed & ms != 0) {
-            if (value & ms != 0) attr.attr_set |= bit else attr.attr_clr |= bit;
+            if (value & ms != 0)
+                attr.attr_set |= bit
+            else
+                attr.attr_clr |= bit;
         }
     }
+
     try applyAttributes(fd, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, attr);
 }
 
 fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
     var attr = std.mem.zeroes(c.struct_mount_attr);
+
     attr.attr_set = mask;
     try applyAttributes(fd, path, opts, attr);
 }
@@ -343,6 +397,7 @@ fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void 
 fn applyAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, attr: c.struct_mount_attr) !void {
     if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
         logErrno("mount_setattr", path);
+
         return error.MountFailed;
     }
 }
@@ -353,7 +408,9 @@ fn applyMount(m: MountConfig) !void {
     if (m.tree >= 0) {
         var stat: c.struct_stat = undefined;
 
-        if (c.fstat(m.tree, &stat) != 0) return error.BindSourceFailed;
+        if (c.fstat(m.tree, &stat) != 0)
+            return error.BindSourceFailed;
+
         file = stat.st_mode & c.S_IFMT != c.S_IFDIR;
     }
     // Reject symlinks in every component, including the final target.
@@ -385,18 +442,24 @@ fn applyMount(m: MountConfig) !void {
         try attachBind(m);
     } else {
         const copy = @import("tmpcopyup.zig");
-        const source = if (m.copy_up) try copy.openDirectory(m.target) else -1;
+        const source = if (m.copy_up)
+            try copy.openDirectory(m.target)
+        else
+            -1;
+
         defer if (source >= 0) {
             _ = c.close(source);
         };
         // Only remount a filesystem we just created, never the host source.
         var initial = m;
+
         initial.flags &= ~@as(c_ulong, c.MS_REMOUNT);
 
         if (m.copy_up) initial.flags &= ~@as(c_ulong, c.MS_RDONLY);
         try mountFilesystem(initial);
 
-        if (m.copy_up) try copy.populate(source, m.target);
+        if (m.copy_up)
+            try copy.populate(source, m.target);
 
         if (m.flags & c.MS_REMOUNT != 0) {
             try mountFilesystem(m);
@@ -405,7 +468,8 @@ fn applyMount(m: MountConfig) !void {
         }
     }
 
-    if (m.propagation != 0) try mountFilesystem(.{ .target = m.target, .flags = m.propagation });
+    if (m.propagation != 0)
+        try mountFilesystem(.{ .target = m.target, .flags = m.propagation });
 }
 
 fn attachBind(m: MountConfig) !void {
@@ -416,12 +480,16 @@ fn attachBind(m: MountConfig) !void {
     if (m.recursive) opts |= c.AT_RECURSIVE;
     const fd = c.syscall(c.SYS_open_tree, m.tree, @as([*:0]const u8, ""), opts);
 
-    if (fd < 0) return error.BindSourceFailed;
+    if (fd < 0)
+        return error.BindSourceFailed;
+
     const tree: c_int = @intCast(fd);
+
     defer _ = c.close(tree);
 
     if (c.syscall(c.SYS_move_mount, tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
         logErrno("move_mount", m.target);
+
         return error.MountFailed;
     }
 }
@@ -441,7 +509,9 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes:
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
         if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
-            if (!rootless or c.access("/etc", c.W_OK) == 0) try setupMtab();
+            if (!rootless or c.access("/etc", c.W_OK) == 0)
+                try setupMtab();
+
             break;
         }
     }
@@ -452,12 +522,14 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes:
         if (eq(std.mem.span(m.target), "/dev")) {
             if (rootless) {
                 for (device_mounts) |device| {
-                    if (device.tree >= 0) try applyMount(device);
+                    if (device.tree >= 0)
+                        try applyMount(device);
                 }
             } else try createDevices(nodes);
             try createDeviceLinks();
         }
     }
+
     for (nodes) |node| try node.install();
 }
 
@@ -465,7 +537,10 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes:
 // root. Keep absolute mount targets confined without switching init's root.
 fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, nodes: []const devnodes.Node, rootless: bool) !void {
     const pid = c.fork();
-    if (pid < 0) return error.MountFailed;
+
+    if (pid < 0)
+        return error.MountFailed;
+
     if (pid == 0) {
         if (c.chroot(".") != 0 or c.chdir("/") != 0) c._exit(1);
         applyMounts(mounts, device_mounts, nodes, rootless) catch |err| {
@@ -474,11 +549,16 @@ fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, n
         };
         c._exit(0);
     }
+
     var status: c_int = 0;
+
     while (c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.MountFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.MountFailed;
     }
-    if (status != 0) return error.MountFailed;
+
+    if (status != 0)
+        return error.MountFailed;
 }
 
 pub const SetupOptions = struct {
@@ -510,7 +590,11 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     // Block outward propagation before changing any mounts. A slave must
     // retain its upstream relationship, which MS_PRIVATE would sever.
-    const initial: Propagation = if (options.propagation == .Slave) .Slave else .Private;
+    const initial: Propagation = if (options.propagation == .Slave)
+        .Slave
+    else
+        .Private;
+
     try mountFilesystem(.{
         .target = "/",
         .flags = @as(c_ulong, c.MS_REC) | propagationFlag(initial),
@@ -523,34 +607,47 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     for (mounts) |*m| {
         if (m.default_devpts) {
-            m.data = if (rootless) "newinstance,ptmxmode=0666,mode=0620" else "newinstance,ptmxmode=0666,mode=0620,gid=5";
+            m.data = if (rootless)
+                "newinstance,ptmxmode=0666,mode=0620"
+            else
+                "newinstance,ptmxmode=0666,mode=0620,gid=5";
         }
 
-        if (m.filesystem == null) try cloneBind(m);
+        if (m.filesystem == null)
+            try cloneBind(m);
     }
 
     const nodes = try std.heap.page_allocator.alloc(devnodes.Node, options.device_nodes.len);
+
     defer std.heap.page_allocator.free(nodes);
+
     for (nodes, options.device_nodes) |*node, d| node.* = .{ .device = d };
     defer for (nodes) |node| {
         if (node.tree >= 0) _ = c.close(node.tree);
     };
+
     for (nodes) |*node| {
         const d = node.device;
+
         for (mounts) |mount| {
             const target = std.mem.span(mount.target);
-            if (eq(d.path, target)) return error.InvalidDevicePath;
+
+            if (eq(d.path, target))
+                return error.InvalidDevicePath;
+
             if (std.mem.startsWith(u8, d.path, target) and d.path[target.len] == '/') {
                 // Never create a device inside a host bind or kernel filesystem.
                 if (mount.filesystem == null or !eq(std.mem.span(mount.filesystem.?), "tmpfs"))
                     return error.InvalidDevicePath;
             }
         }
+
         for (devices) |standard| {
             if (eq(d.path, std.mem.span(standard.path)) and
                 ((d.type != .C and d.type != .U) or d.major != standard.major or d.minor != standard.minor))
                 return error.DeviceMismatch;
         }
+
         if (rootless and d.type != .P) {
             var path: [4096]u8 = undefined;
             const source = try std.fmt.bufPrintSentinel(&path, "{s}", .{d.path}, 0);
@@ -564,6 +661,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     // Pin host devices before switching roots. User namespaces cannot mknod.
     var device_mounts: [devices.len]MountConfig = @splat(.{ .target = "" });
+
     defer for (device_mounts) |m| {
         if (m.tree >= 0) _ = c.close(m.tree);
     };
@@ -581,6 +679,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // The old mount tree cannot be cloned once detached. Prepare one
     // detached null mount per possible file target while it is reachable.
     const masks = try std.heap.page_allocator.alloc(c_int, options.masked_paths.len);
+
     defer std.heap.page_allocator.free(masks);
     @memset(masks, -1);
     defer for (masks) |fd| {
@@ -589,6 +688,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     if (masks.len != 0) {
         const null_fd = try openNullDevice();
+
         defer _ = c.close(null_fd);
 
         for (masks) |*mask| {
@@ -596,6 +696,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
             if (clone < 0) {
                 logErrno("open_tree", "/dev/null");
+
                 return error.BindSourceFailed;
             }
             mask.* = @intCast(clone);
@@ -613,7 +714,9 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     try changeDirectory(rootfs_path);
 
     if (options.container_hooks) |stage| {
-        if (mounts.len != 0 or nodes.len != 0) try mountBeforeHooks(mounts, &device_mounts, nodes, rootless);
+        if (mounts.len != 0 or nodes.len != 0)
+            try mountBeforeHooks(mounts, &device_mounts, nodes, rootless);
+
         try stage.invoke();
     }
 
@@ -623,6 +726,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         c.open("/", c.O_DIRECTORY | c.O_PATH | c.O_CLOEXEC)
     else
         -1;
+
     defer if (old_root >= 0) {
         _ = c.close(old_root);
     };
@@ -634,15 +738,18 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
         if (c.chroot(".") != 0) {
             logErrno("chroot", rootfs_path);
+
             return error.ChrootFailed;
         }
     } else if (rootless) {
-        if (old_root < 0 or pivot_root(".", ".") != 0) return error.PivotRootFailed;
+        if (old_root < 0 or pivot_root(".", ".") != 0)
+            return error.PivotRootFailed;
     } else {
         try makeDirectory(".oldroot", 0o700);
 
         if (pivot_root(".", ".oldroot") != 0) {
             logErrno("pivot_root", rootfs_path);
+
             return error.PivotRootFailed;
         }
     }
@@ -651,13 +758,16 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     try changeDirectory("/");
 
     // User namespaces require visible procfs and sysfs mounts during setup.
-    if (!options.no_pivot and !rootless) try detachOldRoot();
+    if (!options.no_pivot and !rootless)
+        try detachOldRoot();
 
-    if (options.container_hooks == null) try applyMounts(mounts, &device_mounts, nodes, rootless);
+    if (options.container_hooks == null)
+        try applyMounts(mounts, &device_mounts, nodes, rootless);
 
     if (old_root >= 0) {
         if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)
             return error.UnmountFailed;
+
         try changeDirectory("/");
     }
 
@@ -665,7 +775,8 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     for (options.readonly_paths) |path| try protectPath(path, .readonly);
 
-    if (options.readonly) try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
+    if (options.readonly)
+        try setAttributes(c.AT_FDCWD, "/", 0, c.MOUNT_ATTR_RDONLY);
 
     // Apply only to the final root, after pivot_root or MS_MOVE. A shared
     // root now forms a peer group independent of the host.
@@ -676,26 +787,35 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 fn openNullDevice() !c_int {
     const fd = c.open("/dev/null", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
 
-    if (fd < 0) return error.InvalidNullDevice;
+    if (fd < 0)
+        return error.InvalidNullDevice;
+
     errdefer _ = c.close(fd);
+
     var info: c.struct_stat = undefined;
 
     if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
-        info.st_rdev != c.thorcon_makedev(1, 3)) return error.InvalidNullDevice;
+        info.st_rdev != c.thorcon_makedev(1, 3))
+        return error.InvalidNullDevice;
     return fd;
 }
 
 fn emptyDirectoryMount() !c_int {
     const fs = c.syscall(c.SYS_fsopen, @as([*:0]const u8, "tmpfs"), @as(c_uint, c.FSOPEN_CLOEXEC));
 
-    if (fs < 0) return error.MountFailed;
+    if (fs < 0)
+        return error.MountFailed;
+
     defer _ = c.close(@intCast(fs));
 
     if (c.syscall(c.SYS_fsconfig, fs, @as(c_uint, c.FSCONFIG_CMD_CREATE), @as(usize, 0), @as(usize, 0), @as(c_int, 0)) != 0)
         return error.MountFailed;
+
     const tree = c.syscall(c.SYS_fsmount, fs, @as(c_uint, c.FSMOUNT_CLOEXEC), @as(c_uint, restricted | c.MS_RDONLY));
 
-    if (tree < 0) return error.MountFailed;
+    if (tree < 0)
+        return error.MountFailed;
+
     return @intCast(tree);
 }
 
@@ -708,10 +828,14 @@ fn readonlyMount(fd: c_int, directory: bool) !c_int {
     const opts = @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH) | scope;
     const clone = c.syscall(c.SYS_open_tree, fd, @as([*:0]const u8, ""), opts);
 
-    if (clone < 0) return error.BindSourceFailed;
+    if (clone < 0)
+        return error.BindSourceFailed;
+
     const tree: c_int = @intCast(clone);
+
     errdefer _ = c.close(tree);
     try setAttributes(tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, c.MOUNT_ATTR_RDONLY);
+
     return tree;
 }
 
@@ -731,12 +855,16 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
         // A masked ancestor can already have hidden this entry.
         if (std.c._errno().* == c.ENOENT) return;
         logErrno("open protected path", target.ptr);
+
         return error.InvalidMountPoint;
     }
     defer _ = c.close(@intCast(fd));
+
     var info: c.struct_stat = undefined;
 
-    if (c.fstat(@intCast(fd), &info) != 0) return error.InvalidMountPoint;
+    if (c.fstat(@intCast(fd), &info) != 0)
+        return error.InvalidMountPoint;
+
     const empty: [*:0]const u8 = "";
     const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
     const tree = switch (protection) {
@@ -750,6 +878,7 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
 
     if (c.syscall(c.SYS_move_mount, tree, empty, fd, empty, @as(c_uint, flags_mask)) != 0) {
         logErrno("protect path", target.ptr);
+
         return error.MountFailed;
     }
 }
@@ -757,11 +886,13 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
 fn detachOldRoot() !void {
     if (c.umount2("/.oldroot", c.MNT_DETACH) != 0) {
         logErrno("umount2", "/.oldroot");
+
         return error.UnmountFailed;
     }
 
     if (c.rmdir("/.oldroot") != 0) {
         logErrno("rmdir", "/.oldroot");
+
         return error.RemoveFailed;
     }
 }
@@ -782,11 +913,13 @@ fn makeDirectory(
 
     if (std.c._errno().* != c.ENOENT) {
         logErrno("lstat", path);
+
         return error.MkdirFailed;
     }
 
     if (c.mkdir(path, mode) == 0) return;
     logErrno("mkdir", path);
+
     return error.MkdirFailed;
 }
 
@@ -795,6 +928,7 @@ fn changeDirectory(
 ) RootfsError!void {
     if (c.chdir(path) != 0) {
         logErrno("chdir", path);
+
         return error.ChdirFailed;
     }
 }
@@ -825,6 +959,7 @@ pub fn mountFilesystem(
         data,
     ) != 0) {
         logErrno("mount", config.target);
+
         return error.MountFailed;
     }
 }
@@ -845,6 +980,7 @@ fn setupMtab() RootfsError!void {
 
     if (std.c._errno().* != c.ENOENT) {
         logErrno("lstat", path);
+
         return error.SymlinkFailed;
     }
 
@@ -852,6 +988,7 @@ fn setupMtab() RootfsError!void {
 
     if (c.symlink(target, path) != 0) {
         logErrno("symlink", path);
+
         return error.SymlinkFailed;
     }
 
@@ -904,6 +1041,7 @@ const devices = [_]Device{
 
 fn configured(nodes: []const devnodes.Node, path: [*:0]const u8) bool {
     for (nodes) |node| if (eq(node.device.path, std.mem.span(path))) return true;
+
     return false;
 }
 
@@ -926,11 +1064,13 @@ fn createDevice(device: Device) RootfsError!void {
 
     if (c.mknod(device.path, mode, dev) != 0) {
         logErrno("mknod", device.path);
+
         return error.DeviceCreationFailed;
     }
 
     if (c.chmod(device.path, device.mode) != 0) {
         logErrno("chmod", device.path);
+
         return error.DeviceCreationFailed;
     }
 }
@@ -972,6 +1112,7 @@ fn createSymlink(
 ) RootfsError!void {
     if (c.symlink(target, link_path) != 0) {
         logErrno("symlink", link_path);
+
         return error.SymlinkFailed;
     }
 }
@@ -994,16 +1135,22 @@ fn logErrno(
 
 test "sample OCI configuration retains mount order, flags and filesystem data" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     const parsed = try @import("ocispec").runtime.Spec.initFromFile(a, "src/libcontainer/testdata/bundle.json");
+
     defer parsed.deinit();
+
     const mounts = try plan(a, "/bundle", parsed.value.mounts, true);
+
     try std.testing.expectEqual(parsed.value.mounts.?.len, mounts.len);
 
     for (parsed.value.mounts.?, mounts) |entry, m| {
         try std.testing.expectEqualStrings(entry.destination, std.mem.span(m.target));
     }
+
     try std.testing.expect(mounts[1].flags & c.MS_STRICTATIME != 0);
     try std.testing.expectEqualStrings("mode=755,size=65536k", std.mem.span(mounts[1].data.?));
     try std.testing.expectEqualStrings("cgroup2", std.mem.span(mounts[6].filesystem.?));
@@ -1012,8 +1159,11 @@ test "sample OCI configuration retains mount order, flags and filesystem data" {
 
 test "omitted mounts retain defaults and empty mounts are explicit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
+
     try std.testing.expectEqual(defaults.len, (try plan(a, "/", null, false)).len);
     try std.testing.expectEqual(0, (try plan(a, "/", &.{}, false)).len);
     try std.testing.expectError(error.PrivateDevptsRequired, plan(a, "/", &.{}, true));
@@ -1021,12 +1171,16 @@ test "omitted mounts retain defaults and empty mounts are explicit" {
 
 test "propagation is separate from filesystem data and bind recursion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var options = [_][]const u8{ "mode=755", "size=1k", "strictatime", "rshared" };
     const tmp = try parseMount(arena.allocator(), "/", .{ .destination = "/tmp", .type = "tmpfs", .options = &options });
+
     try std.testing.expectEqualStrings("mode=755,size=1k", std.mem.span(tmp.data.?));
     try std.testing.expectEqual(c.MS_SHARED | c.MS_REC, tmp.propagation);
     const bind = try parseMount(arena.allocator(), "/", .{ .destination = "/data", .source = "/etc", .options = &options });
+
     try std.testing.expect(!bind.recursive and bind.data == null);
     try std.testing.expectEqual(c.MS_STRICTATIME, bind.flags);
     try std.testing.expectEqual(tmp.propagation, bind.propagation);
@@ -1034,11 +1188,14 @@ test "propagation is separate from filesystem data and bind recursion" {
 
 test "bundle relative binds and unsafe mount targets" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     var options = [_][]const u8{ "rbind", "ro", "nosuid" };
     const bind = Mount{ .destination = "/data", .source = "assets", .options = &options };
     const m = try parseMount(a, "/bundle", bind);
+
     try std.testing.expectEqualStrings("/bundle/assets", std.mem.span(m.source.?));
     try std.testing.expect(m.recursive);
     try std.testing.expectEqual(c.MS_RDONLY | c.MS_NOSUID, m.flags);
@@ -1047,16 +1204,20 @@ test "bundle relative binds and unsafe mount targets" {
     for ([_][]const u8{ "/", "relative", "/dev/../tmp", "/a/./b", "/a//b", "/a\x00b" }) |path| {
         try std.testing.expectError(error.InvalidMountPoint, validateTarget(path));
     }
+
     try std.testing.expectError(error.PrivateDevptsRequired, parseMount(a, "/", .{ .destination = "/dev/pts", .type = "devpts" }));
 }
 
 test "all advertised mount options parse without leaking into filesystem data" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
     try std.testing.expectEqual(60, mount_options.len);
 
     for (mount_options, 0..) |name, index| {
-        if (index != 0) try std.testing.expect(std.mem.lessThan(u8, mount_options[index - 1], name));
+        if (index != 0)
+            try std.testing.expect(std.mem.lessThan(u8, mount_options[index - 1], name));
+
         var options = [_][]const u8{name};
         const m = try parseMount(arena.allocator(), "/", .{
             .destination = "/mnt",
@@ -1071,16 +1232,20 @@ test "all advertised mount options parse without leaking into filesystem data" {
 
 test "recursive mount options are independent of bind recursion and local overrides" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     var options = [_][]const u8{ "rbind", "rro", "rw", "rnoexec", "rexec", "nosuid", "rnosymfollow", "symfollow", "rstrictatime", "relatime" };
     const m = try parseMount(a, "/", .{ .destination = "/dest", .source = "/src", .options = &options });
+
     try std.testing.expect(m.recursive);
     try std.testing.expectEqual(c.MS_NOSUID | c.MS_RELATIME, m.flags);
     try std.testing.expectEqual(c.MS_RDONLY | c.MS_NOSYMFOLLOW | c.MS_STRICTATIME, m.subtree);
     try std.testing.expect(m.subtree_changed & c.MS_NOEXEC != 0);
     try std.testing.expect(m.subtree_changed & c.MS_NOSUID == 0);
     var copy = [_][]const u8{"tmpcopyup"};
+
     try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/dest", .source = "/src", .options = &copy }));
     try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/proc", .type = "proc", .options = &copy }));
 }

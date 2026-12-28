@@ -14,28 +14,43 @@ fn kind(d: Device) c.mode_t {
 }
 
 fn number(d: Device) c.dev_t {
-    return if (d.type == .P) 0 else c.thorcon_makedev(@intCast(d.major), @intCast(d.minor));
+    return if (d.type == .P)
+        0
+    else
+        c.thorcon_makedev(@intCast(d.major), @intCast(d.minor));
 }
 
 pub fn validate(list: []const Device) !void {
     for (list, 0..) |d, i| {
         try rootfs.validateTarget(d.path);
+
         if (d.type == .A or (d.type != .P and
             (d.major < 0 or d.major > 0xfff or d.minor < 0 or d.minor > 0xfffff)))
             return error.InvalidDevice;
+
         if ((d.fileMode orelse 0) > 0o7777 or d.uid == std.math.maxInt(u32) or d.gid == std.math.maxInt(u32))
             return error.InvalidDevice;
+
         for (list[0..i]) |prev| {
-            if (std.mem.eql(u8, prev.path, d.path)) return error.DuplicateDevice;
+            if (std.mem.eql(u8, prev.path, d.path))
+                return error.DuplicateDevice;
         }
     }
 }
 
 fn matches(d: Device, st: c.struct_stat) bool {
-    if (st.st_mode & c.S_IFMT != kind(d) or st.st_rdev != number(d)) return false;
-    if (d.fileMode) |mode| if (st.st_mode & 0o7777 != mode) return false;
-    if (d.uid) |uid| if (st.st_uid != uid) return false;
-    if (d.gid) |gid| if (st.st_gid != gid) return false;
+    if (st.st_mode & c.S_IFMT != kind(d) or st.st_rdev != number(d))
+        return false;
+
+    if (d.fileMode) |mode|
+        if (st.st_mode & 0o7777 != mode) return false;
+
+    if (d.uid) |uid|
+        if (st.st_uid != uid) return false;
+
+    if (d.gid) |gid|
+        if (st.st_gid != gid) return false;
+
     return true;
 }
 
@@ -46,15 +61,23 @@ pub const Node = struct {
     // Pin and inspect the actual mount, never chmod or chown a host device.
     pub fn pin(self: *Node, source: [*:0]const u8) !void {
         const tree = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), source, @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC));
-        if (tree < 0) return error.RootlessDeviceUnavailable;
+
+        if (tree < 0)
+            return error.RootlessDeviceUnavailable;
+
         self.tree = @intCast(tree);
         var st: c.struct_stat = undefined;
-        if (c.fstat(self.tree, &st) != 0 or !matches(self.device, st)) return error.RootlessDeviceMismatch;
+
+        if (c.fstat(self.tree, &st) != 0 or !matches(self.device, st))
+            return error.RootlessDeviceMismatch;
     }
 
     pub fn install(self: Node) !void {
         const root = c.open("/", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
-        if (root < 0) return error.DeviceCreationFailed;
+
+        if (root < 0)
+            return error.DeviceCreationFailed;
+
         defer _ = c.close(root);
         try self.installAt(root);
     }
@@ -64,45 +87,72 @@ pub const Node = struct {
         var buf: [4096]u8 = undefined;
         var parts = std.mem.splitScalar(u8, d.path[1..], '/');
         var dir = root;
+
         defer if (dir != root) {
             _ = c.close(dir);
         };
         var part = parts.next().?;
+
         while (parts.next()) |next| {
             const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
+
             if (c.mkdirat(dir, name.ptr, 0o755) != 0 and std.c._errno().* != c.EEXIST)
                 return error.DeviceCreationFailed;
+
             const child = c.openat(dir, name.ptr, c.O_DIRECTORY | c.O_NOFOLLOW | c.O_PATH | c.O_CLOEXEC);
-            if (child < 0) return error.InvalidDevicePath;
+
+            if (child < 0)
+                return error.InvalidDevicePath;
+
             if (dir != root) _ = c.close(dir);
             dir = child;
             part = next;
         }
+
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
         var st: c.struct_stat = undefined;
+
         if (c.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) == 0) {
-            if (!matches(d, st)) return error.DeviceMismatch;
+            if (!matches(d, st))
+                return error.DeviceMismatch;
+
             return;
         }
-        if (std.c._errno().* != c.ENOENT) return error.DeviceCreationFailed;
+
+        if (std.c._errno().* != c.ENOENT)
+            return error.DeviceCreationFailed;
+
         if (self.tree >= 0) {
             const fd = c.openat(dir, name.ptr, c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_WRONLY, @as(c.mode_t, 0o600));
-            if (fd < 0) return error.DeviceCreationFailed;
+
+            if (fd < 0)
+                return error.DeviceCreationFailed;
+
             defer _ = c.close(fd);
+
             const empty: [*:0]const u8 = "";
-            if (c.syscall(c.SYS_move_mount, self.tree, empty, fd, empty, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH)) != 0) return error.MountFailed;
+
+            if (c.syscall(c.SYS_move_mount, self.tree, empty, fd, empty, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH)) != 0)
+                return error.MountFailed;
+
             return;
         }
 
         // Init is single-threaded. Restore its umask before executing hooks.
         const previous = c.umask(0);
+
         defer _ = c.umask(previous);
+
         const mode = d.fileMode orelse 0o666;
-        if (c.mknodat(dir, name.ptr, kind(d) | mode, number(d)) != 0) return error.DeviceCreationFailed;
+
+        if (c.mknodat(dir, name.ptr, kind(d) | mode, number(d)) != 0)
+            return error.DeviceCreationFailed;
+
         if (d.uid != null or d.gid != null) {
             if (c.fchownat(dir, name.ptr, d.uid orelse std.math.maxInt(u32), d.gid orelse std.math.maxInt(u32), c.AT_SYMLINK_NOFOLLOW) != 0)
                 return error.DeviceOwnershipFailed;
         }
+
         if (c.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or !matches(d, st))
             return error.DeviceMismatch;
     }
@@ -110,6 +160,7 @@ pub const Node = struct {
 
 test "device validation rejects invalid numbers, types, duplicate and unsafe paths" {
     var d = Device{ .path = "/dev/test", .type = .B, .major = 8, .minor = 666 };
+
     try validate(&.{d});
     try std.testing.expectEqual(c.thorcon_makedev(8, 666), number(d));
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFBLK), kind(d));
@@ -124,6 +175,7 @@ test "device validation rejects invalid numbers, types, duplicate and unsafe pat
     try std.testing.expectError(error.InvalidDevice, validate(&.{d}));
     d.type = .U;
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFCHR), kind(d));
+
     for ([_][]const u8{ "dev/test", "/dev/../file", "/dev/./test", "/dev/test\x00x" }) |path| {
         d.path = path;
         try std.testing.expectError(error.InvalidMountPoint, validate(&.{d}));
@@ -132,7 +184,9 @@ test "device validation rejects invalid numbers, types, duplicate and unsafe pat
 
 test "FIFO creation respects mode and ownership and rejects conflicting entries and symlinks" {
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     const fd = tmp.dir.handle;
     var node = Node{ .device = .{
         .path = "/dev/nested/test3",
@@ -146,6 +200,7 @@ test "FIFO creation respects mode and ownership and rejects conflicting entries 
     try node.installAt(fd);
     try node.installAt(fd);
     var st: c.struct_stat = undefined;
+
     try std.testing.expectEqual(0, c.fstatat(fd, "dev/nested/test3", &st, c.AT_SYMLINK_NOFOLLOW));
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFIFO | 0o660), st.st_mode);
     node.device.fileMode = 0o600;

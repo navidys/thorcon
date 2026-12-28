@@ -69,8 +69,10 @@ pub const Record = struct {
 
     pub fn init(id: []const u8, bundle: []const u8) !Record {
         var record: Record = .{ .id = id, .bundle = bundle };
+
         try record.validate();
         record.created_at = try creationTimeNow();
+
         return record;
     }
 
@@ -115,12 +117,14 @@ pub const Record = struct {
         if (self.status != .creating)
             return error.InvalidTransition;
 
-        if (pid <= 0) return error.InvalidPid;
+        if (pid <= 0)
+            return error.InvalidPid;
 
         const identity = (try readProcIdentity(@intCast(pid))) orelse
             return error.ProcessNotFound;
 
-        if (!identity.alive()) return error.ProcessNotFound;
+        if (!identity.alive())
+            return error.ProcessNotFound;
 
         self.pid = @intCast(pid);
         self.pid_start_time = identity.start_time;
@@ -161,6 +165,7 @@ pub const Record = struct {
                 return false;
         }
         self.markStopped(null);
+
         return true;
     }
 
@@ -201,15 +206,19 @@ pub const StateDir = struct {
     ) !StateDir {
         try validateId(id);
         const root_fd = try openRoot(allocator, root, true);
+
         defer _ = c.close(root_fd);
 
         const id_z = try allocator.dupeSentinel(u8, id, 0);
+
         defer allocator.free(id_z);
 
         if (c.mkdirat(root_fd, id_z.ptr, 0o700) != 0) {
             const err = std.c._errno().*;
 
-            if (err == c.EEXIST) return error.ContainerAlreadyExists;
+            if (err == c.EEXIST)
+                return error.ContainerAlreadyExists;
+
             return fail("mkdirat state", err, error.CreateStateFailed);
         }
         errdefer _ = c.unlinkat(root_fd, id_z.ptr, c.AT_REMOVEDIR);
@@ -224,7 +233,9 @@ pub const StateDir = struct {
     ) !StateDir {
         try validateId(id);
         const root_fd = try openRoot(allocator, root, false);
+
         defer _ = c.close(root_fd);
+
         return openAt(allocator, root_fd, root, id);
     }
 
@@ -235,11 +246,15 @@ pub const StateDir = struct {
         id: []const u8,
     ) !StateDir {
         const id_z = try allocator.dupeSentinel(u8, id, 0);
+
         errdefer allocator.free(id_z);
 
         const path = try std.fs.path.join(allocator, &.{ root, id });
+
         defer allocator.free(path);
+
         const path_z = try allocator.dupeSentinel(u8, path, 0);
+
         errdefer allocator.free(path_z);
 
         const fd = c.openat(root_fd, id_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
@@ -247,7 +262,9 @@ pub const StateDir = struct {
         if (fd < 0) {
             const err = std.c._errno().*;
 
-            if (err == c.ENOENT) return error.ContainerNotFound;
+            if (err == c.ENOENT)
+                return error.ContainerNotFound;
+
             return fail("open state directory", err, error.OpenStateFailed);
         }
         errdefer _ = c.close(fd);
@@ -276,7 +293,9 @@ pub const StateDir = struct {
     pub fn filePath(self: *const StateDir, name: []const u8) ![:0]u8 {
         try validateId(name);
         const path = try std.fs.path.join(self.allocator, &.{ self.path, name });
+
         defer self.allocator.free(path);
+
         return self.allocator.dupeSentinel(u8, path, 0);
     }
 
@@ -294,7 +313,8 @@ pub const StateDir = struct {
         );
         defer self.allocator.free(bytes);
 
-        if (bytes.len > max_state_bytes) return error.StateTooLarge;
+        if (bytes.len > max_state_bytes)
+            return error.StateTooLarge;
 
         // Remove a temporary file left by an interrupted writer.
         if (c.unlinkat(self.fd, "state.json.tmp", 0) != 0) {
@@ -303,16 +323,20 @@ pub const StateDir = struct {
             if (err != c.ENOENT)
                 return fail("unlink state temp", err, error.WriteStateFailed);
         }
+
         const fd = c.openat(self.fd, "state.json.tmp", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
 
         if (fd < 0)
             return fail("open state temp", std.c._errno().*, error.WriteStateFailed);
+
         defer _ = c.close(fd);
 
         var renamed = false;
+
         defer {
             if (!renamed) _ = c.unlinkat(self.fd, "state.json.tmp", 0);
         }
+
         try writeAll(fd, bytes);
         try syncFd(fd);
 
@@ -332,14 +356,18 @@ pub const StateDir = struct {
         if (fd < 0) {
             const err = std.c._errno().*;
 
-            if (err == c.ENOENT) return error.StateNotReady;
+            if (err == c.ENOENT)
+                return error.StateNotReady;
+
             return fail("open state.json", err, error.ReadStateFailed);
         }
         defer _ = c.close(fd);
+
         var info: c.struct_stat = undefined;
 
         if (c.fstat(fd, &info) != 0)
             return fail("fstat state.json", std.c._errno().*, error.ReadStateFailed);
+
         const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
 
         if (kind != @as(c.mode_t, @intCast(c.S_IFREG)) or
@@ -347,10 +375,13 @@ pub const StateDir = struct {
             return error.InvalidStateFile;
 
         const buffer = try self.allocator.alloc(u8, max_state_bytes + 1);
+
         defer self.allocator.free(buffer);
+
         const bytes = try readInto(fd, buffer);
 
-        if (bytes.len > max_state_bytes) return error.StateTooLarge;
+        if (bytes.len > max_state_bytes)
+            return error.StateTooLarge;
 
         const parsed = try std.json.parseFromSlice(
             Record,
@@ -363,15 +394,18 @@ pub const StateDir = struct {
 
         if (!std.mem.eql(u8, parsed.value.id, self.id))
             return error.StateIdMismatch;
+
         return parsed;
     }
 
     pub fn loadFresh(self: *const StateDir) !std.json.Parsed(Record) {
         var parsed = try self.load();
+
         errdefer parsed.deinit();
 
         if (try parsed.value.refresh())
             try self.save(&parsed.value);
+
         return parsed;
     }
 };
@@ -379,11 +413,15 @@ pub const StateDir = struct {
 fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int {
     if (!validAbsolutePath(root) or std.mem.eql(u8, root, "/"))
         return error.InvalidStateRoot;
+
     // Root and its ancestors are trusted runtime configuration.
     const clean_root = std.mem.trimEnd(u8, root, "/");
 
-    if (clean_root.len == 0) return error.InvalidStateRoot;
+    if (clean_root.len == 0)
+        return error.InvalidStateRoot;
+
     const root_z = try allocator.dupeSentinel(u8, clean_root, 0);
+
     defer allocator.free(root_z);
 
     if (create and c.mkdir(root_z.ptr, 0o700) != 0) {
@@ -392,16 +430,20 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
         if (err != c.EEXIST)
             return fail("mkdir state root", err, error.CreateStateFailed);
     }
+
     const fd = c.open(root_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
     if (fd < 0) {
         const err = std.c._errno().*;
 
-        if (err == c.ENOENT) return error.ContainerNotFound;
+        if (err == c.ENOENT)
+            return error.ContainerNotFound;
+
         return fail("open state root", err, error.OpenStateFailed);
     }
     errdefer _ = c.close(fd);
     try checkPrivateDir(fd);
+
     return fd;
 }
 
@@ -457,14 +499,17 @@ fn parseProcStat(bytes: []const u8) !ProcIdentity {
     var tokens = std.mem.tokenizeAny(u8, bytes[end_comm + 1 ..], " \t\r\n");
     const process_state = tokens.next() orelse return error.InvalidProcStat;
 
-    if (process_state.len != 1) return error.InvalidProcStat;
+    if (process_state.len != 1)
+        return error.InvalidProcStat;
 
     var field: usize = 4;
 
     while (field < 22) : (field += 1) {
         _ = tokens.next() orelse return error.InvalidProcStat;
     }
+
     const start = tokens.next() orelse return error.InvalidProcStat;
+
     return .{
         .state = process_state[0],
         .start_time = std.fmt.parseInt(u64, start, 10) catch
@@ -473,7 +518,9 @@ fn parseProcStat(bytes: []const u8) !ProcIdentity {
 }
 
 fn readProcIdentity(pid: u32) !?ProcIdentity {
-    if (pid == 0 or pid > std.math.maxInt(c_int)) return error.InvalidPid;
+    if (pid == 0 or pid > std.math.maxInt(c_int))
+        return error.InvalidPid;
+
     var path_buffer: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
@@ -482,6 +529,7 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT or err == c.ESRCH) return null;
+
         return fail("open proc stat", err, error.ReadProcFailed);
     }
     defer _ = c.close(fd);
@@ -496,7 +544,9 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
             const err = std.c._errno().*;
 
             if (err == c.EINTR) continue;
+
             if (err == c.ENOENT or err == c.ESRCH) return null;
+
             return fail("read proc stat", err, error.ReadProcFailed);
         }
 
@@ -505,7 +555,10 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
     }
 
     if (offset == 0) return null;
-    if (offset == buffer.len) return error.InvalidProcStat;
+
+    if (offset == buffer.len)
+        return error.InvalidProcStat;
+
     return try parseProcStat(buffer[0..offset]);
 }
 
@@ -519,12 +572,14 @@ fn readInto(fd: c_int, buffer: []u8) ![]u8 {
             const err = std.c._errno().*;
 
             if (err == c.EINTR) continue;
+
             return fail("read state", err, error.ReadStateFailed);
         }
 
         if (n == 0) break;
         offset += @intCast(n);
     }
+
     return buffer[0..offset];
 }
 
@@ -538,10 +593,13 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
             const err = std.c._errno().*;
 
             if (err == c.EINTR) continue;
+
             return fail("write state", err, error.WriteStateFailed);
         }
 
-        if (n == 0) return error.WriteStateFailed;
+        if (n == 0)
+            return error.WriteStateFailed;
+
         offset += @intCast(n);
     }
 }
@@ -566,6 +624,7 @@ fn creationTimeNow() !i64 {
 
     if (!validCreatedAt(timestamp))
         return error.InvalidCreatedAt;
+
     return timestamp;
 }
 
@@ -607,6 +666,7 @@ pub fn formatCreatedAt(timestamp: ?i64, buffer: []u8) ![]const u8 {
 
 fn fail(operation: []const u8, err: c_int, result: anyerror) anyerror {
     std.log.err("{s} failed: errno={d}", .{ operation, err });
+
     return result;
 }
 
@@ -635,6 +695,7 @@ test "live host process identity" {
 
 test "record transitions and OCI JSON" {
     var record = try Record.init("cnt01", "/tmp/bundle");
+
     try std.testing.expectError(error.InvalidTransition, record.markRunning());
     try record.markCreated(c.getpid());
     try record.markRunning();
@@ -643,8 +704,11 @@ test "record transitions and OCI JSON" {
 
     const allocator = std.testing.allocator;
     const json = try record.json(allocator);
+
     defer allocator.free(json);
+
     const parsed = try std.json.parseFromSlice(OciState, allocator, json, .{});
+
     defer parsed.deinit();
     try std.testing.expectEqualStrings("cnt01", parsed.value.id);
     try std.testing.expectEqual(Status.running, parsed.value.status);
@@ -659,6 +723,7 @@ test "record transitions and OCI JSON" {
 
 test "stale PID identity is stopped" {
     var record = try Record.init("cnt01", "/tmp/bundle");
+
     try record.markCreated(c.getpid());
     record.pid_start_time = record.pid_start_time.? ^ 1;
     try std.testing.expect(try record.refresh());
