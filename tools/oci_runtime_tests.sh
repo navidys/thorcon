@@ -49,7 +49,7 @@ test_cases=(
     # "linux_cgroups_network/linux_cgroups_network.t"
     # "linux_cgroups_pids/linux_cgroups_pids.t"
     # "linux_cgroups_relative_blkio/linux_cgroups_relative_blkio.t"
-    # "linux_cgroups_relative_cpus/linux_cgroups_relative_cpus.t" 
+    # "linux_cgroups_relative_cpus/linux_cgroups_relative_cpus.t"
     # "linux_cgroups_relative_devices/linux_cgroups_relative_devices.t"
     # "linux_cgroups_relative_hugelb/linux_cgroups_relative_hugelb.t"
     # "linux_cgroups_relative_memory/linux_cgroups_relative_memory.t"

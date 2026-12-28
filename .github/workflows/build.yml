@@ -23,7 +23,7 @@ jobs:
       - uses: codespell-project/actions-codespell@master
         with:
           check_filenames: true
-          skip: ./.git,./zig-out,./zig-pkg,tutorial
+          skip: ./tests/oci-runtime-tests,./.git,./zig-out,./zig-pkg,tutorial
           ignore_words_list: ACCES
 
   build:
@@ -59,7 +59,7 @@ jobs:
       - run: |
           make build
           make test.oci
-        
+
 
   unit_test:
     runs-on: ubuntu-latest

@@ -115,7 +115,7 @@ fmt: ## Check formatting
 .PHONY: codespell
 codespell: ## Run codespell
 	@echo "running codespell"
-	@codespell -S ./.git,./zig-out,./zig-pkg,tutorial -L 'ACCES'
+	@codespell -S ./tests/oci-runtime-tests,./.git,./zig-out,./zig-pkg,tutorial -L 'ACCES'
 
 _HLP_TGTS_RX = '^[[:print:]]+:.*?\#\# .*$$'
 _HLP_TGTS_CMD = grep -E $(_HLP_TGTS_RX) $(MAKEFILE_LIST)
