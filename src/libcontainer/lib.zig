@@ -22,6 +22,7 @@ pub const seccomp = @import("seccomp.zig");
 pub const spec = @import("spec.zig");
 pub const state = @import("state.zig");
 pub const sync = @import("sync.zig");
+pub const sysctl = @import("sysctl.zig");
 pub const systemd = @import("systemd.zig");
 pub const terminal = @import("terminal.zig");
 

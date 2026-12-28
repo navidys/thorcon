@@ -217,7 +217,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Process umask | ✅ | ✅ | ✅ | ✅ |
 | SELinux process labels | 🟡 | ✅ | ❌ | ✅ |
 | AppArmor profiles | ❌ | ✅ | ✅ | ✅ |
-| OCI sysctl configuration | ❌ | ✅ | ✅ | ✅ |
+| OCI sysctl configuration | ✅ | ✅ | ✅ | ✅ |
 | Per-process scheduling configuration | ❌ | ✅ | — | ✅ |
 
 ### 10.1. Seccomp
