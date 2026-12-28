@@ -122,6 +122,10 @@ pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program
                 return error.InvalidSeccompRule;
         }
     }
+
+    if (comptime !@hasDecl(c, "seccomp_export_bpf_mem"))
+        return exportViaFd(allocator, ctx, flags);
+
     var bytes: usize = 0;
     if (c.seccomp_export_bpf_mem(ctx, null, &bytes) != 0 or bytes == 0 or bytes % 8 != 0 or bytes / 8 > 4096)
         return error.InvalidSeccompProgram;
@@ -177,4 +181,49 @@ test "unsupported and invalid filters fail closed" {
     try std.testing.expectError(error.InvalidSeccompArgument, compile(a, profile.value));
     profile.value.syscalls.?[0].args.?[0].index = 0;
     try std.testing.expectError(error.InvalidSeccompSyscall, compile(a, profile.value));
+}
+
+// Older distribution headers expose only the descriptor-based export API.
+fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32) !Program {
+    const fd = c.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC);
+
+    if (fd < 0) return error.SeccompExportFailed;
+    defer _ = c.close(fd);
+
+    if (c.seccomp_export_bpf(ctx, fd) != 0) return error.SeccompExportFailed;
+    const size = c.lseek(fd, 0, c.SEEK_END);
+
+    if (size <= 0 or @rem(size, 8) != 0 or size > 4096 * 8)
+        return error.InvalidSeccompProgram;
+
+    const words = try allocator.alloc(u64, @intCast(@divExact(size, 8)));
+    errdefer allocator.free(words);
+    const data = std.mem.sliceAsBytes(words);
+    var offset: usize = 0;
+
+    while (offset < data.len) {
+        const n = c.pread(fd, data[offset..].ptr, data.len - offset, @intCast(offset));
+
+        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+
+        if (n <= 0) return error.SeccompExportFailed;
+        offset += @intCast(n);
+    }
+
+    return .{ .instructions = words, .flags = flags };
+}
+
+test "descriptor export preserves the libseccomp program" {
+    const ctx = c.seccomp_init(sc.RET.ALLOW) orelse return error.SeccompInitFailed;
+    defer c.seccomp_release(ctx);
+    const program = try exportViaFd(std.testing.allocator, ctx, 0);
+    defer std.testing.allocator.free(program.instructions);
+    try std.testing.expect(program.instructions.len > 0);
+
+    if (comptime @hasDecl(c, "seccomp_export_bpf_mem")) {
+        var expected: [4096]u64 = undefined;
+        var bytes: usize = @sizeOf(@TypeOf(expected));
+        try std.testing.expectEqual(0, c.seccomp_export_bpf_mem(ctx, &expected, &bytes));
+        try std.testing.expectEqualSlices(u64, expected[0 .. bytes / 8], program.instructions);
+    }
 }

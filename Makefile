@@ -17,12 +17,17 @@ RELEASE_MODE = -Doptimize=ReleaseSafe
 VERSION_FLAG = $(if $(VERSION),-Dversion="$(VERSION)")
 BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
 CPU_ARCH ?=
-ABI ?= musl
+SYSTEM_SECCOMP ?= 0
+ifeq ($(filter 0 1,$(SYSTEM_SECCOMP)),)
+$(error SYSTEM_SECCOMP must be 0 or 1)
+endif
+ABI ?= $(if $(filter 1,$(SYSTEM_SECCOMP)),gnu,musl)
+SECCOMP_FLAG = $(if $(filter 1,$(SYSTEM_SECCOMP)),-Dsystem-seccomp=true)
 LINUX_BUILDS := build.x86_64.gnu build.x86_64.musl build.aarch64.gnu build.aarch64.musl
 
 .PHONY: build
-build: ## Build bin/thorcon (CPU_ARCH defaults to host, ABI defaults to musl)
-	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI)
+build: ## Build bin/thorcon (SYSTEM_SECCOMP=1 selects the native GNU build with system libseccomp)
+	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI) $(SECCOMP_FLAG)
 	@mkdir -p $(BIN)
 	@cp -f $(ZIG_OUT)/bin/$(TARGET) $(BIN)
 
@@ -97,7 +102,7 @@ install.tools: .install.pre-commit .install.codespell .install.kcov .install.hyp
 
 .PHONY: test
 test: ## Run unit tests
-	$(ZIG) build test
+	$(ZIG) build test -Dabi=$(ABI) $(SECCOMP_FLAG)
 
 .PHONY: test.oci
 test.oci: build ## Run OCI runtime tool tests
@@ -105,7 +110,7 @@ test.oci: build ## Run OCI runtime tool tests
 
 .PHONY: coverage
 coverage: test ## Measure unit tests and CLI help against the Thorcon executable
-	$(ZIG) build cov
+	$(ZIG) build cov -Dabi=$(ABI) $(SECCOMP_FLAG)
 
 .PHONY: benchmark
 benchmark: ## Run benchmark

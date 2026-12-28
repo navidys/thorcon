@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .libseccomp = .{
+            .lazy = true,
             .url = "https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz",
             .hash = "N-V-__8AAOdPMwBZnffW63MiDsxP6ufIRlhYiAk11YYPsb_q",
         },

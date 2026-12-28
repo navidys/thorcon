@@ -10,8 +10,9 @@ pub fn build(b: *std.Build) void {
     if (comptime !checkVersion())
         @compileError("Please! Update zig toolchain >= " ++ MIN_ZIG_VERSION ++ "!");
 
+    const system_seccomp = b.option(bool, "system-seccomp", "Use the distribution libseccomp (native Linux GNU only)") orelse false;
     const cpu_arch = b.option(std.Target.Cpu.Arch, "cpu_arch", "Linux CPU architecture (defaults to the host architecture)");
-    const abi = b.option(LinuxAbi, "abi", "Linux C ABI (defaults to musl)");
+    const abi = b.option(LinuxAbi, "abi", "Linux C ABI (musl by default, gnu with system-seccomp)");
     var query = b.standardTargetOptionsQueryOnly(.{ .default_target = .{
         .cpu_arch = cpu_arch orelse b.graph.host.result.cpu.arch,
         .os_tag = .linux,
@@ -27,10 +28,19 @@ pub fn build(b: *std.Build) void {
         }
         query.abi = selected;
     } else if (query.abi == null) {
-        query.abi = .musl;
+        query.abi = if (system_seccomp) .gnu else .musl;
     }
 
-    const target = b.resolveTargetQuery(query);
+    if (system_seccomp) {
+        const host = b.graph.host.result;
+
+        if (host.os.tag != .linux or host.abi != .gnu or query.abi != .gnu or query.cpu_arch != host.cpu.arch or query.os_tag != .linux) {
+            std.log.err("system libseccomp requires native Linux and -Dabi=gnu", .{});
+            std.process.exit(1);
+        }
+    }
+
+    const target = if (system_seccomp) b.graph.host else b.resolveTargetQuery(query);
     if (target.result.os.tag != .linux) {
         std.log.err("Thorcon requires a Linux target", .{});
         std.process.exit(1);
@@ -109,53 +119,59 @@ pub fn build(b: *std.Build) void {
     }) });
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
-    const seccomp = b.dependency("libseccomp", .{});
-    b.getInstallStep().dependOn(&b.addInstallFile(seccomp.path("LICENSE"), "share/licenses/libseccomp/LICENSE").step);
-    const filter = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    filter.addIncludePath(seccomp.path("include"));
-    const headers = b.addWriteFiles();
-    _ = headers.add("configure.h", "#define HAVE_LINUX_SECCOMP_H 1\n");
-    filter.addIncludePath(headers.getDirectory());
-    filter.addCSourceFiles(.{ .root = seccomp.path("src"), .files = &.{
-        "api.c",
-        "arch-aarch64.c",
-        "arch-arm.c",
-        "arch-loongarch64.c",
-        "arch-m68k.c",
-        "arch-mips.c",
-        "arch-mips64.c",
-        "arch-mips64n32.c",
-        "arch-parisc.c",
-        "arch-parisc64.c",
-        "arch-ppc.c",
-        "arch-ppc64.c",
-        "arch-riscv64.c",
-        "arch-s390.c",
-        "arch-s390x.c",
-        "arch-sh.c",
-        "arch-x32.c",
-        "arch-x86.c",
-        "arch-x86_64.c",
-        "arch.c",
-        "db.c",
-        "gen_bpf.c",
-        "gen_pfc.c",
-        "hash.c",
-        "helper.c",
-        "syscalls.c",
-        "syscalls.perf.c",
-        "system.c",
-    } });
-    const library = b.addLibrary(.{ .name = "seccomp", .linkage = .static, .root_module = filter });
-    lib_mod.linkLibrary(library);
-    libcontainer_unit_tests.root_module.linkLibrary(library);
-
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/linux.h"),
         .target = target,
         .optimize = optimize,
     });
-    translate.addIncludePath(seccomp.path("include"));
+
+    if (system_seccomp) {
+        lib_mod.linkSystemLibrary("seccomp", .{});
+        libcontainer_unit_tests.root_module.linkSystemLibrary("seccomp", .{});
+    } else {
+        const seccomp = b.lazyDependency("libseccomp", .{}) orelse return;
+        b.getInstallStep().dependOn(&b.addInstallFile(seccomp.path("LICENSE"), "share/licenses/libseccomp/LICENSE").step);
+        const filter = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        filter.addIncludePath(seccomp.path("include"));
+        const headers = b.addWriteFiles();
+        _ = headers.add("configure.h", "#define HAVE_LINUX_SECCOMP_H 1\n");
+        filter.addIncludePath(headers.getDirectory());
+        filter.addCSourceFiles(.{ .root = seccomp.path("src"), .files = &.{
+            "api.c",
+            "arch-aarch64.c",
+            "arch-arm.c",
+            "arch-loongarch64.c",
+            "arch-m68k.c",
+            "arch-mips.c",
+            "arch-mips64.c",
+            "arch-mips64n32.c",
+            "arch-parisc.c",
+            "arch-parisc64.c",
+            "arch-ppc.c",
+            "arch-ppc64.c",
+            "arch-riscv64.c",
+            "arch-s390.c",
+            "arch-s390x.c",
+            "arch-sh.c",
+            "arch-x32.c",
+            "arch-x86.c",
+            "arch-x86_64.c",
+            "arch.c",
+            "db.c",
+            "gen_bpf.c",
+            "gen_pfc.c",
+            "hash.c",
+            "helper.c",
+            "syscalls.c",
+            "syscalls.perf.c",
+            "system.c",
+        } });
+        const library = b.addLibrary(.{ .name = "seccomp", .linkage = .static, .root_module = filter });
+        lib_mod.linkLibrary(library);
+        libcontainer_unit_tests.root_module.linkLibrary(library);
+
+        translate.addIncludePath(seccomp.path("include"));
+    }
     const bindings = translate.createModule();
     for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module, exe.root_module }) |mod| {
         mod.addImport("linux_c", bindings);
