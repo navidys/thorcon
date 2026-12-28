@@ -28,6 +28,7 @@ pub const sync = @import("sync.zig");
 pub const sysctl = @import("sysctl.zig");
 pub const systemd = @import("systemd.zig");
 pub const terminal = @import("terminal.zig");
+pub const tmpcopyup = @import("tmpcopyup.zig");
 
 test "library modules and runtime exec configuration" {
     const testing = @import("std").testing;

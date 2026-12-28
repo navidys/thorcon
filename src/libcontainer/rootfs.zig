@@ -28,6 +28,10 @@ pub const MountConfig = struct {
     flags: c_ulong = 0,
     data: ?[*:0]const u8 = null,
     recursive: bool = false,
+    changed: c_ulong = 0,
+    subtree: c_ulong = 0,
+    subtree_changed: c_ulong = 0,
+    copy_up: bool = false,
     propagation: c_ulong = 0,
     tree: c_int = -1,
     default_devpts: bool = false,
@@ -66,7 +70,9 @@ pub fn validateTarget(path: []const u8) !void {
     }
 }
 
-const Flag = struct { set: []const u8, clear: []const u8, mask: c_ulong };
+const atime_mask: c_ulong = c.MS_STRICTATIME | c.MS_RELATIME | c.MS_NOATIME;
+const bind_mask: c_ulong = restricted | c.MS_RDONLY | c.MS_NOSYMFOLLOW | c.MS_NODIRATIME | atime_mask;
+const Flag = struct { set: []const u8, clear: []const u8 = "", mask: c_ulong };
 const flags = [_]Flag{
     .{ .set = "ro", .clear = "rw", .mask = c.MS_RDONLY },
     .{ .set = "nosuid", .clear = "suid", .mask = c.MS_NOSUID },
@@ -75,27 +81,112 @@ const flags = [_]Flag{
     .{ .set = "sync", .clear = "async", .mask = c.MS_SYNCHRONOUS },
     .{ .set = "nodiratime", .clear = "diratime", .mask = c.MS_NODIRATIME },
     .{ .set = "lazytime", .clear = "nolazytime", .mask = c.MS_LAZYTIME },
+    .{ .set = "nosymfollow", .clear = "symfollow", .mask = c.MS_NOSYMFOLLOW },
+    .{ .set = "silent", .clear = "loud", .mask = c.MS_SILENT },
+    .{ .set = "mand", .clear = "nomand", .mask = c.MS_MANDLOCK },
+    .{ .set = "iversion", .clear = "noiversion", .mask = c.MS_I_VERSION },
+    .{ .set = "dirsync", .mask = c.MS_DIRSYNC },
+    .{ .set = "remount", .mask = c.MS_REMOUNT },
 };
 
 const propagation_names = .{ "private", "shared", "slave", "unbindable" };
 
-pub const mount_options = blk: {
-    const names = [_][]const u8{ "defaults", "bind", "rbind", "atime", "noatime", "relatime", "strictatime", "newinstance" };
-    var options: [names.len + 2 * (flags.len + propagation_names.len)][]const u8 = undefined;
-    @memcpy(options[0..names.len], &names);
-    var i = names.len;
-    for (flags) |flag| {
-        options[i] = flag.set;
-        options[i + 1] = flag.clear;
-        i += 2;
-    }
-    for (propagation_names) |name| {
-        options[i] = name;
-        options[i + 1] = "r" ++ name;
-        i += 2;
-    }
-    break :blk options;
+pub const mount_options = [_][]const u8{
+    "async",
+    "atime",
+    "bind",
+    "defaults",
+    "dev",
+    "diratime",
+    "dirsync",
+    "exec",
+    "iversion",
+    "lazytime",
+    "loud",
+    "mand",
+    "noatime",
+    "nodev",
+    "nodiratime",
+    "noexec",
+    "noiversion",
+    "nolazytime",
+    "nomand",
+    "norelatime",
+    "nostrictatime",
+    "nosuid",
+    "nosymfollow",
+    "private",
+    "ratime",
+    "rbind",
+    "rdev",
+    "rdiratime",
+    "relatime",
+    "remount",
+    "rexec",
+    "rnoatime",
+    "rnodev",
+    "rnodiratime",
+    "rnoexec",
+    "rnorelatime",
+    "rnostrictatime",
+    "rnosuid",
+    "rnosymfollow",
+    "ro",
+    "rprivate",
+    "rrelatime",
+    "rro",
+    "rrw",
+    "rshared",
+    "rslave",
+    "rstrictatime",
+    "rsuid",
+    "rsymfollow",
+    "runbindable",
+    "rw",
+    "shared",
+    "silent",
+    "slave",
+    "strictatime",
+    "suid",
+    "symfollow",
+    "sync",
+    "tmpcopyup",
+    "unbindable",
 };
+
+fn changeFlag(m: *MountConfig, mask: c_ulong, value: c_ulong, recursive: bool) void {
+    m.flags = (m.flags & ~mask) | value;
+    m.changed |= mask;
+
+    if (recursive) {
+        m.subtree = (m.subtree & ~mask) | value;
+        m.subtree_changed |= mask;
+    }
+}
+
+fn parseFlag(m: *MountConfig, name: []const u8, recursive: bool) bool {
+    for (flags) |flag| {
+        if (recursive and flag.mask & bind_mask == 0) continue;
+        const set = eq(name, flag.set);
+
+        if (!set and (flag.clear.len == 0 or !eq(name, flag.clear))) continue;
+        changeFlag(m, flag.mask, if (set) flag.mask else 0, recursive);
+
+        return true;
+    }
+
+    const value: c_ulong = if (eq(name, "noatime"))
+        c.MS_NOATIME
+    else if (eq(name, "strictatime") or eq(name, "norelatime"))
+        c.MS_STRICTATIME
+    else if (eq(name, "atime") or eq(name, "relatime") or eq(name, "nostrictatime"))
+        c.MS_RELATIME
+    else
+        return false;
+    changeFlag(m, atime_mask, value, recursive);
+
+    return true;
+}
 
 fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     try validateTarget(m.destination);
@@ -133,24 +224,11 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
         // A bind reuses its source filesystem, so tmpfs creation options have no effect.
         if (bind and (std.mem.startsWith(u8, opt, "mode=") or std.mem.startsWith(u8, opt, "size="))) continue;
 
-        for (flags) |flag| {
-            if (eq(opt, flag.set)) {
-                result.flags |= flag.mask;
-                continue :options;
-            }
+        if (parseFlag(&result, opt, false) or (recursive and parseFlag(&result, mode, true))) continue;
 
-            if (eq(opt, flag.clear)) {
-                result.flags &= ~flag.mask;
-                continue :options;
-            }
-        }
-
-        if (eq(opt, "strictatime") or eq(opt, "relatime") or eq(opt, "noatime") or eq(opt, "atime")) {
-            result.flags &= ~@as(c_ulong, c.MS_STRICTATIME | c.MS_RELATIME | c.MS_NOATIME);
-
-            if (eq(opt, "strictatime")) result.flags |= c.MS_STRICTATIME;
-            if (eq(opt, "relatime")) result.flags |= c.MS_RELATIME;
-            if (eq(opt, "noatime")) result.flags |= c.MS_NOATIME;
+        if (eq(opt, "tmpcopyup")) {
+            if (bind or !eq(kind, "tmpfs")) return error.InvalidMountOption;
+            result.copy_up = true;
             continue;
         }
 
@@ -160,7 +238,7 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
     }
 
     if (bind) {
-        if (m.source == null or data.items.len != 0 or result.flags & ~@as(c_ulong, restricted | c.MS_RDONLY | c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME | c.MS_NODIRATIME) != 0)
+        if (m.source == null or data.items.len != 0 or result.flags & ~(bind_mask | c.MS_REMOUNT | c.MS_SILENT) != 0)
             return error.UnsupportedBindMount;
         result.source = if (source[0] == '/') (try a.dupeSentinel(u8, source, 0)).ptr else (try std.fs.path.joinZ(a, &.{ bundle, source })).ptr;
     } else {
@@ -226,21 +304,34 @@ pub fn cloneBind(m: *MountConfig) !void {
     }
     m.tree = @intCast(fd);
 
-    if (m.flags != 0) {
-        // Linux MS_{RDONLY,NOSUID,NODEV,NOEXEC} share their low four
-        // bits with MOUNT_ATTR_*. Preserve inherited restrictions.
-        const scope: c_uint = if (m.recursive) c.AT_RECURSIVE else 0;
-        var attr = std.mem.zeroes(c.struct_mount_attr);
-        attr.attr_set = m.flags & (restricted | c.MS_RDONLY);
+    // Recursive options include the root. Later non-recursive overrides
+    // only affect the root of this detached tree.
+    try bindAttributes(m.tree, m.subtree, m.subtree_changed, c.AT_RECURSIVE);
+    const local = (m.changed | m.flags) & (~m.subtree_changed | (m.flags ^ m.subtree));
+    try bindAttributes(m.tree, m.flags, local, 0);
+}
 
-        if (m.flags & (c.MS_STRICTATIME | c.MS_NOATIME | c.MS_RELATIME) != 0)
-            attr.attr_clr = c.MOUNT_ATTR__ATIME;
+fn bindAttributes(fd: c_int, value: c_ulong, changed: c_ulong, scope: c_uint) !void {
+    if (changed & bind_mask == 0) return;
+    var attr = std.mem.zeroes(c.struct_mount_attr);
+    const low = restricted | c.MS_RDONLY;
+    attr.attr_set = value & changed & low;
+    attr.attr_clr = ~value & changed & low;
 
-        if (m.flags & c.MS_STRICTATIME != 0) attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
-        if (m.flags & c.MS_NOATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NOATIME;
-        if (m.flags & c.MS_NODIRATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NODIRATIME;
-        try applyAttributes(m.tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, attr);
+    if (changed & atime_mask != 0) {
+        attr.attr_clr |= c.MOUNT_ATTR__ATIME;
+
+        if (value & c.MS_STRICTATIME != 0) attr.attr_set |= c.MOUNT_ATTR_STRICTATIME;
+
+        if (value & c.MS_NOATIME != 0) attr.attr_set |= c.MOUNT_ATTR_NOATIME;
     }
+
+    inline for (.{ c.MS_NODIRATIME, c.MS_NOSYMFOLLOW }, .{ c.MOUNT_ATTR_NODIRATIME, c.MOUNT_ATTR_NOSYMFOLLOW }) |ms, bit| {
+        if (changed & ms != 0) {
+            if (value & ms != 0) attr.attr_set |= bit else attr.attr_clr |= bit;
+        }
+    }
+    try applyAttributes(fd, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, attr);
 }
 
 fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void {
@@ -290,7 +381,29 @@ fn applyMount(m: MountConfig) !void {
         }
     } else try makeDirectory(m.target, 0o755);
 
-    if (m.tree < 0) try mountFilesystem(m) else try attachBind(m);
+    if (m.tree >= 0) {
+        try attachBind(m);
+    } else {
+        const copy = @import("tmpcopyup.zig");
+        const source = if (m.copy_up) try copy.openDirectory(m.target) else -1;
+        defer if (source >= 0) {
+            _ = c.close(source);
+        };
+        // Only remount a filesystem we just created, never the host source.
+        var initial = m;
+        initial.flags &= ~@as(c_ulong, c.MS_REMOUNT);
+
+        if (m.copy_up) initial.flags &= ~@as(c_ulong, c.MS_RDONLY);
+        try mountFilesystem(initial);
+
+        if (m.copy_up) try copy.populate(source, m.target);
+
+        if (m.flags & c.MS_REMOUNT != 0) {
+            try mountFilesystem(m);
+        } else if (m.copy_up and m.flags & c.MS_RDONLY != 0) {
+            try setAttributes(c.AT_FDCWD, m.target, 0, c.MOUNT_ATTR_RDONLY);
+        }
+    }
 
     if (m.propagation != 0) try mountFilesystem(.{ .target = m.target, .flags = m.propagation });
 }
@@ -935,4 +1048,39 @@ test "bundle relative binds and unsafe mount targets" {
         try std.testing.expectError(error.InvalidMountPoint, validateTarget(path));
     }
     try std.testing.expectError(error.PrivateDevptsRequired, parseMount(a, "/", .{ .destination = "/dev/pts", .type = "devpts" }));
+}
+
+test "all advertised mount options parse without leaking into filesystem data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(60, mount_options.len);
+
+    for (mount_options, 0..) |name, index| {
+        if (index != 0) try std.testing.expect(std.mem.lessThan(u8, mount_options[index - 1], name));
+        var options = [_][]const u8{name};
+        const m = try parseMount(arena.allocator(), "/", .{
+            .destination = "/mnt",
+            .source = "/src",
+            .type = "tmpfs",
+            .options = &options,
+        });
+        try std.testing.expect(m.data == null);
+        try std.testing.expectEqual(eq(name, "tmpcopyup"), m.copy_up);
+    }
+}
+
+test "recursive mount options are independent of bind recursion and local overrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var options = [_][]const u8{ "rbind", "rro", "rw", "rnoexec", "rexec", "nosuid", "rnosymfollow", "symfollow", "rstrictatime", "relatime" };
+    const m = try parseMount(a, "/", .{ .destination = "/dest", .source = "/src", .options = &options });
+    try std.testing.expect(m.recursive);
+    try std.testing.expectEqual(c.MS_NOSUID | c.MS_RELATIME, m.flags);
+    try std.testing.expectEqual(c.MS_RDONLY | c.MS_NOSYMFOLLOW | c.MS_STRICTATIME, m.subtree);
+    try std.testing.expect(m.subtree_changed & c.MS_NOEXEC != 0);
+    try std.testing.expect(m.subtree_changed & c.MS_NOSUID == 0);
+    var copy = [_][]const u8{"tmpcopyup"};
+    try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/dest", .source = "/src", .options = &copy }));
+    try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/proc", .type = "proc", .options = &copy }));
 }

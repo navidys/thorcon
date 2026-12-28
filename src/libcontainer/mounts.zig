@@ -121,6 +121,9 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
     if (action == .add) {
         for (items) |*item| {
             // Live mounts cannot safely re-resolve a target after attachment.
+            if (item.copy_up or (item.filesystem != null and item.flags & c.MS_REMOUNT != 0))
+                return error.UnsupportedLiveMountOption;
+
             if (item.propagation != 0) return error.UnsupportedLiveMountPropagation;
 
             if (item.filesystem) |fs| {
