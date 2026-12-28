@@ -69,13 +69,26 @@ $ podman run --runtime /workspaces/thorcon/thorcon -it busybox /bin/sh
 * Fedora latest and rawhide
 * Zig version >= 0.17.1
 
+### Dependencies
+
+```
+$ sudo dnf install zig git-core libseccomp libseccomp-devel
+```
+
+
+
 ### Build
 
 ```cconsole
 $ git clone https://github.com/navidys/thorcon.git
 $ cd thorcon/
-$ make
+$ make build
 $ ./bin/thorcon --help
+```
+
+by default thorcon using libseccomp bundled, if you want to use system libseccomp:
+```cconsole
+$ make build SYSTEM_SECCOMP=1
 ```
 
 ### Tutorial

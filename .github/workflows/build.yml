@@ -41,6 +41,31 @@ jobs:
           make build.${{ matrix.arch }}.${{ matrix.libc }}
           file bin/thorcon-${{ matrix.arch }}-linux-${{ matrix.libc }}
 
+  system-seccomp:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: ["ubuntu:24.04", "fedora:latest"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install distribution build dependencies
+        run: |
+          if command -v dnf >/dev/null; then
+            dnf install -y git make tar xz binutils glibc-devel libseccomp libseccomp-devel
+          else
+            apt-get update
+            apt-get install -y git make xz-utils binutils libc6-dev libseccomp2 libseccomp-dev
+          fi
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: |
+          make build SYSTEM_SECCOMP=1
+          readelf -d bin/thorcon | grep 'NEEDED.*libseccomp.so'
+          bin/thorcon features
+          make test SYSTEM_SECCOMP=1
+
   fmt:
     runs-on: ubuntu-latest
     steps:

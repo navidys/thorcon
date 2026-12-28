@@ -6,6 +6,10 @@ const seccomp = @import("seccomp.zig");
 /// Describe the build independently of host permissions, kernel and state.
 pub fn json(allocator: std.mem.Allocator, version: []const u8, commit: []const u8) ![]u8 {
     const disabled = .{ .enabled = false };
+    const lib = c.seccomp_version()[0];
+    var buf: [32]u8 = undefined;
+    const lib_version = try std.fmt.bufPrint(&buf, "{d}.{d}.{d}", .{ lib.major, lib.minor, lib.micro });
+
     return std.json.Stringify.valueAlloc(allocator, .{
         .ociVersionMin = "1.0.0",
         .ociVersionMax = "1.3.0",
@@ -34,7 +38,7 @@ pub fn json(allocator: std.mem.Allocator, version: []const u8, commit: []const u
         // Annotations pass through to OCI hooks. Thorcon interprets no keys.
         .potentiallyUnsafeConfigAnnotations = [_][]const u8{},
         .annotations = .{
-            .@"io.github.seccomp.libseccomp.version" = std.fmt.comptimePrint("{d}.{d}.{d}", .{ c.SCMP_VER_MAJOR, c.SCMP_VER_MINOR, c.SCMP_VER_MICRO }),
+            .@"io.github.seccomp.libseccomp.version" = lib_version,
             .@"io.github.thorcon.version" = version,
             .@"io.github.thorcon.commit" = commit,
         },
