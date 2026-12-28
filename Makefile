@@ -6,6 +6,8 @@ ZIG_CACHE_DIR := "./zig-cache/"
 ZIG_CACHE_HIDDEN_DIR := "./.zig-cache/"
 ZIG_TEST_DIR := "./tests/"
 ZIG_TEST_OUT_DIR := "./test-out/"
+ZOG_PKG = "./zig-pkg"
+LOG_DIR = "./log/"
 ZIG_KCOV_DIR := "./.coverage/"
 PKG_MANAGER ?= $(shell command -v dnf yum|head -n1)
 PRE_COMMIT = $(shell command -v bin/venv/bin/pre-commit ~/.local/bin/pre-commit pre-commit | head -n1)
@@ -49,6 +51,8 @@ clean:
 	@rm -rf $(ZIG_KCOV_DIR)
 	@rm -rf $(ZIG_TEST_OUT_DIR)
 	@rm -rf $(BIN)
+	@rm -rf $(ZOG_PKG)
+	@rm -rf $(LOG_DIR)
 
 .PHONY: install
 install:    ## Install binary

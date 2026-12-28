@@ -1,0 +1,25 @@
+--- prestart.go
++++ prestart.go
+@@ -8 +7,0 @@
+-	"strings"
+@@ -43,8 +42,5 @@
+-			if err == nil {
+-				if strings.Contains(string(outputData), "pre-start called") {
+-					return specerror.NewError(specerror.PrestartTiming, fmt.Errorf("Pre-start hooks MUST be called after the `start` operation is called"), rspec.Version)
+-				} else if strings.Contains(string(outputData), "process called") {
+-					return specerror.NewError(specerror.ProcNotRunAtResRequest, fmt.Errorf("The user-specified program (from process) MUST NOT be run at this time"), rspec.Version)
+-				}
+-
+-				return fmt.Errorf("File %v should not exist", output)
++			if err != nil {
++				return err
++			}
++			if string(outputData) != "pre-start called\n" {
++				return fmt.Errorf("unexpected output after create: %q", outputData)
+@@ -55 +51,3 @@
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
++			if err := util.WaitingForStatus(*r, util.LifecycleStatusStopped, 10*time.Second, 100*time.Millisecond); err != nil {
++				return err
++			}
+@@ -75,0 +74 @@
++	t.Ok(err == nil, "prestart runs during create before the workload")

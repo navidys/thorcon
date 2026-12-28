@@ -39,7 +39,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       - run: |
           make build.${{ matrix.arch }}.${{ matrix.libc }}
-          file bin/thorcon-${{ matrix.arch }}-${{ matrix.libc }}
+          file bin/thorcon-${{ matrix.arch }}-linux-${{ matrix.libc }}
 
   fmt:
     runs-on: ubuntu-latest

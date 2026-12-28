@@ -1,0 +1,17 @@
+--- poststop.go
++++ poststop.go
+@@ -51,0 +52,3 @@
++			if !os.IsNotExist(err) {
++				return err
++			}
+@@ -55 +58,3 @@
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
++			if err := util.WaitingForStatus(*r, util.LifecycleStatusStopped, 10*time.Second, 100*time.Millisecond); err != nil {
++				return err
++			}
+@@ -80,2 +85 @@
+-				fmt.Fprintln(os.Stderr, "WARNING: The poststop hook invoke fails")
+-				return nil
++				return fmt.Errorf("missing poststop hook output")
+@@ -92,0 +97 @@
++	t.Ok(err == nil, "poststop runs during deletion after the workload stops")

@@ -10,6 +10,8 @@ test_cases=(
     "create/create.t"
     "default/default.t"
     "delete/delete.t"
+    "hooks/hooks.t"
+    "hooks_stdin/hooks_stdin.t"
     "hostname/hostname.t"
     "kill/kill.t"
     "kill_no_effect/kill_no_effect.t"
@@ -24,11 +26,19 @@ test_cases=(
     "linux_process_apparmor_profile/linux_process_apparmor_profile.t"
     "linux_readonly_paths/linux_readonly_paths.t"
     "linux_rootfs_propagation/linux_rootfs_propagation.t"
+    # not implemented yet
+    #"linux_seccomp/linux_seccomp.t"
     "linux_sysctl/linux_sysctl.t"
     "linux_uid_mappings/linux_uid_mappings.t"
     "misc_props/misc_props.t"
     "mounts/mounts.t"
     "pidfile/pidfile.t"
+    "poststart/poststart.t"
+    "poststart_fail/poststart_fail.t"
+    "poststop/poststop.t"
+    "poststop_fail/poststop_fail.t"
+    "prestart/prestart.t"
+    "prestart_fail/prestart_fail.t"
     "process/process.t"
     "process_capabilities/process_capabilities.t"
     "process_capabilities_fail/process_capabilities_fail.t"
@@ -91,6 +101,14 @@ run_validation() (
     tar -rf "$work/$archive" runtimetest
     gzip -1 "$work/$archive"
     cd "$work"
+  elif [[ -n $hook_patch && ${OCI_ORIGINAL_HOOKS:-0} != 1 ]]; then
+    # bd3b0bd emits zero TAP checks for these fixtures. Build a patched
+    # copy while retaining the pinned validation sources and executables.
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    patch --silent --batch --fuzz=0 -o "$work/hooks.go" "validation/${1%.t}.go" < "$hook_patch"
+    test_bin="$work/hooks.t"
+    GO111MODULE=on go build -mod=vendor -o "$test_bin" "$work/hooks.go"
   elif [[ $1 == pidfile/pidfile.t && ${OCI_ORIGINAL_PIDFILE:-0} != 1 ]]; then
     # bd3b0bd checks the PID before start, then expects a live process
     # to kill in PreDelete. Keep the PID assertions and cleanup intact.
@@ -136,7 +154,15 @@ for case in "${test_cases[@]}"; do
   fi
 
   echo "Running $case"
-  if [[ $case == pidfile/pidfile.t && ${OCI_ORIGINAL_PIDFILE:-0} != 1 ]]; then
+  hook_patch=
+  case "$case" in
+    hooks/hooks.t) hook_patch="$ROOT/tools/oci_hooks.patch" ;;
+    prestart/prestart.t|prestart_fail/prestart_fail.t|poststart/poststart.t|poststart_fail/poststart_fail.t|poststop/poststop.t|poststop_fail/poststop_fail.t)
+      hook_patch="$ROOT/tools/oci_hooks/${case%%/*}.patch" ;;
+  esac
+  if [[ -n $hook_patch && ${OCI_ORIGINAL_HOOKS:-0} != 1 ]]; then
+    echo "  Corrected OCI 1.3 hook fixture (set OCI_ORIGINAL_HOOKS=1 for upstream)"
+  elif [[ $case == pidfile/pidfile.t && ${OCI_ORIGINAL_PIDFILE:-0} != 1 ]]; then
     echo "  Adapted pidfile workload: sleep 30 (set OCI_ORIGINAL_PIDFILE=1 for upstream)"
   elif [[ $case == start/start.t && ${OCI_ORIGINAL_START:-0} != 1 ]]; then
     echo "  Corrected missing-process assertion (set OCI_ORIGINAL_START=1 for upstream)"
@@ -151,6 +177,14 @@ for case in "${test_cases[@]}"; do
 
     cd ${CUR_DIR}
     exit 1
+  fi
+  if [[ -n $hook_patch || $case == hooks_stdin/hooks_stdin.t ]]; then
+    count=$(grep -c '^ok [0-9]' "$logfile" || true)
+    if [[ $count == 0 ]] || ! grep -Fxq "1..$count" "$logfile"; then
+      cat "$logfile"
+      echo "$case: missing or incomplete TAP assertions" >&2
+      exit 1
+    fi
   fi
   sleep 1
 done

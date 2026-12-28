@@ -1,0 +1,30 @@
+--- poststart.go
++++ poststart.go
+@@ -35 +35,4 @@
+-					"sh", "-c", fmt.Sprintf("echo 'post-start called' >> %s", output),
++					"sh", "-c", `for i in 1 2 3 4 5; do
++                    if test -s "$1"; then echo 'post-start called' >> "$1"; exit 0; fi
++                    sleep 1
++                done; exit 1`, "hook", output,
+@@ -50,0 +54,3 @@
++			if !os.IsNotExist(err) {
++				return err
++			}
+@@ -54 +60,10 @@
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
++			data, err := os.ReadFile(output)
++			if err != nil {
++				return err
++			}
++			if string(data) != "process called\npost-start called\n" {
++				return fmt.Errorf("unexpected output at start return: %q", data)
++			}
++			if err := util.WaitingForStatus(*r, util.LifecycleStatusStopped, 10*time.Second, 100*time.Millisecond); err != nil {
++				return err
++			}
+@@ -63,2 +78 @@
+-				fmt.Fprintln(os.Stderr, "WARNING: The poststart hook invoke fails")
+-				return nil
++				return fmt.Errorf("missing poststart hook output")
+@@ -75,0 +90 @@
++	t.Ok(err == nil, "poststart runs after exec and before start returns")
