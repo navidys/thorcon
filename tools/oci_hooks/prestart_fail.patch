@@ -1,0 +1,64 @@
+--- prestart_fail.go
++++ prestart_fail.go
+@@ -4 +3,0 @@
+-	"fmt"
+@@ -11 +9,0 @@
+-	"github.com/opencontainers/runtime-tools/specerror"
+@@ -21 +19 @@
+-		return
++		util.Fatal(err)
+@@ -30,2 +28,2 @@
+-		Path: filepath.Join(bundleDir, g.Config.Root.Path, "/bin/false"),
+-		Args: []string{"false"},
++		Path: "/bin/sh",
++		Args: []string{"sh", "-c", `echo failed > "$1"; exit 1`, "hook", filepath.Join(bundleDir, "failed")},
+@@ -34 +32 @@
+-	g.SetProcessArgs([]string{"sh", "-c", fmt.Sprintf("touch %s", "/output")})
++	g.SetProcessArgs([]string{"sh", "-c", "touch /output"})
+@@ -37,8 +35,3 @@
+-	config := util.LifecycleConfig{
+-		Config:    g,
+-		BundleDir: bundleDir,
+-		Actions:   util.LifecycleActionCreate | util.LifecycleActionStart,
+-		PreCreate: func(r *util.Runtime) error {
+-			r.SetID(containerID)
+-			return nil
+-		},
++	r, err := util.NewRuntime(util.RuntimeCommand, bundleDir)
++	if err != nil {
++		util.Fatal(err)
+@@ -46,6 +38,0 @@
+-
+-	runErr := util.RuntimeLifecycleValidate(config)
+-	_, outputErr := os.Stat(filepath.Join(bundleDir, g.Config.Root.Path, "output"))
+-
+-	// query the state
+-	r, _ := util.NewRuntime(util.RuntimeCommand, "")
+@@ -52,0 +40,7 @@
++	if err := r.SetConfig(g); err != nil {
++		util.Fatal(err)
++	}
++	err = r.Create()
++	_, markerErr := os.Stat(filepath.Join(bundleDir, "failed"))
++	t.Ok(err != nil && markerErr == nil, "a failing prestart hook aborts create")
++	_, outputErr := os.Stat(filepath.Join(bundleDir, "output"))
+@@ -54,3 +48,3 @@
+-	if stateErr != nil {
+-		// In case a container is created, delete it
+-		r.Delete()
++	t.Ok(os.IsNotExist(outputErr) && stateErr != nil, "prestart failure leaves no workload or container state")
++	if stateErr == nil {
++		r.ForceDelete()
+@@ -58,12 +51,0 @@
+-
+-	// if runErr is nil, it means the runtime does not generate an error
+-	// if outputErr is nil, it means the runtime calls the Process anyway
+-	// if stateErr is nil, it means it does not continue lifecycle at step 9
+-	if runErr == nil || outputErr == nil || stateErr == nil {
+-		err = specerror.NewError(specerror.PrestartHookFailGenError, fmt.Errorf("if any prestart hook fails, the runtime MUST generate an error, stop the container, and continue the lifecycle at step 9"), rspec.Version)
+-		diagnostic := map[string]string{
+-			"error": err.Error(),
+-		}
+-		_ = t.YAML(diagnostic)
+-	}
+-

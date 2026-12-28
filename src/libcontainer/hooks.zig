@@ -33,7 +33,12 @@ pub const RuntimeCreate = struct {
     }
 
     pub fn invoke(self: RuntimeCreate, allocator: std.mem.Allocator, input: state.OciState) !void {
-        if (self.prestart.len != 0) try execute(allocator, self.prestart, input, .prestart, null);
+        if (self.prestart.len != 0) {
+            // Legacy prestart expects "created" before the actual create commit.
+            var legacy = input;
+            legacy.status = .created;
+            try execute(allocator, self.prestart, legacy, .prestart, null);
+        }
         if (self.create_runtime.len != 0) try createRuntime(allocator, self.create_runtime, input);
     }
 };
@@ -290,8 +295,8 @@ test "prestart runs alone or before createRuntime and failure stops both lists" 
     var path: [4096]u8 = undefined;
     const bundle = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const input = state.OciState{ .ociVersion = "1.2.1", .id = "demo", .status = .creating, .pid = 123, .bundle = bundle };
-    var early = [_][]const u8{ "sh", "-c", "printf P >> order" };
-    var late = [_][]const u8{ "sh", "-c", "printf R >> order" };
+    var early = [_][]const u8{ "sh", "-c", "cat > prestart && printf P >> order" };
+    var late = [_][]const u8{ "sh", "-c", "cat > createRuntime && printf R >> order" };
     const hook = Hook{ .path = "/bin/sh", .args = &early };
     var stages = RuntimeCreate{ .prestart = &.{hook} };
     try std.testing.expect(stages.enabled());
@@ -303,4 +308,13 @@ test "prestart runs alone or before createRuntime and failure stops both lists" 
     const order = try tmp.dir.readFileAlloc(std.testing.io, "order", a, .unlimited);
     defer a.free(order);
     try std.testing.expectEqualStrings("PPR", order);
+    for ([_][]const u8{ "prestart", "createRuntime" }, [_]state.Status{ .created, .creating }) |name, status| {
+        const data = try tmp.dir.readFileAlloc(std.testing.io, name, a, .unlimited);
+        defer a.free(data);
+        const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+        defer parsed.deinit();
+        var expected = input;
+        expected.status = status;
+        try std.testing.expectEqualDeep(expected, parsed.value);
+    }
 }

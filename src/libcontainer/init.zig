@@ -11,6 +11,7 @@ const c = @import("linux_c");
 pub const InitConfig = struct {
     rootfs_path: [*:0]const u8,
     mounts: []rootfs.MountConfig,
+    device_nodes: []const @import("devnodes.zig").Device = &.{},
     propagation: rootfs.Propagation = .Private,
     masked_paths: []const []const u8 = &.{},
     readonly_paths: []const []const u8 = &.{},
@@ -48,10 +49,10 @@ pub fn prepare(config: InitConfig) !void {
         if (config.inherit_mount and c.chroot(config.rootfs_path) != 0)
             return error.ChrootFailed;
 
-        var fs: c.struct_statvfs = undefined;
+        var fs: c.struct_statfs = undefined;
 
-        if (c.chdir("/") != 0 or c.statvfs("/", &fs) != 0) return error.JoinedRootFailed;
-        if (config.readonly and (fs.f_flag & c.ST_RDONLY) == 0) return error.JoinedRootWritable;
+        if (c.chdir("/") != 0 or c.statfs("/", &fs) != 0) return error.JoinedRootFailed;
+        if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0) return error.JoinedRootWritable;
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
             .readonly = config.readonly,
@@ -61,6 +62,7 @@ pub fn prepare(config: InitConfig) !void {
             .rootless = config.rootless or config.new_user,
             .no_pivot = config.no_pivot,
             .container_hooks = config.container_hooks,
+            .device_nodes = config.device_nodes,
         });
     }
 

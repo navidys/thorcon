@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const c = @import("linux_c");
+const devnodes = @import("devnodes.zig");
 
 extern "c" fn pivot_root(
     new_root: [*:0]const u8,
@@ -303,7 +304,7 @@ fn propagationFlag(mode: Propagation) c_ulong {
     };
 }
 
-fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, rootless: bool) !void {
+fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes: []const devnodes.Node, rootless: bool) !void {
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
         if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
@@ -317,21 +318,24 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, rootle
 
         if (eq(std.mem.span(m.target), "/dev")) {
             if (rootless) {
-                for (device_mounts) |device| try applyMount(device);
-            } else try createDevices();
+                for (device_mounts) |device| {
+                    if (device.tree >= 0) try applyMount(device);
+                }
+            } else try createDevices(nodes);
             try createDeviceLinks();
         }
     }
+    for (nodes) |node| try node.install();
 }
 
 // The helper shares init's mount namespace but has its own filesystem
 // root. Keep absolute mount targets confined without switching init's root.
-fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, rootless: bool) !void {
+fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, nodes: []const devnodes.Node, rootless: bool) !void {
     const pid = c.fork();
     if (pid < 0) return error.MountFailed;
     if (pid == 0) {
         if (c.chroot(".") != 0 or c.chdir("/") != 0) c._exit(1);
-        applyMounts(mounts, device_mounts, rootless) catch |err| {
+        applyMounts(mounts, device_mounts, nodes, rootless) catch |err| {
             std.log.err("prepare mounts before createContainer: {s}", .{@errorName(err)});
             c._exit(1);
         };
@@ -350,6 +354,7 @@ pub const SetupOptions = struct {
     readonly_paths: []const []const u8 = &.{},
     readonly: bool,
     rootless: bool,
+    device_nodes: []const devnodes.Device = &.{},
     no_pivot: bool = false,
     container_hooks: ?@import("hooks.zig").Container = null,
 };
@@ -391,6 +396,39 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         if (m.filesystem == null) try cloneBind(m);
     }
 
+    const nodes = try std.heap.page_allocator.alloc(devnodes.Node, options.device_nodes.len);
+    defer std.heap.page_allocator.free(nodes);
+    for (nodes, options.device_nodes) |*node, d| node.* = .{ .device = d };
+    defer for (nodes) |node| {
+        if (node.tree >= 0) _ = c.close(node.tree);
+    };
+    for (nodes) |*node| {
+        const d = node.device;
+        for (mounts) |mount| {
+            const target = std.mem.span(mount.target);
+            if (eq(d.path, target)) return error.InvalidDevicePath;
+            if (std.mem.startsWith(u8, d.path, target) and d.path[target.len] == '/') {
+                // Never create a device inside a host bind or kernel filesystem.
+                if (mount.filesystem == null or !eq(std.mem.span(mount.filesystem.?), "tmpfs"))
+                    return error.InvalidDevicePath;
+            }
+        }
+        for (devices) |standard| {
+            if (eq(d.path, std.mem.span(standard.path)) and
+                ((d.type != .C and d.type != .U) or d.major != standard.major or d.minor != standard.minor))
+                return error.DeviceMismatch;
+        }
+        if (rootless and d.type != .P) {
+            var path: [4096]u8 = undefined;
+            const source = try std.fmt.bufPrintSentinel(&path, "{s}", .{d.path}, 0);
+            const host = for (devices) |standard| {
+                if ((d.type == .C or d.type == .U) and d.major == standard.major and d.minor == standard.minor)
+                    break standard.path;
+            } else source.ptr;
+            try node.pin(host);
+        }
+    }
+
     // Pin host devices before switching roots. User namespaces cannot mknod.
     var device_mounts: [devices.len]MountConfig = @splat(.{ .target = "" });
     defer for (device_mounts) |m| {
@@ -401,6 +439,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         if (!eq(std.mem.span(mount.target), "/dev")) continue;
 
         for (devices, &device_mounts) |device, *m| {
+            if (configured(nodes, device.path)) continue;
             m.* = .{ .source = device.path, .target = device.path };
             try cloneBind(m);
         }
@@ -441,7 +480,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     try changeDirectory(rootfs_path);
 
     if (options.container_hooks) |stage| {
-        if (mounts.len != 0) try mountBeforeHooks(mounts, &device_mounts, rootless);
+        if (mounts.len != 0 or nodes.len != 0) try mountBeforeHooks(mounts, &device_mounts, nodes, rootless);
         try stage.invoke();
     }
 
@@ -481,7 +520,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // User namespaces require visible procfs and sysfs mounts during setup.
     if (!options.no_pivot and !rootless) try detachOldRoot();
 
-    if (options.container_hooks == null) try applyMounts(mounts, &device_mounts, rootless);
+    if (options.container_hooks == null) try applyMounts(mounts, &device_mounts, nodes, rootless);
 
     if (old_root >= 0) {
         if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)
@@ -509,7 +548,7 @@ fn openNullDevice() !c_int {
     var info: c.struct_stat = undefined;
 
     if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
-        info.st_rdev != c.gnu_dev_makedev(1, 3)) return error.InvalidNullDevice;
+        info.st_rdev != c.thorcon_makedev(1, 3)) return error.InvalidNullDevice;
     return fd;
 }
 
@@ -730,14 +769,20 @@ const devices = [_]Device{
     },
 };
 
-fn createDevices() RootfsError!void {
+fn configured(nodes: []const devnodes.Node, path: [*:0]const u8) bool {
+    for (nodes) |node| if (eq(node.device.path, std.mem.span(path))) return true;
+    return false;
+}
+
+fn createDevices(nodes: []const devnodes.Node) RootfsError!void {
     for (devices) |device| {
+        if (configured(nodes, device.path)) continue;
         try createDevice(device);
     }
 }
 
 fn createDevice(device: Device) RootfsError!void {
-    const dev = c.gnu_dev_makedev(
+    const dev = c.thorcon_makedev(
         device.major,
         device.minor,
     );

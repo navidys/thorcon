@@ -6,6 +6,7 @@ on:
 
 env:
   ZIG_VERSION: '0.17.1'
+  GO_VERSION: '1.26.8'
 
 jobs:
   pre-commit:
@@ -22,18 +23,23 @@ jobs:
       - uses: codespell-project/actions-codespell@master
         with:
           check_filenames: true
-          skip: ./.git,./zig-out,./zig-pkg,tutorial
+          skip: ./tests/oci-runtime-tests,./.git,./zig-out,./zig-pkg,tutorial
           ignore_words_list: ACCES
 
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [ "x86_64", "aarch64" ]
+        libc: [ "gnu", "musl" ]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: |
-          make build
+          make build.${{ matrix.arch }}.${{ matrix.libc }}
+          file bin/thorcon-${{ matrix.arch }}-linux-${{ matrix.libc }}
 
   fmt:
     runs-on: ubuntu-latest
@@ -44,6 +50,21 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       - run: |
           make fmt
+
+  oci_runtime_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - run: make test.oci
+
 
   unit_test:
     runs-on: ubuntu-latest

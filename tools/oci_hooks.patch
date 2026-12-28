@@ -1,0 +1,48 @@
+--- hooks.go
++++ hooks.go
+@@ -6 +5,0 @@
+-	"os/exec"
+@@ -20,0 +20,5 @@
++	bundle, err := util.PrepareBundle()
++	if err != nil {
++		util.Fatal(err)
++	}
++	defer os.RemoveAll(bundle)
+@@ -23 +27,2 @@
+-		Actions: util.LifecycleActionCreate | util.LifecycleActionStart | util.LifecycleActionDelete,
++		BundleDir: bundle,
++		Actions:   util.LifecycleActionCreate | util.LifecycleActionStart | util.LifecycleActionDelete,
+@@ -72,2 +77 @@
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
+-			return nil
++			return util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
+@@ -77,6 +81,7 @@
+-	err := util.RuntimeLifecycleValidate(config)
+-	outputData, _ := os.ReadFile(output)
+-	if err == nil && string(outputData) != "pre-start1 called\npre-start2 called\npost-start1\npost-start2\npost-stop1\npost-stop2\n" {
+-		err = specerror.NewError(specerror.PosixHooksCalledInOrder, fmt.Errorf("Hooks MUST be called in the listed order"), rspec.Version)
+-		diagnostic := map[string]string{
+-			"error": err.Error(),
++	err = util.RuntimeLifecycleValidate(config)
++	const expected = "pre-start1 called\npre-start2 called\npost-start1 called\npost-start2 called\npost-stop1 called\npost-stop2 called\n"
++	if err == nil {
++		var data []byte
++		data, err = os.ReadFile(output)
++		if err == nil && string(data) != expected {
++			err = fmt.Errorf("expected %q, got %q", expected, data)
+@@ -84,11 +88,0 @@
+-		_ = t.YAML(diagnostic)
+-	} else {
+-		diagnostic := map[string]string{
+-			"error": err.Error(),
+-		}
+-		if e, ok := err.(*exec.ExitError); ok {
+-			if len(e.Stderr) > 0 {
+-				diagnostic["stderr"] = string(e.Stderr)
+-			}
+-		}
+-		_ = t.YAML(diagnostic)
+@@ -96 +90,2 @@
+-
++	util.SpecErrorOK(t, err == nil, specerror.NewError(specerror.PosixHooksCalledInOrder,
++		fmt.Errorf("Hooks MUST be called in the listed order"), rspec.Version), err)

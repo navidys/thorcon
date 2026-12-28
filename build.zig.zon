@@ -1,6 +1,6 @@
 .{
     .name = .thorcon,
-    .version = "0.0.0",
+    .version = "0.3.0-dev",
     .fingerprint = 0xb94660b48a872fcb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

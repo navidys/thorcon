@@ -6,19 +6,39 @@ ZIG_CACHE_DIR := "./zig-cache/"
 ZIG_CACHE_HIDDEN_DIR := "./.zig-cache/"
 ZIG_TEST_DIR := "./tests/"
 ZIG_TEST_OUT_DIR := "./test-out/"
+ZOG_PKG = "./zig-pkg"
+LOG_DIR = "./log/"
 ZIG_KCOV_DIR := "./.coverage/"
 PKG_MANAGER ?= $(shell command -v dnf yum|head -n1)
 PRE_COMMIT = $(shell command -v bin/venv/bin/pre-commit ~/.local/bin/pre-commit pre-commit | head -n1)
 SELINUXOPT ?= $(shell test -x /usr/sbin/selinuxenabled && selinuxenabled && echo -Z)
 DESTDIR = /usr/bin
 RELEASE_MODE = -Doptimize=ReleaseSafe
+VERSION_FLAG = $(if $(VERSION),-Dversion="$(VERSION)")
 BENCHMARK_DIR = /tmp/thorcon_benchmark_dir/
+CPU_ARCH ?=
+ABI ?= musl
+LINUX_BUILDS := build.x86_64.gnu build.x86_64.musl build.aarch64.gnu build.aarch64.musl
 
 .PHONY: build
-build: ## Build binary
-	$(ZIG) build $(RELEASE_MODE)
+build: ## Build bin/thorcon (CPU_ARCH defaults to host, ABI defaults to musl)
+	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) $(if $(CPU_ARCH),-Dcpu_arch=$(CPU_ARCH)) -Dabi=$(ABI)
 	@mkdir -p $(BIN)
 	@cp -f $(ZIG_OUT)/bin/$(TARGET) $(BIN)
+
+.PHONY: build.all $(LINUX_BUILDS)
+build.all: $(LINUX_BUILDS) ## Build all four Linux binaries in bin/
+
+build.x86_64.gnu:   ## Build Linux x86_64 with glibc
+build.x86_64.musl:  ## Build Linux x86_64 with musl
+build.aarch64.gnu:  ## Build Linux ARM64 with glibc
+build.aarch64.musl: ## Build Linux ARM64 with musl
+
+# Separate install prefixes keep parallel builds independent of bin/thorcon.
+$(LINUX_BUILDS): build.%:
+	$(ZIG) build $(RELEASE_MODE) $(VERSION_FLAG) -Dtarget=$(subst .,-linux-,$*) --prefix $(ZIG_OUT)$*
+	@mkdir -p $(BIN)
+	@cp -f $(ZIG_OUT)$*/bin/$(TARGET) $(BIN)$(TARGET)-$(subst .,-linux-,$*)
 
 .PHONY: docs
 docs: ## Generate documentations
@@ -32,6 +52,8 @@ clean:
 	@rm -rf $(ZIG_KCOV_DIR)
 	@rm -rf $(ZIG_TEST_OUT_DIR)
 	@rm -rf $(BIN)
+	@rm -rf $(ZOG_PKG)
+	@rm -rf $(LOG_DIR)
 
 .PHONY: install
 install:    ## Install binary
@@ -77,6 +99,10 @@ install.tools: .install.pre-commit .install.codespell .install.kcov .install.hyp
 test: ## Run unit tests
 	$(ZIG) build test
 
+.PHONY: test.oci
+test.oci: build ## Run OCI runtime tool tests
+	bash tools/oci_runtime_tests.sh
+
 .PHONY: coverage
 coverage: test ## Measure unit tests and CLI help against the Thorcon executable
 	$(ZIG) build cov
@@ -109,7 +135,7 @@ fmt: ## Check formatting
 .PHONY: codespell
 codespell: ## Run codespell
 	@echo "running codespell"
-	@codespell -S ./.git,./zig-out,./zig-pkg,tutorial -L 'ACCES'
+	@codespell -S ./tests/oci-runtime-tests,./.git,./zig-out,./zig-pkg,tutorial -L 'ACCES'
 
 _HLP_TGTS_RX = '^[[:print:]]+:.*?\#\# .*$$'
 _HLP_TGTS_CMD = grep -E $(_HLP_TGTS_RX) $(MAKEFILE_LIST)

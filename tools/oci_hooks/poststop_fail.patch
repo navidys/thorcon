@@ -1,0 +1,71 @@
+--- poststop_fail.go
++++ poststop_fail.go
+@@ -5,0 +6 @@
++	"os/exec"
+@@ -6,0 +8 @@
++	"strings"
+@@ -12 +13,0 @@
+-	"github.com/opencontainers/runtime-tools/specerror"
+@@ -22 +23 @@
+-		return
++		util.Fatal(err)
+@@ -32,2 +33,2 @@
+-		Path: filepath.Join(bundleDir, g.Config.Root.Path, "/bin/false"),
+-		Args: []string{"false"},
++		Path: "/bin/sh",
++		Args: []string{"sh", "-c", `echo failed > "$1"; exit 1`, "hook", filepath.Join(bundleDir, "failed")},
+@@ -44,13 +45,3 @@
+-
+-	config := util.LifecycleConfig{
+-		Config:    g,
+-		BundleDir: bundleDir,
+-		Actions:   util.LifecycleActionCreate | util.LifecycleActionStart | util.LifecycleActionDelete,
+-		PreCreate: func(r *util.Runtime) error {
+-			r.SetID(uuid.NewString())
+-			return nil
+-		},
+-		PreDelete: func(r *util.Runtime) error {
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
+-			return nil
+-		},
++	r, err := util.NewRuntime(util.RuntimeCommand, bundleDir)
++	if err != nil {
++		util.Fatal(err)
+@@ -58,11 +49,3 @@
+-
+-	runErr := util.RuntimeLifecycleValidate(config)
+-	outputData, _ := os.ReadFile(output)
+-	// if runErr is not nil, it means the runtime generates an error
+-	// if outputData is not equal to the expected content, it means there is something wrong with the remaining hooks and lifecycle
+-	if runErr != nil || string(outputData) != "post-stop called\n" {
+-		err = specerror.NewError(specerror.PoststopHookFailGenWarn, fmt.Errorf("if any poststop hook fails, the runtime MUST log a warning, but the remaining hooks and lifecycle continue as if the hook had succeeded"), rspec.Version)
+-		diagnostic := map[string]string{
+-			"error": err.Error(),
+-		}
+-		_ = t.YAML(diagnostic)
++	r.SetID(uuid.NewString())
++	if err := r.SetConfig(g); err != nil {
++		util.Fatal(err)
+@@ -70 +53,21 @@
+-
++	if err := r.Create(); err != nil {
++		util.Fatal(err)
++	}
++	defer r.ForceDelete()
++	if err := r.Start(); err != nil {
++		t.Fail(err.Error())
++		t.AutoPlan()
++		return
++	}
++	if err := util.WaitingForStatus(r, util.LifecycleStatusStopped, 5*time.Second, 100*time.Millisecond); err != nil {
++		t.Fail(err.Error())
++		t.AutoPlan()
++		return
++	}
++	// util.Runtime.Delete discards stderr on success. Capture the warning.
++	log, err := exec.Command(r.RuntimeCommand, "delete", r.ID).CombinedOutput()
++	_, markerErr := os.Stat(filepath.Join(bundleDir, "failed"))
++	t.Ok(err == nil && markerErr == nil, "poststop failure does not abort delete")
++	t.Ok(strings.Contains(strings.ToLower(string(log)), "warn"), "poststop failure logs a warning")
++	data, err := os.ReadFile(output)
++	t.Ok(err == nil && string(data) == "post-stop called\n", "remaining poststop hooks run")

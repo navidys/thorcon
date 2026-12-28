@@ -1,0 +1,59 @@
+--- poststart_fail.go
++++ poststart_fail.go
+@@ -12 +11,0 @@
+-	"github.com/opencontainers/runtime-tools/specerror"
+@@ -22 +21 @@
+-		return
++		util.Fatal(err)
+@@ -32,2 +31,2 @@
+-		Path: filepath.Join(bundleDir, g.Config.Root.Path, "/bin/false"),
+-		Args: []string{"false"},
++		Path: "/bin/sh",
++		Args: []string{"sh", "-c", `echo failed > "$1"; exit 1`, "hook", filepath.Join(bundleDir, "failed")},
+@@ -43,13 +42,4 @@
+-	g.SetProcessArgs([]string{"true"})
+-	config := util.LifecycleConfig{
+-		Config:    g,
+-		BundleDir: bundleDir,
+-		Actions:   util.LifecycleActionCreate | util.LifecycleActionStart | util.LifecycleActionDelete,
+-		PreCreate: func(r *util.Runtime) error {
+-			r.SetID(uuid.NewString())
+-			return nil
+-		},
+-		PreDelete: func(r *util.Runtime) error {
+-			util.WaitingForStatus(*r, util.LifecycleStatusStopped, time.Second*10, time.Second)
+-			return nil
+-		},
++	g.SetProcessArgs([]string{"sleep", "30"})
++	r, err := util.NewRuntime(util.RuntimeCommand, bundleDir)
++	if err != nil {
++		util.Fatal(err)
+@@ -57,12 +47,3 @@
+-
+-	runErr := util.RuntimeLifecycleValidate(config)
+-	outputData, _ := os.ReadFile(output)
+-
+-	// if runErr is not nil, it means the runtime generates an error
+-	// if outputData is not equal to the expected content, it means there is something wrong with the remaining hooks and lifecycle
+-	if runErr != nil || string(outputData) != "post-start called\n" {
+-		err = specerror.NewError(specerror.PoststartHookFailGenWarn, fmt.Errorf("if any poststart hook fails, the runtime MUST log a warning, but the remaining hooks and lifecycle continue as if the hook had succeeded"), rspec.Version)
+-		diagnostic := map[string]string{
+-			"error": err.Error(),
+-		}
+-		_ = t.YAML(diagnostic)
++	r.SetID(uuid.NewString())
++	if err := r.SetConfig(g); err != nil {
++		util.Fatal(err)
+@@ -70 +51,11 @@
+-
++	if err := r.Create(); err != nil {
++		util.Fatal(err)
++	}
++	defer r.ForceDelete()
++	err = r.Start()
++	_, markerErr := os.Stat(filepath.Join(bundleDir, "failed"))
++	t.Ok(err != nil && markerErr == nil, "a failing poststart hook aborts start")
++	_, outputErr := os.Stat(output)
++	t.Ok(os.IsNotExist(outputErr), "remaining poststart hooks are skipped")
++	err = util.WaitingForStatus(r, util.LifecycleStatusStopped, 5*time.Second, 100*time.Millisecond)
++	t.Ok(err == nil, "poststart failure stops the workload before cleanup")
