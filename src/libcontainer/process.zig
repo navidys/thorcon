@@ -20,6 +20,8 @@ const libc = struct {
 };
 
 pub const ProcessConfig = struct {
+    descriptors_protected: bool = false,
+    late_seccomp: ?@import("seccomp.zig").Program = null,
     preserve_fds: u32 = 0,
     // Usually OCI process.args[0]. May be absolute, relative, or a name
     // to resolve through the OCI process.env PATH.
@@ -48,10 +50,10 @@ const exit_not_found: c_int = 127;
 /// so the create readiness protocol can report initialization errors.
 pub fn prepare(config: ProcessConfig) ProcessError!void {
     try validate(config);
-    try prepareContext(config.cwd, config.preserve_fds);
+    try prepareContext(config.cwd, if (config.descriptors_protected) null else config.preserve_fds);
 }
 
-pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: u32) ProcessError!void {
+pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: ?u32) ProcessError!void {
     // Run this after pivot_root and dropping to the requested UID/GID
     // so relative paths and directory permissions are container-local.
     if (c.chdir(cwd) != 0) {
@@ -62,7 +64,7 @@ pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: u32) ProcessError!void {
 
     // Mark all other inherited descriptors CLOEXEC, without closing the
     // create readiness socket or the start-gate listener prematurely.
-    const fd_errno = protectDescriptors(preserve_fds);
+    const fd_errno = if (preserve_fds) |count| protectDescriptors(count) else 0;
 
     if (fd_errno != 0) {
         std.log.err("close_range(CLOEXEC) failed: errno={d}", .{fd_errno});
@@ -81,8 +83,9 @@ pub fn execAfterStart(
     ticket: *sync.ExecTicket,
 ) noreturn {
     // The accepted ticket must remain open until exec or explicit error.
-    // Reapply CLOEXEC in case any new descriptors were opened during setup.
-    const fd_errno = protectDescriptors(config.preserve_fds);
+    // An early filter may deny close_range. In that case all internal
+    // descriptors were protected before loading it and accept4 uses CLOEXEC.
+    const fd_errno = if (config.descriptors_protected) 0 else protectDescriptors(config.preserve_fds);
 
     if (fd_errno != 0) {
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
@@ -101,6 +104,9 @@ pub fn execAfterStart(
         .{ config.path, c.getpid() },
     );
 
+    if (config.late_seccomp) |filter| {
+        filter.install() catch failStart(config, ticket, "seccomp", c.EPERM, exit_not_executable);
+    }
     // execvp ultimately uses execve, preserving this PID. It also gives
     // OCI args[0] execvp-compatible search semantics, including normal
     // libc handling of ENOEXEC scripts.

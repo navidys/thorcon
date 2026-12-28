@@ -132,6 +132,7 @@ const Target = struct {
     rootfd: c_int = -1,
     cgfd: c_int = -1,
     no_new_privileges: bool,
+    seccomp: ?@import("seccomp.zig").Program = null,
     label_proc: c_int = -1,
     mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
@@ -388,10 +389,13 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         const current = try std.fmt.parseInt(u64, try field(status, label), 16);
         @field(t.capabilities, name) = @field(rec.capabilities, name) & current;
     }
-    // Joining namespaces does not copy a target's seccomp filter.
-    // Refuse already-filtered workloads rather than silently bypassing it.
-    if (!std.mem.eql(u8, try field(status, "Seccomp:"), "0"))
-        return error.ExecSeccompUnsupported;
+    // Joining namespaces cannot reproduce filters stacked by the workload.
+    const mode = try field(status, "Seccomp:");
+    if (rec.seccomp) |filter| {
+        if (!std.mem.eql(u8, mode, "2") or !std.mem.eql(u8, try field(status, "Seccomp_filters:"), "1"))
+            return error.ExecSeccompUnsupported;
+        t.seccomp = filter;
+    } else if (!std.mem.eql(u8, mode, "0")) return error.ExecSeccompUnsupported;
     // Pin host procfs before entering the target mount namespace.
     const host_proc = c.open("/proc/self", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
 
@@ -597,6 +601,13 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     rlimit.apply(target.rlimits) catch childFail("apply exec rlimits", 125);
 
     const id = target.identity;
+    const nnp = config.noNewPrivileges(target.no_new_privileges);
+    if (!nnp) {
+        if (target.seccomp) |filter| {
+            if (process.protectDescriptors(config.preserve_fds) != 0) childFail("protect exec descriptors", 125);
+            filter.install() catch childFail("install exec seccomp", 125);
+        }
+    }
     target.capabilities.prepare(id.uid) catch childFail("prepare exec capabilities", 125);
 
     if ((!target.groups_locked and c.setgroups(id.groups.len, id.groups.ptr) != 0) or
@@ -604,7 +615,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         c.setresuid(id.uid, id.uid, id.uid) != 0)
         childFail("set exec credentials", 125);
     target.capabilities.apply(id.uid) catch childFail("apply exec capabilities", 125);
-    if (config.noNewPrivileges(target.no_new_privileges))
+    if (nnp)
         prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
 
     if (config.spec) |spec| {
@@ -621,6 +632,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     _ = c.close(life_fd);
 
     const proc = process.ProcessConfig{
+        .descriptors_protected = target.seccomp != null and !nnp,
         .preserve_fds = config.preserve_fds,
         .path = config.argv[0].?,
         .argv = config.argv,
@@ -636,6 +648,9 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     if (config.tty and c.setenv("TERM", "xterm", 0) != 0)
         childFail("setenv(TERM)", 125);
 
+    if (nnp) {
+        if (target.seccomp) |filter| filter.install() catch childFail("install exec seccomp", 125);
+    }
     if (config.detach) {
         // Keep host stderr for setup diagnostics only. stdin is already /dev/null.
         if (config.spec == null and (c.dup2(0, 1) < 0 or c.dup2(0, 2) < 0)) childFail("detach stdio", 125);

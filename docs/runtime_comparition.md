@@ -226,10 +226,10 @@ Thorcon's `exec --process` implementation targets the detached OCI monitor workf
 
 | Feature or behaviour | Thorcon | crun | youki | runc |
 |---|---|---|---|---|
-| Enforce OCI `linux.seccomp` profiles | ❌ | ✅ | 🟡 | ✅ |
-| Default action and per-syscall rules | ❌ | ✅ | 🟡 | ✅ |
-| Filter by syscall arguments | ❌ | ✅ | 🟡 | ✅ |
-| Architecture-specific filtering | ❌ | ✅ | 🟡 | ✅ |
+| Enforce OCI `linux.seccomp` profiles | ✅ | ✅ | 🟡 | ✅ |
+| Default action and per-syscall rules | ✅ | ✅ | 🟡 | ✅ |
+| Filter by syscall arguments | ✅ | ✅ | 🟡 | ✅ |
+| Architecture-specific filtering | ✅ | ✅ | 🟡 | ✅ |
 | User notification (`SCMP_ACT_NOTIFY`) | ❌ | ✅ | 🟡 | ✅ |
 | Report seccomp support through `features` | ❌ | ✅ | ❌ | ✅ |
 
@@ -285,7 +285,6 @@ These priorities reflect the scope of this comparison.
 
 | Priority | Feature | Benefit |
 |---|---|---|
-| P0 | OCI seccomp enforcement for init and exec | Apply requested syscall restrictions throughout the container lifecycle |
 | P0 | Complete SELinux support | Stronger isolation and Fedora/Podman compatibility |
 | P0 | OCI sysctl configuration | Better compatibility with container managers |
 | P0 | Complete OCI exec process configuration | Improved Podman and Docker interoperability |

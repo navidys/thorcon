@@ -167,8 +167,8 @@ COMMANDS:
 | Namespace join        | Joining existing namespaces during creation           | ✅    |
 | Capabilities          | Configure Linux capabilities                          | ✅    |
 | Hooks                 | Add custom processing during container creation       | ✅    |
-| Seccomp               | Filtering system calls                                |       |
-| Compliance            | Compliance with OCI Runtime Spec	                    | 57/58 [compliance](docs/OCI_runtime_compliance.md) |
+| Seccomp               | Filtering system calls                                | ✅    |
+| Compliance            | Compliance with OCI Runtime Spec	                    | ✅    |
 | CRIU Integration      | Functionality to checkpoint/restore containers        |       |
 | Podman                | Running via Podman                                    |       |
 | Docker                | Running via Docker                                    |       |

@@ -44,3 +44,4 @@ struct timespec { long tv_sec, tv_nsec; };
 static inline dev_t thorcon_makedev(unsigned int major_id, unsigned int minor_id) {
     return makedev(major_id, minor_id);
 }
+#include <seccomp.h>

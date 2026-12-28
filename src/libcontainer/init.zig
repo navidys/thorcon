@@ -28,6 +28,7 @@ pub const InitConfig = struct {
     credentials: credentials.CredentialsConfig,
     capabilities: @import("capabilities.zig").Sets = .{},
     no_new_privileges: bool = false,
+    seccomp: ?@import("seccomp.zig").Program = null,
     rlimits: []const rlimit.Limit = &.{},
 
     // Optional host console connection inherited from runtime.zig.
@@ -80,6 +81,14 @@ pub fn prepare(config: InitConfig) !void {
         if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
             return error.NoNewPrivilegesFailed;
     }
+    // Without no_new_privs the kernel requires CAP_SYS_ADMIN to attach.
+    if (!config.no_new_privileges) {
+        if (config.seccomp) |filter| {
+            if (process.protectDescriptors(if (config.process) |proc| proc.preserve_fds else 0) != 0)
+                return error.FileDescriptorSetupFailed;
+            try filter.install();
+        }
+    }
     try config.capabilities.prepare(config.credentials.uid);
     try credentials.applyMapped(config.credentials, config.groups_locked);
     try config.capabilities.apply(config.credentials.uid);
@@ -89,7 +98,7 @@ pub fn prepare(config: InitConfig) !void {
     if (config.process) |proc| {
         try process.prepare(proc);
     } else {
-        try process.prepareContext("/", 0);
+        try process.prepareContext("/", if (config.seccomp != null and !config.no_new_privileges) null else 0);
     }
 }
 

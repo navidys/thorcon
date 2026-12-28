@@ -50,7 +50,8 @@ jobs:
         run: |
           make "build.$ARCH.$LIBC" VERSION="$VERSION"
           install -Dm755 "bin/thorcon-$ARCH-linux-$LIBC" package/thorcon
-          tar -czf "thorcon-$VERSION-linux-$ARCH-$LIBC.tar.gz" README.md LICENSE -C package thorcon
+          install -Dm644 "zig-out/$ARCH.$LIBC/share/licenses/libseccomp/LICENSE" package/LICENSE.libseccomp
+          tar -czf "thorcon-$VERSION-linux-$ARCH-$LIBC.tar.gz" README.md LICENSE -C package thorcon LICENSE.libseccomp
 
       - uses: actions/upload-artifact@v7
         with:
@@ -86,7 +87,7 @@ jobs:
             exit 1
           fi
           for archive in "${archives[@]}"; do
-            tar -tzf "$archive" thorcon README.md LICENSE > /dev/null
+            tar -tzf "$archive" thorcon README.md LICENSE LICENSE.libseccomp > /dev/null
           done
           sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS

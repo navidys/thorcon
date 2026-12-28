@@ -107,11 +107,54 @@ pub fn build(b: *std.Build) void {
     }) });
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
-    const bindings = b.addTranslateC(.{
+    const seccomp = b.dependency("libseccomp", .{});
+    b.getInstallStep().dependOn(&b.addInstallFile(seccomp.path("LICENSE"), "share/licenses/libseccomp/LICENSE").step);
+    const filter = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    filter.addIncludePath(seccomp.path("include"));
+    const headers = b.addWriteFiles();
+    _ = headers.add("configure.h", "#define HAVE_LINUX_SECCOMP_H 1\n");
+    filter.addIncludePath(headers.getDirectory());
+    filter.addCSourceFiles(.{ .root = seccomp.path("src"), .files = &.{
+        "api.c",
+        "arch-aarch64.c",
+        "arch-arm.c",
+        "arch-loongarch64.c",
+        "arch-m68k.c",
+        "arch-mips.c",
+        "arch-mips64.c",
+        "arch-mips64n32.c",
+        "arch-parisc.c",
+        "arch-parisc64.c",
+        "arch-ppc.c",
+        "arch-ppc64.c",
+        "arch-riscv64.c",
+        "arch-s390.c",
+        "arch-s390x.c",
+        "arch-sh.c",
+        "arch-x32.c",
+        "arch-x86.c",
+        "arch-x86_64.c",
+        "arch.c",
+        "db.c",
+        "gen_bpf.c",
+        "gen_pfc.c",
+        "hash.c",
+        "helper.c",
+        "syscalls.c",
+        "syscalls.perf.c",
+        "system.c",
+    } });
+    const library = b.addLibrary(.{ .name = "seccomp", .linkage = .static, .root_module = filter });
+    lib_mod.linkLibrary(library);
+    libcontainer_unit_tests.root_module.linkLibrary(library);
+
+    const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/linux.h"),
         .target = target,
         .optimize = optimize,
-    }).createModule();
+    });
+    translate.addIncludePath(seccomp.path("include"));
+    const bindings = translate.createModule();
     for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module, exe.root_module }) |mod| {
         mod.addImport("linux_c", bindings);
     }
