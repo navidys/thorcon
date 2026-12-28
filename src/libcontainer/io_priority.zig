@@ -3,7 +3,8 @@ const linux = std.os.linux;
 const oci = @import("ocispec").runtime;
 
 fn encode(spec: oci.LinuxIOPriority) !usize {
-    if (spec.priority < 0 or spec.priority > 7) return error.InvalidIoPriority;
+    if (spec.priority < 0 or spec.priority > 7)
+        return error.InvalidIoPriority;
 
     const class: usize = switch (spec.class) {
         .IoprioClassRt => 1,
@@ -15,7 +16,8 @@ fn encode(spec: oci.LinuxIOPriority) !usize {
 }
 
 pub fn validate(spec: ?oci.LinuxIOPriority) !void {
-    if (spec) |value| _ = try encode(value);
+    if (spec) |value|
+        _ = try encode(value);
 }
 
 pub fn apply(spec: ?oci.LinuxIOPriority) !void {

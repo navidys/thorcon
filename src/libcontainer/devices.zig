@@ -24,6 +24,7 @@ pub const defaults = [_]Rule{
 // restrict access or override a filter inherited from an ancestor.
 pub fn requiresFilter(rules: []const Rule) bool {
     for (rules) |rule| if (!rule.allow) return true;
+
     return false;
 }
 
@@ -40,14 +41,18 @@ test "only policies containing a denial need a local device filter" {
 // Only the single unqualified rule emitted by rootless Podman qualifies.
 // OCI does not identify which caller supplied an identical rule.
 pub fn canInherit(rootless: bool, rules: []const Rule, err: anyerror) bool {
-    if (!rootless or err != error.PermissionDenied or rules.len != 1) return false;
+    if (!rootless or err != error.PermissionDenied or rules.len != 1)
+        return false;
+
     const rule = rules[0];
+
     return !rule.allow and rule.type == null and rule.major == null and rule.minor == null and
         std.mem.eql(u8, rule.access orelse return false, "rwm");
 }
 
 test "device inheritance excludes targeted policies and other BPF failures" {
     const deny: Rule = .{ .allow = false, .access = "rwm" };
+
     try std.testing.expect(!canInherit(false, &.{deny}, error.PermissionDenied));
     try std.testing.expect(canInherit(true, &.{deny}, error.PermissionDenied));
     try std.testing.expect(!canInherit(true, &.{deny}, error.InvalidProgram));
@@ -75,21 +80,28 @@ fn permissions(rule: Rule) !i32 {
         };
     }
 
-    if (mask == 0) return error.InvalidDeviceAccess;
+    if (mask == 0)
+        return error.InvalidDeviceAccess;
+
     return mask;
 }
 
 pub fn validate(rules: []const Rule) !void {
-    if (rules.len > 1020) return error.TooManyDeviceRules;
+    if (rules.len > 1020)
+        return error.TooManyDeviceRules;
 
     for (rules) |rule| {
-        if (rule.type == .P) return error.InvalidDeviceType;
+        if (rule.type == .P)
+            return error.InvalidDeviceType;
+
         if (rule.major) |n| {
-            if (n < -1 or n > 4095) return error.InvalidDeviceNumber;
+            if (n < -1 or n > 4095)
+                return error.InvalidDeviceNumber;
         }
 
         if (rule.minor) |n| {
-            if (n < -1 or n > 1048575) return error.InvalidDeviceNumber;
+            if (n < -1 or n > 1048575)
+                return error.InvalidDeviceNumber;
         }
 
         _ = try permissions(rule);
@@ -118,6 +130,7 @@ fn compile(buf: []Insn, rules: []const Rule) ![]const Insn {
         buf[n] = Insn.mov(.r6, .r0);
         buf[n + 1] = Insn.mov(.r0, 0);
         n += 2;
+
         break;
     }
 
@@ -128,6 +141,7 @@ fn compile(buf: []Insn, rules: []const Rule) ![]const Insn {
     buf[n + 3] = Insn.exit();
     buf[n + 4] = Insn.mov(.r0, 1);
     buf[n + 5] = Insn.exit();
+
     return buf[0 .. n + 6];
 }
 
@@ -138,6 +152,7 @@ fn emitRules(buf: []Insn, offset: usize, rules: []const Rule) !usize {
         if (blanketDeny(rule)) {
             buf[n] = Insn.alu_or(.r0, .r6);
             n += 1;
+
             continue;
         }
 
@@ -167,7 +182,12 @@ fn emitRules(buf: []Insn, offset: usize, rules: []const Rule) !usize {
         // A mismatched selector skips this rule's permission change.
         for (start..n) |i| buf[i].off = @intCast(n - i);
         const mask = try permissions(rule);
-        buf[n] = if (rule.allow) Insn.alu_and(.r0, 7 ^ mask) else Insn.alu_or(.r0, mask);
+
+        buf[n] = if (rule.allow)
+            Insn.alu_and(.r0, 7 ^ mask)
+        else
+            Insn.alu_or(.r0, mask);
+
         n += 1;
     }
 
@@ -179,7 +199,9 @@ pub fn attach(fd: c_int, rules: []const Rule) !void {
     var buffer: [4096 + 4 * defaults.len + 2]Insn = undefined;
     const program = try compile(&buffer, rules);
     const prog_fd = try bpf.prog_load(.cgroup_device, program, null, "GPL", 0, 0);
+
     defer _ = linux.close(prog_fd);
+
     var attr = bpf.Attr{ .prog_attach = .{
         .target_fd = fd,
         .attach_bpf_fd = prog_fd,
@@ -194,6 +216,7 @@ pub fn attach(fd: c_int, rules: []const Rule) !void {
         .PERM, .ACCES => return error.PermissionDenied,
         else => |err| {
             std.log.err("BPF_PROG_ATTACH failed: {s}", .{@tagName(err)});
+
             return error.DeviceAttachFailed;
         },
     }

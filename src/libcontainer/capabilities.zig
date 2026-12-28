@@ -55,6 +55,7 @@ fn mask(caps: ?[]const oci.Capability) u64 {
     var bits: u64 = 0;
 
     for (caps orelse &.{}) |cap| bits |= @as(u64, 1) << number(cap);
+
     return bits;
 }
 
@@ -62,9 +63,14 @@ pub fn parseNames(arena: std.mem.Allocator, names: []const []const u8) !u64 {
     var bits: u64 = 0;
 
     for (names) |name| {
-        const full = if (std.mem.startsWith(u8, name, "CAP_")) name else try std.fmt.allocPrint(arena, "CAP_{s}", .{name});
+        const full = if (std.mem.startsWith(u8, name, "CAP_"))
+            name
+        else
+            try std.fmt.allocPrint(arena, "CAP_{s}", .{name});
+
         const json = try std.json.Stringify.valueAlloc(arena, full, .{});
         const cap = std.json.parseFromSliceLeaky(oci.Capability, arena, json, .{}) catch return error.InvalidCapability;
+
         bits |= @as(u64, 1) << number(cap);
     }
 
@@ -86,8 +92,12 @@ pub const Sets = struct {
             @field(sets, name) = mask(@field(caps, name));
         }
 
-        if (sets.effective & ~sets.permitted != 0) return error.InvalidEffectiveCapabilities;
-        if (sets.ambient & ~(sets.inheritable & sets.permitted) != 0) return error.InvalidAmbientCapabilities;
+        if (sets.effective & ~sets.permitted != 0)
+            return error.InvalidEffectiveCapabilities;
+
+        if (sets.ambient & ~(sets.inheritable & sets.permitted) != 0)
+            return error.InvalidAmbientCapabilities;
+
         return sets;
     }
 
@@ -100,26 +110,32 @@ pub const Sets = struct {
             const result = linux.prctl(@backingInt(linux.PR.CAPBSET_READ), index, 0, 0, 0);
 
             if (linux.errno(result) == .INVAL) {
-                if (requested >> @intCast(index) != 0) return error.UnsupportedCapability;
+                if (requested >> @intCast(index) != 0)
+                    return error.UnsupportedCapability;
+
                 break;
             }
 
             try check("PR_CAPBSET_READ", result);
+
             if (result != 0) present |= @as(u64, 1) << @intCast(index);
         }
 
-        if (self.bounding & ~present != 0) return error.CapabilityOutsideBoundingSet;
+        if (self.bounding & ~present != 0)
+            return error.CapabilityOutsideBoundingSet;
 
         try control(.CAP_AMBIENT, linux.PR.CAP_AMBIENT_CLEAR_ALL, 0);
 
         // Inheritable additions are constrained by the original bounding set.
         var header: Header = .{};
         var data: [2]Data = undefined;
+
         try check("capget", linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&data)));
 
         for (&data, 0..) |*word, i| {
             word.inheritable = @truncate(self.inheritable >> @intCast(i * 32));
         }
+
         try set(&data);
 
         var drop = present & ~self.bounding;
@@ -128,12 +144,15 @@ pub const Sets = struct {
             try control(.CAPBSET_DROP, @ctz(drop), 0);
         }
 
-        if (uid != 0 and self.permitted != 0) try control(.SET_KEEPCAPS, 1, 0);
+        if (uid != 0 and self.permitted != 0)
+            try control(.SET_KEEPCAPS, 1, 0);
     }
 
     // After setgroups/setgid/setuid, before the start gate and execve.
     pub fn apply(self: Sets, uid: u32) !void {
-        if (uid != 0 and self.permitted != 0) try control(.SET_KEEPCAPS, 0, 0);
+        if (uid != 0 and self.permitted != 0)
+            try control(.SET_KEEPCAPS, 0, 0);
+
         var data: [2]Data = undefined;
 
         for (&data, 0..) |*word, i| {
@@ -144,7 +163,9 @@ pub const Sets = struct {
                 .inheritable = @truncate(self.inheritable >> shift),
             };
         }
+
         try set(&data);
+
         var ambient = self.ambient;
 
         while (ambient != 0) : (ambient &= ambient - 1) {
@@ -155,6 +176,7 @@ pub const Sets = struct {
 
 fn set(data: *const [2]Data) !void {
     const header: Header = .{};
+
     try check("capset", linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(data)));
 }
 
@@ -167,6 +189,7 @@ fn check(op: []const u8, result: usize) !void {
 
     if (err != .SUCCESS) {
         std.log.err("{s} failed: {s}", .{ op, @tagName(err) });
+
         return error.CapabilityFailed;
     }
 }
@@ -177,8 +200,10 @@ test "OCI capability names cover Linux bits in both ABI words" {
     inline for (std.meta.tags(oci.Capability)) |cap| {
         const bit = @as(u64, 1) << number(cap);
         try std.testing.expect(all & bit == 0);
+
         all |= bit;
     }
+
     try std.testing.expectEqual((@as(u64, 1) << 41) - 1, all);
     try std.testing.expectEqual(@as(u64, 0x10000000020), mask(&.{ .Kill, .CheckpointRestore, .Kill }));
     try std.testing.expectEqual(@as(u64, 0x20000420), mask(&.{ .AuditWrite, .Kill, .NetBindService }));
@@ -186,6 +211,7 @@ test "OCI capability names cover Linux bits in both ABI words" {
 
 test "capabilities default to empty and validate effective and ambient subsets" {
     try std.testing.expectEqual(Sets{}, try Sets.fromSpec(null));
+
     var kill = [_]oci.Capability{.Kill};
     var caps = oci.LinuxCapabilities{
         .bounding = &kill,
@@ -194,12 +220,16 @@ test "capabilities default to empty and validate effective and ambient subsets" 
         .permitted = null,
         .ambient = null,
     };
+
     try std.testing.expectError(error.InvalidEffectiveCapabilities, Sets.fromSpec(caps));
+
     caps.permitted = &kill;
     caps.ambient = &kill;
     try std.testing.expectError(error.InvalidAmbientCapabilities, Sets.fromSpec(caps));
+
     caps.inheritable = &kill;
     try std.testing.expectEqual(32, (try Sets.fromSpec(caps)).ambient);
+
     caps.effective = null;
     caps.permitted = null;
     try std.testing.expectError(error.InvalidAmbientCapabilities, Sets.fromSpec(caps));
@@ -207,8 +237,11 @@ test "capabilities default to empty and validate effective and ambient subsets" 
 
 test "exec capability names accept optional prefix and reject unknown capabilities" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
+
     try std.testing.expectEqual(32, try parseNames(a, &.{ "CAP_KILL", "KILL" }));
     try std.testing.expectError(error.InvalidCapability, parseNames(a, &.{"UNKNOWN"}));
 }

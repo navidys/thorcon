@@ -13,7 +13,8 @@ fn parse(value: []const u8, mask: ?[]usize) !usize {
     while (parts.next()) |part| {
         const range = try resources.range(std.mem.trim(u8, part, " "));
 
-        if (range.last >= 8192) return error.InvalidCpuSet;
+        if (range.last >= 8192)
+            return error.InvalidCpuSet;
 
         words = @max(words, range.last / word_bits + 1);
 
@@ -33,6 +34,7 @@ fn setFor(a: std.mem.Allocator, cpus: ?[]const u8) ![]const usize {
     if (value.len == 0) return &.{};
 
     const mask = try a.alloc(usize, try parse(value, null));
+
     @memset(mask, 0);
     _ = try parse(value, mask);
 
@@ -64,9 +66,12 @@ pub fn apply(pid: linux.pid_t, mask: []const usize) !void {
 
 test "CPU lists include ranges and empty final affinity leaves placement unchanged" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     const affinity = try Affinity.init(a, .{ .initial = "0-2, 5,1024", .final = "" });
+
     try std.testing.expectEqual(39, affinity.initial[0]);
     try std.testing.expectEqual(1, affinity.initial[1024 / word_bits]);
     try std.testing.expectEqual(0, affinity.final.len);

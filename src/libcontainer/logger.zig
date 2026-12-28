@@ -14,13 +14,15 @@ var lifecycle_enabled = false;
 
 /// Keep normal CLI use quiet unless the caller requests diagnostics.
 pub fn lifecycle(action: []const u8, id: []const u8) void {
-    if (lifecycle_enabled) std.log.info("{s} container {s}", .{ action, id });
+    if (lifecycle_enabled)
+        std.log.info("{s} container {s}", .{ action, id });
 }
 
 fn parseLevel(name: []const u8) !Level {
     if (std.mem.eql(u8, name, "error")) return .err;
 
-    if (std.mem.eql(u8, name, "warning") or std.mem.eql(u8, name, "warn")) return .warn;
+    if (std.mem.eql(u8, name, "warning") or std.mem.eql(u8, name, "warn"))
+        return .warn;
 
     if (std.mem.eql(u8, name, "info")) return .info;
 
@@ -37,7 +39,9 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
     lifecycle_enabled = debug or level != null or kind != null or path != null;
     const name = path orelse return;
 
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidLogPath;
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null)
+        return error.InvalidLogPath;
+
     var buf: [4096]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.InvalidLogPath;
     const flags = c.O_WRONLY | c.O_APPEND | c.O_CREAT | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY;
@@ -60,7 +64,10 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
         return error.InvalidLogTarget;
 
     // Never accidentally turn a closed stdin/stdout/stderr into the log file.
-    destination = if (fd >= 3) fd else c.fcntl(fd, c.F_DUPFD_CLOEXEC, @as(c_int, 3));
+    destination = if (fd >= 3)
+        fd
+    else
+        c.fcntl(fd, c.F_DUPFD_CLOEXEC, @as(c_int, 3));
 
     if (destination < 0) {
         destination = 2;
@@ -93,7 +100,9 @@ pub fn diagnostic(diag: anytype, err: anyerror) error{CliDiagnosticReported} {
 fn timestamp(buf: []u8) []const u8 {
     var now: c.struct_timespec = undefined;
 
-    if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0 or now.tv_sec < 0) return "1970-01-01T00:00:00Z";
+    if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0 or now.tv_sec < 0)
+        return "1970-01-01T00:00:00Z";
+
     const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(now.tv_sec) };
     const year = epoch.getEpochDay().calculateYearDay();
     const date = year.calculateMonthDay();
@@ -116,7 +125,9 @@ fn render(writer: *std.Io.Writer, kind: Format, level: Level, msg: []const u8, t
     if (kind == .json) {
         try std.json.Stringify.value(.{ .level = name, .msg = msg, .time = time }, .{}, writer);
     } else {
-        if (time.len != 0) try writer.print("{s} ", .{time});
+        if (time.len != 0)
+            try writer.print("{s} ", .{time});
+
         try writer.print("{s}: ", .{name});
 
         for (msg) |byte| {
@@ -127,18 +138,26 @@ fn render(writer: *std.Io.Writer, kind: Format, level: Level, msg: []const u8, t
             }
         }
     }
+
     try writer.writeByte('\n');
 }
 
 pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
     if (@backingInt(level) > @backingInt(threshold)) return;
     const saved = std.c._errno().*;
+
     defer std.c._errno().* = saved;
+
     var message: [max_message]u8 = undefined;
     var text = std.Io.Writer.fixed(&message);
-    const prefix = if (scope == .default) "" else "(" ++ @tagName(scope) ++ ") ";
+    const prefix = if (scope == .default)
+        ""
+    else
+        "(" ++ @tagName(scope) ++ ") ";
+
     text.print(prefix ++ fmt, args) catch {
         const suffix = "... [truncated]";
+
         text.end = @min(text.end, message.len - suffix.len);
         text.writeAll(suffix) catch return;
     };
@@ -150,8 +169,13 @@ pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt
             if (byte.* >= 128) byte.* = '?';
         }
     }
+
     var clock: [32]u8 = undefined;
-    const time = if (format == .json or destination != 2) timestamp(&clock) else "";
+    const time = if (format == .json or destination != 2)
+        timestamp(&clock)
+    else
+        "";
+
     var buf: [max_record]u8 = undefined;
     var record = std.Io.Writer.fixed(&buf);
     render(&record, format, level, msg, time) catch return;
@@ -165,7 +189,9 @@ pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt
 
         if (n <= 0) {
             // A full or unavailable log must not hide a runtime failure.
-            if (destination != 2 and level == .err) _ = c.write(2, line.ptr, line.len);
+            if (destination != 2 and level == .err)
+                _ = c.write(2, line.ptr, line.len);
+
             break;
         }
         offset += @intCast(n);
@@ -177,9 +203,11 @@ test "JSON diagnostics are a single record with unambiguous level, timestamp and
     var writer = std.Io.Writer.fixed(&bytes);
     const msg = "path: \"a\\b\"\n\r\x00\tλ";
     const time = "2026-01-01T01:02:03.123456789Z";
+
     try render(&writer, .json, .warn, msg, time);
     try std.testing.expectEqual(1, std.mem.count(u8, writer.buffered(), "\n"));
     const record = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+
     defer record.deinit();
     try std.testing.expectEqualStrings(msg, record.value.object.get("msg").?.string);
     try std.testing.expectEqualStrings(time, record.value.object.get("time").?.string);
@@ -189,6 +217,7 @@ test "JSON diagnostics are a single record with unambiguous level, timestamp and
 test "text diagnostics keep stderr prefix and escape line breaks" {
     var bytes: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
+
     try render(&writer, .text, .err, "one\ntwo", "");
     try std.testing.expectEqualStrings("error: one\\ntwo\n", writer.buffered());
 }

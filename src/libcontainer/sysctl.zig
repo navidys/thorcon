@@ -19,7 +19,8 @@ fn pathFor(buf: *[max_path]u8, key: []const u8) ![:0]const u8 {
 
     // Accept dotted OCI names and slash-separated proc paths. In the
     // latter form an interface name may contain a literal dot.
-    if (std.mem.indexOfScalar(u8, key, '/') == null) std.mem.replaceScalar(u8, path, '.', '/');
+    if (std.mem.indexOfScalar(u8, key, '/') == null)
+        std.mem.replaceScalar(u8, path, '.', '/');
 
     var parts = std.mem.splitScalar(u8, path, '/');
 
@@ -45,34 +46,41 @@ fn isIpcKey(path: []const u8) bool {
 }
 
 fn validateEntry(path: []const u8, value: []const u8, ns: NamespaceConfig) !void {
-    if (value.len == 0 or value.len >= 4096) return error.InvalidSysctlValue;
+    if (value.len == 0 or value.len >= 4096)
+        return error.InvalidSysctlValue;
 
     for (value) |ch| {
-        if (ch == 0 or ch == '\n' or ch == '\r') return error.InvalidSysctlValue;
+        if (ch == 0 or ch == '\n' or ch == '\r')
+            return error.InvalidSysctlValue;
     }
 
     if (std.mem.startsWith(u8, path, "net/ipv4/") or std.mem.startsWith(u8, path, "net/ipv6/") or
         std.mem.startsWith(u8, path, "net/core/"))
     {
-        if (!ns.new_network) return error.SysctlRequiresNewNetworkNamespace;
+        if (!ns.new_network)
+            return error.SysctlRequiresNewNetworkNamespace;
 
         return;
     }
 
     if (std.mem.eql(u8, path, "kernel/domainname")) {
-        if (!ns.new_uts) return error.SysctlRequiresNewUtsNamespace;
+        if (!ns.new_uts)
+            return error.SysctlRequiresNewUtsNamespace;
 
-        if (value.len > 64) return error.InvalidSysctlValue;
+        if (value.len > 64)
+            return error.InvalidSysctlValue;
 
         if (ns.domainname) |domain| {
-            if (!std.mem.eql(u8, domain, value)) return error.ConflictingDomainname;
+            if (!std.mem.eql(u8, domain, value))
+                return error.ConflictingDomainname;
         }
 
         return;
     }
 
     if (std.mem.startsWith(u8, path, "fs/mqueue/") or isIpcKey(path)) {
-        if (!ns.new_ipc) return error.SysctlRequiresNewIpcNamespace;
+        if (!ns.new_ipc)
+            return error.SysctlRequiresNewIpcNamespace;
 
         return;
     }
@@ -89,7 +97,8 @@ pub fn configure(settings: ?Settings, ns: *NamespaceConfig) !void {
         const key = entry.key_ptr.*;
         const path = try pathFor(&buf, key);
 
-        if (!std.mem.eql(u8, path, key) and entries.map.contains(path)) return error.DuplicateSysctl;
+        if (!std.mem.eql(u8, path, key) and entries.map.contains(path))
+            return error.DuplicateSysctl;
 
         try validateEntry(path, entry.value_ptr.*, ns.*);
     }
@@ -108,15 +117,20 @@ fn domainName(entries: Settings) ?[]const u8 {
 pub fn openProc(settings: ?Settings) !c_int {
     const entries = settings orelse return -1;
 
-    if (entries.map.count() == 0 or (entries.map.count() == 1 and domainName(entries) != null)) return -1;
+    if (entries.map.count() == 0 or (entries.map.count() == 1 and domainName(entries) != null))
+        return -1;
 
     const fd = c.open("/proc", c.O_PATH | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
-    if (fd < 0) return error.OpenSysctlFailed;
+    if (fd < 0)
+        return error.OpenSysctlFailed;
+
     errdefer _ = c.close(fd);
+
     var fs: c.struct_statfs = undefined;
 
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x9fa0) return error.InvalidProcfs;
+    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x9fa0)
+        return error.InvalidProcfs;
 
     return fd;
 }
@@ -135,7 +149,9 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
 
         return error.OpenSysctlFailed;
     }
+
     const fd: c_int = @intCast(result);
+
     defer _ = c.close(fd);
 
     while (true) {
@@ -166,7 +182,8 @@ pub fn apply(proc: c_int, settings: Settings) !void {
     while (it.next()) |entry| {
         const path = try pathFor(&buf, entry.key_ptr.*);
 
-        if (std.mem.eql(u8, path, forward) or std.mem.eql(u8, path, "kernel/domainname")) continue;
+        if (std.mem.eql(u8, path, forward) or std.mem.eql(u8, path, "kernel/domainname"))
+            continue;
 
         try write(proc, path, entry.value_ptr.*);
     }
@@ -174,6 +191,7 @@ pub fn apply(proc: c_int, settings: Settings) !void {
 
 test "sysctl keys use relative procfs paths with no traversal or aliases" {
     var buf: [max_path]u8 = undefined;
+
     try std.testing.expectEqualStrings("net/ipv4/ip_forward", try pathFor(&buf, "net.ipv4.ip_forward"));
     try std.testing.expectEqualStrings("net/ipv4/conf/eth0.1/rp_filter", try pathFor(&buf, "net/ipv4/conf/eth0.1/rp_filter"));
 
@@ -184,6 +202,7 @@ test "sysctl keys use relative procfs paths with no traversal or aliases" {
     var ns = NamespaceConfig{ .new_network = true };
     var entries: Settings = .{};
     const a = std.testing.allocator;
+
     defer entries.map.deinit(a);
     try entries.map.put(a, "net/ipv4/ip_forward", "1");
     try entries.map.put(a, "net.ipv4.ip_forward", "0");
@@ -227,6 +246,7 @@ test "domainname uses UTS setup and detects conflicting OCI fields" {
     var ns = NamespaceConfig{};
     var entries: Settings = .{};
     const a = std.testing.allocator;
+
     defer entries.map.deinit(a);
     try std.testing.expectEqual(-1, try openProc(entries));
     try entries.map.put(a, "kernel.domainname", "example.test");

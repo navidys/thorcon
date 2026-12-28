@@ -46,6 +46,7 @@ pub const Monitor = struct {
             &original_mask,
         ) != 0) {
             logErrno("sigprocmask");
+
             return error.SignalMaskFailed;
         }
 
@@ -65,6 +66,7 @@ pub const Monitor = struct {
 
         if (fd < 0) {
             logErrno("signalfd");
+
             return error.SignalFdFailed;
         }
 
@@ -145,6 +147,7 @@ pub const Monitor = struct {
                     continue;
 
                 logErrno("read(signalfd)");
+
                 return error.SignalReadFailed;
             }
 
@@ -177,6 +180,7 @@ fn checkExit(pid: c.pid_t) MonitorError!?u8 {
                 continue;
 
             logErrno("waitpid");
+
             return error.WaitFailed;
         }
 
@@ -263,8 +267,11 @@ pub fn superviseTty(
     var read_input = interactive;
     const host_tty = c.isatty(0) == 1;
     var master: c_int = -1;
+
     defer closeFd(&master);
+
     var raw: terminal.RawTerminal = .{};
+
     defer raw.deinit();
 
     // One bounded input buffer. The PTY is nonblocking; partial writes
@@ -285,12 +292,15 @@ pub fn superviseTty(
             try drain(out, 1, 64);
             try drain(errout, 2, 64);
             try drainPty(&master, 64);
+
             return decodeExitStatus(status);
         }
 
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
+
             if (std.c._errno().* == c.ECHILD) owned.* = null;
+
             return failed("waitpid terminal workload", error.WaitFailed);
         }
 
@@ -303,26 +313,38 @@ pub fn superviseTty(
             .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
             .{ .fd = handoff.*, .events = c.POLLIN, .revents = 0 },
             .{ .fd = master, .events = master_events, .revents = 0 },
-            .{ .fd = if (can_read) 0 else -1, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = if (can_read)
+                0
+            else
+                -1, .events = c.POLLIN, .revents = 0 },
         };
 
         if (c.poll(&fds, fds.len, 100) < 0) {
             if (std.c._errno().* == c.EINTR) continue;
+
             return failed("poll terminal workload", error.WaitFailed);
         }
 
-        if (fds[0].revents != 0) try signals.forward(pid, master);
-        if (fds[1].revents != 0) try drain(out, 1, 16);
-        if (fds[2].revents != 0) try drain(errout, 2, 16);
+        if (fds[0].revents != 0)
+            try signals.forward(pid, master);
+
+        if (fds[1].revents != 0)
+            try drain(out, 1, 16);
+
+        if (fds[2].revents != 0)
+            try drain(errout, 2, 16);
 
         if (fds[3].revents != 0) {
             try acceptPty(handoff, &master);
 
             if (master >= 0) {
-                if (interactive and host_tty) try raw.activate();
+                if (interactive and host_tty)
+                    try raw.activate();
+
                 // The host may have resized between fork and handoff.
 
-                if (resize_on_handoff) terminal.resizeMaster(master, terminal.hostWindowSize()) catch {};
+                if (resize_on_handoff)
+                    terminal.resizeMaster(master, terminal.hostWindowSize()) catch {};
             }
         }
 
@@ -345,7 +367,8 @@ pub fn superviseTty(
             } else if (count < 0) {
                 const e = std.c._errno().*;
 
-                if (e != c.EINTR and e != c.EAGAIN) return error.ReadInputFailed;
+                if (e != c.EINTR and e != c.EAGAIN)
+                    return error.ReadInputFailed;
             } else {
                 first = 0;
                 end = @intCast(count);
@@ -385,6 +408,7 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
     if (received) |fd| {
         if (master.* >= 0) {
             _ = c.close(fd);
+
             return error.InvalidPtyDescriptor;
         }
         master.* = fd;
@@ -403,6 +427,7 @@ fn drainPty(master: *c_int, iterations: usize) !void {
 
         if (n == 0) {
             closeFd(master);
+
             return;
         }
 
@@ -410,13 +435,18 @@ fn drainPty(master: *c_int, iterations: usize) !void {
             const e = std.c._errno().*;
 
             if (e == c.EINTR) continue;
+
             if (e == c.EAGAIN) return;
+
             if (e == c.EIO) {
                 closeFd(master);
+
                 return;
             }
+
             return error.ReadOutputFailed;
         }
+
         const count: usize = @intCast(n);
         var offset: usize = 0;
 
@@ -424,7 +454,10 @@ fn drainPty(master: *c_int, iterations: usize) !void {
             const written = c.write(1, buf[offset..count].ptr, count - offset);
 
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
-            if (written <= 0) return error.WriteOutputFailed;
+
+            if (written <= 0)
+                return error.WriteOutputFailed;
+
             offset += @intCast(written);
         }
     }
@@ -439,14 +472,18 @@ pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
 
         if (n == 0) {
             closeFd(fd);
+
             return;
         }
 
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
+
             if (std.c._errno().* == c.EAGAIN) return;
+
             return error.ReadOutputFailed;
         }
+
         const size: usize = @intCast(n);
         var offset: usize = 0;
 
@@ -454,7 +491,10 @@ pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
             const written = c.write(destination, buf[offset..size].ptr, size - offset);
 
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
-            if (written <= 0) return error.WriteOutputFailed;
+
+            if (written <= 0)
+                return error.WriteOutputFailed;
+
             offset += @intCast(written);
         }
     }
@@ -468,5 +508,6 @@ fn closeFd(fd: *c_int) void {
 fn failed(op: []const u8, e: anyerror) anyerror {
     const eno = std.c._errno().*;
     std.log.err("{s}: errno={d}", .{ op, eno });
+
     return e;
 }

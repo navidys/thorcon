@@ -68,6 +68,7 @@ fn setSupplementaryGroups(
 
     if (c.setgroups(groups.len, ptr) != 0) {
         logErrno("setgroups");
+
         return error.SetGroupsFailed;
     }
 
@@ -82,6 +83,7 @@ fn setGID(gid: u32) CredentialsError!void {
 
     if (c.setresgid(id, id, id) != 0) {
         logErrno("setresgid");
+
         return error.SetGIDFailed;
     }
 }
@@ -91,6 +93,7 @@ fn setUID(uid: u32) CredentialsError!void {
 
     if (c.setresuid(id, id, id) != 0) {
         logErrno("setresuid");
+
         return error.SetUIDFailed;
     }
 }
@@ -126,6 +129,7 @@ fn logErrno(operation: []const u8) void {
 
 test "credential validation rejects reserved IDs and out-of-range umasks" {
     const reserved = std.math.maxInt(u32);
+
     try validate(.{ .uid = 0, .gid = 0, .additional_gids = &.{ 10, 20 }, .umask = 0o777 });
     try std.testing.expectError(error.InvalidUID, validate(.{ .uid = reserved }));
     try std.testing.expectError(error.InvalidGID, validate(.{ .gid = reserved }));

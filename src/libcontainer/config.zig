@@ -70,6 +70,7 @@ pub const Config = struct {
         );
 
         const parsed = try loadSpec(allocator, runtime_spec);
+
         errdefer parsed.deinit();
 
         const oci_spec = &parsed.value;
@@ -86,7 +87,8 @@ pub const Config = struct {
 
         if (oci_spec.linux) |linux| {
             for (linux.namespaces orelse &.{}) |ns| {
-                if (ns.type == .Mount and ns.path != null) shared_mount = true;
+                if (ns.type == .Mount and ns.path != null)
+                    shared_mount = true;
             }
         }
 
@@ -95,13 +97,24 @@ pub const Config = struct {
             return error.MountsInJoinedNamespace;
 
         const proc = oci_spec.process;
-        const args: []const []const u8 = if (proc) |entry| entry.args.? else &.{};
-        const env: []const []const u8 = if (proc) |entry| entry.env orelse &.{} else &.{};
+        const args: []const []const u8 = if (proc) |entry|
+            entry.args.?
+        else
+            &.{};
+
+        const env: []const []const u8 = if (proc) |entry|
+            entry.env orelse &.{}
+        else
+            &.{};
+
         const argv = try makeCStringArray(allocator, args);
         const envp = try makeCStringArray(allocator, env);
         const process_path = try allocator.dupeSentinel(u8, if (proc != null) args[0] else "", 0);
         const cwd = try allocator.dupeSentinel(u8, if (proc) |entry| entry.cwd else "/", 0);
-        const terminal_enabled = if (proc) |entry| entry.terminal orelse false else false;
+        const terminal_enabled = if (proc) |entry|
+            entry.terminal orelse false
+        else
+            false;
 
         return .{
             .arena = allocator,
@@ -110,7 +123,10 @@ pub const Config = struct {
             .bundle_path = bundle,
             .config_path = runspec,
             .rootfs_path = rootfs_path,
-            .mounts = if (shared_mount) &.{} else try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, terminal_enabled),
+            .mounts = if (shared_mount)
+                &.{}
+            else
+                try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, terminal_enabled),
 
             .process_path = process_path,
             .cwd = cwd,
@@ -179,15 +195,21 @@ pub const Config = struct {
         const resources = linux.resources orelse
             return limits;
 
-        if (resources.network != null) return error.UnsupportedNetworkLimit;
-        if (resources.intelRdt != null) return error.UnsupportedIntelRdtLimit;
+        if (resources.network != null)
+            return error.UnsupportedNetworkLimit;
+
+        if (resources.intelRdt != null)
+            return error.UnsupportedIntelRdtLimit;
 
         // CPU controller
         if (resources.cpu) |cpu| {
-            if (cpu.period != null and cpu.quota == null) return error.UnsupportedCpuLimit;
+            if (cpu.period != null and cpu.quota == null)
+                return error.UnsupportedCpuLimit;
 
             if (cpu.quota) |quota| {
-                if (quota == 0) return error.InvalidCpuQuota;
+                if (quota == 0)
+                    return error.InvalidCpuQuota;
+
                 limits.cpu_quota = try parseLimit(quota);
             }
 
@@ -201,17 +223,21 @@ pub const Config = struct {
             if (cpu.realtimeRuntime != null or cpu.realtimePeriod != null)
                 return error.UnsupportedCpuLimit;
 
-            if (cpu.shares) |shares| limits.cpu_weight = try resource.cpuWeight(shares);
+            if (cpu.shares) |shares|
+                limits.cpu_weight = try resource.cpuWeight(shares);
 
             if (cpu.burst) |burst| {
                 if (limits.cpu_quota) |quota| {
-                    if (burst > quota) return error.InvalidCpuBurst;
+                    if (burst > quota)
+                        return error.InvalidCpuBurst;
                 }
                 limits.cpu_burst = burst;
             }
 
             if (cpu.idle) |idle| {
-                if (idle != 0 and idle != 1) return error.InvalidCpuIdle;
+                if (idle != 0 and idle != 1)
+                    return error.InvalidCpuIdle;
+
                 limits.cpu_idle = @intCast(idle);
             }
 
@@ -263,14 +289,19 @@ pub const Config = struct {
 
 fn loadSpec(allocator: Allocator, path: []const u8) !std.json.Parsed(Spec) {
     var threaded = std.Io.Threaded.init(allocator, .{});
+
     defer threaded.deinit();
+
     const data = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .unlimited);
+
     defer allocator.free(data);
+
     return parseSpec(allocator, data);
 }
 
 fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     var parsed = try parseOciSpec(allocator, data);
+
     errdefer parsed.deinit();
 
     // ocispec 0.6 uses snake_case hook fields. Only execute hooks
@@ -297,6 +328,7 @@ fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
             root: struct { readonly: bool = false },
         };
         const options = try std.json.parseFromSlice(RootOptions, allocator, data, .{ .ignore_unknown_fields = true });
+
         defer options.deinit();
         parsed.value.root.readonly = options.value.root.readonly;
     }
@@ -306,14 +338,20 @@ fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
 
 fn normalizeFifos(a: Allocator, tree: *std.json.Value) !bool {
     const linux = tree.object.getPtr("linux") orelse return false;
+
     if (linux.* != .object) return false;
     const list = linux.object.getPtr("devices") orelse return false;
+
     if (list.* != .array) return false;
     var changed = false;
+
     for (list.array.items) |*entry| {
         if (entry.* != .object) continue;
         const kind = entry.object.get("type") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "p")) continue;
+
+        if (kind != .string or !std.mem.eql(u8, kind.string, "p"))
+            continue;
+
         inline for (.{ "major", "minor" }) |key| {
             if (!entry.object.contains(key)) {
                 try entry.object.put(a, key, .{ .integer = 0 });
@@ -321,6 +359,7 @@ fn normalizeFifos(a: Allocator, tree: *std.json.Value) !bool {
             }
         }
     }
+
     return changed;
 }
 
@@ -336,12 +375,15 @@ pub fn normalizeIoPriority(a: Allocator, proc: *std.json.Value) !bool {
 
 fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
     const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
+
     return std.json.parseFromSlice(Spec, allocator, data, options) catch |err| {
-        if (err != error.MissingField and err != error.SyntaxError) return err;
+        if (err != error.MissingField and err != error.SyntaxError)
+            return err;
 
         // ocispec 0.5.0 declares each set nullable but requires all five
         // keys. Normalize only missing capability sets in the same input.
         var tree = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+
         defer tree.deinit();
 
         if (tree.value != .object) return err;
@@ -349,11 +391,14 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
         // allows them to be omitted. Normalize only those entries.
         if (err == error.MissingField) {
             const scratch = tree.arena.allocator();
+
             if (try normalizeFifos(scratch, &tree.value)) {
                 const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
+
                 return parseOciSpec(allocator, normalized);
             }
         }
+
         const proc = tree.value.object.getPtr("process") orelse return err;
 
         if (proc.* != .object) return err;
@@ -368,6 +413,7 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
         // The OCI enum parser reports unknown limit names as SyntaxError.
         if (proc.object.get("rlimits")) |limits| {
             const json = try std.json.Stringify.valueAlloc(scratch, limits, .{});
+
             _ = std.json.parseFromSliceLeaky(?[]const ocispec.runtime.PosixRlimit, scratch, json, options) catch |cause| switch (cause) {
                 error.SyntaxError => return error.InvalidRlimit,
                 else => return cause,
@@ -379,12 +425,14 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
         if (caps.* != .object) return err;
 
         inline for (@typeInfo(ocispec.runtime.LinuxCapabilities).@"struct".field_names) |name| {
-            if (!caps.object.contains(name)) try caps.object.put(scratch, name, .null);
+            if (!caps.object.contains(name))
+                try caps.object.put(scratch, name, .null);
         }
 
         // ocispec reports unknown names as SyntaxError. Confirm the error
         // comes from capabilities before relabeling it.
         const sets = try std.json.Stringify.valueAlloc(scratch, caps.*, .{});
+
         _ = std.json.parseFromSliceLeaky(ocispec.runtime.LinuxCapabilities, scratch, sets, options) catch |cause| switch (cause) {
             error.SyntaxError => return error.InvalidCapability,
             else => return cause,
@@ -392,48 +440,62 @@ fn parseOciSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {
 
         if (err == error.SyntaxError) return err;
         const normalized = try std.json.Stringify.valueAlloc(scratch, tree.value, .{});
+
         return std.json.parseFromSlice(Spec, allocator, normalized, options);
     };
 }
 
 pub fn rootfsPropagation(spec: *const Spec) ?rootfs_mounts.Propagation {
     const linux = spec.linux orelse return null;
+
     return linux.rootfsPropagation;
 }
 
 pub fn maskedPaths(spec: *const Spec) []const []const u8 {
     const linux = spec.linux orelse return &.{};
+
     return linux.maskedPaths orelse &.{};
 }
 
 pub fn readonlyPaths(spec: *const Spec) []const []const u8 {
     const linux = spec.linux orelse return &.{};
+
     return linux.readonlyPaths orelse &.{};
 }
 
 pub fn validateHooks(list: []const ocispec.runtime.Hook) !void {
     for (list) |hook| {
         try validateString(hook.path);
-        if (!std.fs.path.isAbsolute(hook.path)) return error.InvalidHookPath;
+
+        if (!std.fs.path.isAbsolute(hook.path))
+            return error.InvalidHookPath;
+
         if (hook.timeout) |seconds| {
-            if (seconds <= 0 or seconds > std.math.maxInt(u32) / 1000) return error.InvalidHookTimeout;
+            if (seconds <= 0 or seconds > std.math.maxInt(u32) / 1000)
+                return error.InvalidHookTimeout;
         }
+
         for (hook.args orelse &.{}) |arg| try validateString(arg);
+
         for (hook.env orelse &.{}) |entry| {
             try validateString(entry);
-            if ((std.mem.indexOfScalar(u8, entry, '=') orelse 0) == 0) return error.InvalidEnvironment;
+
+            if ((std.mem.indexOfScalar(u8, entry, '=') orelse 0) == 0)
+                return error.InvalidEnvironment;
         }
     }
 }
 
 pub fn deviceNodes(spec: *const Spec) []const ocispec.runtime.LinuxDevice {
     const linux = spec.linux orelse return &.{};
+
     return linux.devices orelse &.{};
 }
 
 pub fn validateProcessSettings(proc: ocispec.runtime.Process) !void {
     if (proc.oomScoreAdj) |score| {
-        if (score < -1000 or score > 1000) return error.InvalidOomScoreAdj;
+        if (score < -1000 or score > 1000)
+            return error.InvalidOomScoreAdj;
     }
 
     try @import("rlimit.zig").validate(proc.rlimits orelse &.{});
@@ -443,6 +505,7 @@ pub fn validateProcessSettings(proc: ocispec.runtime.Process) !void {
 
 fn validate(spec: *const Spec) !void {
     try @import("devnodes.zig").validate(deviceNodes(spec));
+
     if (spec.hooks) |hooks| {
         try validateHooks(hooks.prestart orelse &.{});
         try validateHooks(hooks.create_runtime orelse &.{});
@@ -459,9 +522,11 @@ fn validate(spec: *const Spec) !void {
     try validateString(spec.root.path);
 
     for (maskedPaths(spec)) |path| try rootfs_mounts.validateTarget(path);
+
     for (readonlyPaths(spec)) |path| try rootfs_mounts.validateTarget(path);
 
-    if (spec.hostname) |name| try validateString(name);
+    if (spec.hostname) |name|
+        try validateString(name);
 
     // A process is optional until start. Validate it whenever supplied.
     const proc = spec.process orelse return;
@@ -584,17 +649,22 @@ fn parseLimit(value: i64) !?u64 {
 test "relative rootfs resolves against the bundle and absolute paths stay absolute" {
     const a = std.testing.allocator;
     const relative = try resolveRootfs(a, "/bundles/demo", "rootfs");
+
     defer a.free(relative);
     try std.testing.expectEqualStrings("/bundles/demo/rootfs", relative);
     const absolute = try resolveRootfs(a, "/bundles/demo", "/srv/rootfs");
+
     defer a.free(absolute);
     try std.testing.expectEqualStrings("/srv/rootfs", absolute);
 }
 
 test "bundle loading resolves paths, credentials, argv, environment and limits" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = try Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json");
+
     defer cfg.parsed.deinit();
     try std.testing.expectEqualStrings("/bundle/rootfs", cfg.rootfs_path);
     try std.testing.expectEqualStrings("/bin/sh", cfg.process_path);
@@ -605,6 +675,7 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
     try std.testing.expectEqual(1001, cfg.credentials().uid);
     try std.testing.expectEqual(1002, cfg.credentials().gid);
     const limits = try cfg.cgroupLimits();
+
     try std.testing.expectEqual(50000, limits.cpu_quota.?);
     try std.testing.expectEqual(1048576, limits.memory_max.?);
     try std.testing.expectEqual(32, limits.pids_max.?);
@@ -614,6 +685,7 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
     try std.testing.expectEqualStrings("0-2,4", limits.cpus.?);
     try std.testing.expectEqualStrings("0", limits.mems.?);
     const cpu = &cfg.parsed.value.linux.?.resources.?.cpu.?;
+
     cpu.burst = 50001;
     try std.testing.expectError(error.InvalidCpuBurst, cfg.cgroupLimits());
     cpu.burst = null;
@@ -626,7 +698,9 @@ test "bundle loading resolves paths, credentials, argv, environment and limits" 
 
 test "process validation accepts PATH lookup and relative executable paths" {
     var parsed = try Spec.initFromFile(std.testing.allocator, "src/libcontainer/testdata/bundle.json");
+
     defer parsed.deinit();
+
     var spec = parsed.value;
     var args = [_][]const u8{"sh"};
     spec.process.?.args = &args;
@@ -639,13 +713,16 @@ test "process validation accepts PATH lookup and relative executable paths" {
 
 test "invalid bundle paths, process settings and resource limits" {
     const a = std.testing.allocator;
+
     try std.testing.expectError(error.InvalidBundlePath, Config.load(a, "relative", null));
     try std.testing.expectError(error.InvalidString, validateString("a\x00b"));
     try std.testing.expectEqual(null, try parseLimit(-1));
     try std.testing.expectError(error.InvalidResourceLimit, parseLimit(-2));
 
     var parsed = try Spec.initFromFile(a, "src/libcontainer/testdata/bundle.json");
+
     defer parsed.deinit();
+
     var spec = parsed.value;
     spec.process.?.cwd = "relative";
     try std.testing.expectError(error.InvalidWorkingDirectory, validate(&spec));
@@ -661,6 +738,7 @@ test "invalid bundle paths, process settings and resource limits" {
 
 test "memory reservation, combined swap budgets and cgroup v2 validation" {
     var cfg: cgroup.ResourceConfig = .{};
+
     try resource.applyMemory(&cfg, .{ .memory = .{ .reservation = 4096 } });
     try std.testing.expect(cfg.hasLimits());
     try std.testing.expectEqual(4096, cfg.memory_low.?);
@@ -698,8 +776,11 @@ test "memory reservation, combined swap budgets and cgroup v2 validation" {
 test "unified memory settings reject conflicts and invalid keys" {
     var unified: std.json.ArrayHashMap([]const u8) = .{};
     const a = std.testing.allocator;
+
     defer unified.map.deinit(a);
+
     var limits: cgroup.ResourceConfig = .{};
+
     try unified.map.put(a, "memory.high", "max");
     try resource.applyMemory(&limits, .{ .unified = unified });
     try std.testing.expect(limits.memory_high_unlimited and limits.hasLimits());
@@ -729,6 +810,7 @@ test "OCI root is writable by default and respects explicit readonly settings" {
 
     for (cases) |case| {
         const parsed = try parseSpec(std.testing.allocator, case.json);
+
         defer parsed.deinit();
         try std.testing.expectEqual(case.readonly, parsed.value.root.readonly.?);
     }
@@ -741,6 +823,7 @@ test "masked paths require absolute safe container targets even without a proces
     defer parsed.deinit();
     try validate(&parsed.value);
     const paths = parsed.value.linux.?.maskedPaths.?;
+
     try std.testing.expectEqualStrings("/secret/file", maskedPaths(&parsed.value)[1]);
 
     for ([_][]const u8{ "relative", "/", "/../outside", "/dir/../file", "/file\x00suffix" }) |path| {
@@ -776,6 +859,7 @@ test "root propagation honors all OCI modes and distinguishes omission" {
         var buf: [128]u8 = undefined;
         const json = try std.fmt.bufPrint(&buf, "{{\"root\":{{}},\"linux\":{{\"rootfsPropagation\":\"{s}\"}}}}", .{name});
         const parsed = try parseSpec(std.testing.allocator, json);
+
         defer parsed.deinit();
         try std.testing.expectEqual(mode, rootfsPropagation(&parsed.value).?);
     }
@@ -814,9 +898,13 @@ test "unknown rlimit names are distinguished from JSON syntax errors" {
 
 test "OCI OOM score adjustment accepts the Linux range including zero" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = try Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json");
+
     defer cfg.parsed.deinit();
+
     const spec = &cfg.parsed.value;
 
     for ([_]i32{ -1000, 0, 500, 1000 }) |score| {
@@ -837,6 +925,7 @@ test "OCI createRuntime uses camel case and validates hook configuration" {
     defer parsed.deinit();
     try validate(&parsed.value);
     const hook = &parsed.value.hooks.?.create_runtime.?[0];
+
     hook.timeout = 0;
     try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
     hook.timeout = null;
@@ -851,6 +940,7 @@ test "OCI createContainer hooks are parsed and validated without createRuntime" 
     defer parsed.deinit();
     try validate(&parsed.value);
     const hook = &parsed.value.hooks.?.create_container.?[0];
+
     try std.testing.expectEqualStrings("/bin/true", hook.path);
     hook.timeout = -1;
     try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
@@ -863,6 +953,7 @@ test "OCI startContainer hooks are parsed and validated independently" {
     defer parsed.deinit();
     try validate(&parsed.value);
     const hook = &parsed.value.hooks.?.start_container.?[0];
+
     try std.testing.expectEqualStrings("/bin/check", hook.path);
     hook.path = "relative";
     try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
@@ -875,6 +966,7 @@ test "poststart paths and timeouts are validated at create time" {
     defer parsed.deinit();
     try validate(&parsed.value);
     const hook = &parsed.value.hooks.?.poststart.?[0];
+
     hook.timeout = 0;
     try std.testing.expectError(error.InvalidHookTimeout, validate(&parsed.value));
     hook.timeout = null;
@@ -897,6 +989,7 @@ test "prestart is accepted independently and validated at create time" {
     defer parsed.deinit();
     try validate(&parsed.value);
     const hook = &parsed.value.hooks.?.prestart.?[0];
+
     hook.path = "relative";
     try std.testing.expectError(error.InvalidHookPath, validate(&parsed.value));
 }
@@ -908,6 +1001,7 @@ test "only FIFO devices can omit major and minor numbers" {
     defer parsed.deinit();
     try validate(&parsed.value);
     const fifo = deviceNodes(&parsed.value)[0];
+
     try std.testing.expectEqual(0o660, fifo.fileMode.?);
     try std.testing.expectEqual(0, fifo.major);
     try std.testing.expectEqual(0, fifo.minor);

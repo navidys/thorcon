@@ -101,12 +101,17 @@ const Deadline = struct {
         const now = try nowMs();
 
         if (now >= end) return 0;
+
         return @intCast(@min(end - now, @as(u64, std.math.maxInt(c_int))));
     }
 
     fn limit(self: Deadline, timeout_ms: u32) SyncError!Deadline {
         const local = (try nowMs()) + @as(u64, timeout_ms);
-        return .{ .end_ms = if (self.end_ms) |end| @min(end, local) else local };
+
+        return .{ .end_ms = if (self.end_ms) |end|
+            @min(end, local)
+        else
+            local };
     }
 };
 
@@ -115,6 +120,7 @@ fn nowMs() SyncError!u64 {
 
     if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0)
         return fail("clock_gettime", std.c._errno().*, error.ClockFailed);
+
     return @as(u64, @intCast(ts.tv_sec)) * 1000 +
         @as(u64, @intCast(ts.tv_nsec)) / 1_000_000;
 }
@@ -129,25 +135,31 @@ pub fn waitReadable(fd: c_int, timeout_ms: u32) SyncError!void {
 }
 
 fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
-    if (fd < 0) return error.InvalidDescriptor;
+    if (fd < 0)
+        return error.InvalidDescriptor;
 
     while (true) {
         var pfd: c.struct_pollfd = .{ .fd = fd, .events = events, .revents = 0 };
         const timeout = try deadline.remaining();
 
-        if (timeout == 0) return error.Timeout;
+        if (timeout == 0)
+            return error.Timeout;
+
         const rc = c.poll(&pfd, 1, timeout);
 
         if (rc < 0) {
             const err = std.c._errno().*;
 
             if (err == c.EINTR) continue;
+
             return fail("poll sync socket", err, error.PollFailed);
         }
 
         if (rc == 0) continue;
+
         if ((pfd.revents & @as(c_short, c.POLLNVAL)) != 0)
             return error.InvalidDescriptor;
+
         // Read/write once on HUP/ERR to expose EOF or the real errno.
         if ((pfd.revents & (events | @as(c_short, c.POLLHUP) | @as(c_short, c.POLLERR))) != 0)
             return;
@@ -156,6 +168,7 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
 
 fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
     var bytes: [packet_size]u8 = undefined;
+
     bytes[0] = @backingInt(packet.kind);
     std.mem.writeInt(i32, bytes[1..5], packet.detail, .little);
 
@@ -166,13 +179,18 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
         if (n < 0) {
             const err = std.c._errno().*;
 
-            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK) continue;
+            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK)
+                continue;
+
             if (err == c.EPIPE or err == c.ECONNRESET or err == c.ENOTCONN)
                 return error.PeerDisconnected;
+
             return fail("send sync packet", err, error.SendFailed);
         }
 
-        if (n != packet_size) return error.ProtocolError;
+        if (n != packet_size)
+            return error.ProtocolError;
+
         return;
     }
 }
@@ -188,14 +206,19 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
         if (n < 0) {
             const err = std.c._errno().*;
 
-            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK) continue;
+            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK)
+                continue;
+
             if (err == c.ECONNRESET or err == c.ENOTCONN)
                 return error.PeerDisconnected;
+
             return fail("recv sync packet", err, error.ReceiveFailed);
         }
 
         if (n == 0) return null;
-        if (n != packet_size) return error.ProtocolError;
+
+        if (n != packet_size)
+            return error.ProtocolError;
 
         const kind: Kind = switch (bytes[0]) {
             1 => .ready,
@@ -217,6 +240,7 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
 
         if (kind != .create_failed and kind != .exec_failed and kind != .hooks_done and kind != .commit and detail != 0)
             return error.ProtocolError;
+
         return .{ .kind = kind, .detail = detail };
     }
 }
@@ -240,6 +264,7 @@ pub const ReadyPair = struct {
 
         if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds) != 0)
             return fail("socketpair readiness", std.c._errno().*, error.SocketFailed);
+
         return .{ .parent_fd = fds[0], .child_fd = fds[1] };
     }
 
@@ -262,13 +287,18 @@ pub const ReadyPair = struct {
     pub fn waitForHooks(self: *const ReadyPair) SyncError!c_int {
         try sendPacket(self.child_fd, .{ .kind = .namespaces_ready }, try Deadline.init(peer_timeout_ms));
         const packet = (try recvPacket(self.child_fd, try Deadline.init(null))) orelse return error.PeerClosed;
-        if (packet.kind != .hooks_done or packet.detail <= 0) return error.ProtocolError;
+
+        if (packet.kind != .hooks_done or packet.detail <= 0)
+            return error.ProtocolError;
+
         return packet.detail;
     }
 
     pub fn waitForNamespaces(self: *const ReadyPair, timeout_ms: u32) SyncError!void {
         const packet = (try recvPacket(self.parent_fd, try Deadline.init(timeout_ms))) orelse return error.PeerClosed;
-        if (packet.kind != .namespaces_ready) return error.ProtocolError;
+
+        if (packet.kind != .namespaces_ready)
+            return error.ProtocolError;
     }
 
     pub fn finishHooks(self: *const ReadyPair, pid: c_int) SyncError!void {
@@ -281,8 +311,12 @@ pub const ReadyPair = struct {
 
     pub fn waitContainerHooks(self: *const ReadyPair) !void {
         const packet = (try recvPacket(self.parent_fd, try Deadline.init(null))) orelse return error.PeerClosed;
-        if (packet.kind == .create_failed) return error.CreateContainerHookFailed;
-        if (packet.kind != .container_hooks_done) return error.ProtocolError;
+
+        if (packet.kind == .create_failed)
+            return error.CreateContainerHookFailed;
+
+        if (packet.kind != .container_hooks_done)
+            return error.ProtocolError;
     }
 
     // Parent: wait for namespaces/rootfs/security preparation.
@@ -312,11 +346,14 @@ pub const ReadyPair = struct {
     // EOF means create was aborted; child must exit, not enter the start gate.
     pub fn readyAndWaitCommit(self: *const ReadyPair, timeout_ms: u32) SyncError!u32 {
         const deadline = try Deadline.init(timeout_ms);
+
         try sendPacket(self.child_fd, .{ .kind = .ready }, deadline);
         const packet = (try recvPacket(self.child_fd, deadline)) orelse
             return error.PeerClosed;
 
-        if (packet.kind != .commit or packet.detail <= 0) return error.ProtocolError;
+        if (packet.kind != .commit or packet.detail <= 0)
+            return error.ProtocolError;
+
         // PID in the runtime namespace for the startContainer state.
         return @intCast(packet.detail);
     }
@@ -351,7 +388,10 @@ pub const ExecTicket = struct {
     }
 
     pub fn finishHooks(self: *ExecTicket, success: bool) SyncError!void {
-        try sendPacket(self.fd, .{ .kind = if (success) .start_hooks_done else .start_hooks_failed }, try Deadline.init(peer_timeout_ms));
+        try sendPacket(self.fd, .{ .kind = if (success)
+            .start_hooks_done
+        else
+            .start_hooks_failed }, try Deadline.init(peer_timeout_ms));
     }
 
     pub fn reportMissingProcess(self: *ExecTicket) SyncError!void {
@@ -376,12 +416,15 @@ pub const StartGate = struct {
     pub fn create(path: []const u8) SyncError!StartGate {
         const addr = try makeAddress(path);
         const fd = try makeSocket();
+
         errdefer _ = c.close(fd);
 
         if (libc.bind(fd, &addr, addressLength()) != 0) {
             const err = std.c._errno().*;
 
-            if (err == c.EADDRINUSE) return error.SocketExists;
+            if (err == c.EADDRINUSE)
+                return error.SocketExists;
+
             return fail("bind start socket", err, error.BindFailed);
         }
 
@@ -405,7 +448,9 @@ pub const StartGate = struct {
     // clients are discarded; a peer has at most 5 seconds to send a request.
     // On an accepted start, close the listener (one-shot) and return a ticket.
     pub fn waitForStart(self: *StartGate, timeout_ms: ?u32) SyncError!ExecTicket {
-        if (self.fd < 0) return error.InvalidDescriptor;
+        if (self.fd < 0)
+            return error.InvalidDescriptor;
+
         const deadline = try Deadline.init(timeout_ms);
 
         while (true) {
@@ -422,10 +467,12 @@ pub const StartGate = struct {
 
                 if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK or
                     err == c.ECONNABORTED) continue;
+
                 return fail("accept start socket", err, error.AcceptFailed);
             }
 
             var keep_peer = false;
+
             defer {
                 if (!keep_peer) _ = c.close(peer);
             }
@@ -449,6 +496,7 @@ pub const StartGate = struct {
 
             keep_peer = true;
             self.deinit();
+
             return .{ .fd = peer };
         }
     }
@@ -462,6 +510,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     const deadline = try Deadline.init(timeout_ms);
     const addr = try makeAddress(path);
     const fd = try makeSocket();
+
     defer _ = c.close(fd);
 
     try connectSocket(fd, &addr, deadline);
@@ -469,14 +518,17 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
 
     const ack = (recvPacket(fd, deadline) catch |err| {
         std.log.err("start acknowledgement uncertain: {s}", .{@errorName(err)});
+
         return error.StartOutcomeUnknown;
     }) orelse return error.StartOutcomeUnknown;
 
-    if (ack.kind != .accepted) return error.StartOutcomeUnknown;
+    if (ack.kind != .accepted)
+        return error.StartOutcomeUnknown;
 
     // Wait for the CLOEXEC closure, or an explicit exec failure packet.
     var result = recvPacket(fd, deadline) catch |err| {
         std.log.err("start execution result uncertain: {s}", .{@errorName(err)});
+
         return error.StartOutcomeUnknown;
     };
 
@@ -484,15 +536,21 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     // signify successful workload exec. Restart the exec deadline afterward.
     if (result != null and result.?.kind == .start_hooks) {
         const end = (recvPacket(fd, .{ .end_ms = null }) catch return error.StartOutcomeUnknown) orelse return error.StartOutcomeUnknown;
+
         if (end.kind == .start_hooks_failed) return .start_hooks_failed;
-        if (end.kind != .start_hooks_done) return error.StartOutcomeUnknown;
+
+        if (end.kind != .start_hooks_done)
+            return error.StartOutcomeUnknown;
+
         result = recvPacket(fd, try Deadline.init(timeout_ms)) catch return error.StartOutcomeUnknown;
     }
 
     if (result) |packet| {
         if (packet.kind == .missing_process) return .missing_process;
+
         if (packet.kind == .exec_failed)
             return .{ .exec_failed = packet.detail };
+
         return error.StartOutcomeUnknown;
     }
 
@@ -504,6 +562,7 @@ fn makeSocket() SyncError!c_int {
 
     if (fd < 0)
         return fail("socket", std.c._errno().*, error.SocketFailed);
+
     return fd;
 }
 
@@ -515,10 +574,12 @@ fn makeAddress(path: []const u8) SyncError!c.struct_sockaddr_un {
     var addr = std.mem.zeroes(c.struct_sockaddr_un);
     const path_bytes = std.mem.asBytes(&addr.sun_path);
     // Linux sun_path has 108 bytes, including the terminating NUL.
-    if (path.len >= path_bytes.len) return error.PathTooLong;
+    if (path.len >= path_bytes.len)
+        return error.PathTooLong;
 
     addr.sun_family = @intCast(c.AF_UNIX);
     @memcpy(path_bytes[0..path.len], path);
+
     return addr;
 }
 
@@ -567,6 +628,7 @@ pub fn removeSocket(path: []const u8) SyncError!void {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
+
         return fail("lstat start socket", err, error.RemoveFailed);
     }
 
@@ -578,12 +640,14 @@ pub fn removeSocket(path: []const u8) SyncError!void {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
+
         return fail("unlink start socket", err, error.RemoveFailed);
     }
 }
 
 fn fail(operation: []const u8, err: c_int, result: SyncError) SyncError {
     std.log.err("{s} failed: errno={d}", .{ operation, err });
+
     return result;
 }
 
@@ -596,23 +660,28 @@ test "socket address validation" {
     try std.testing.expectError(error.InvalidPath, makeAddress("relative"));
     try std.testing.expectError(error.InvalidPath, makeAddress("/tmp/a\x00b"));
     var long_path: [108]u8 = @splat('a');
+
     long_path[0] = '/';
     try std.testing.expectError(error.PathTooLong, makeAddress(&long_path));
     const addr = try makeAddress("/tmp/thorcon.sock");
+
     try std.testing.expectEqual(@as(c.sa_family_t, c.AF_UNIX), addr.sun_family);
 }
 
 test "ready notification and commit" {
     var pair = try ReadyPair.init();
+
     defer pair.deinit();
 
     const deadline = try Deadline.init(1000);
+
     try sendPacket(pair.child_fd, .{ .kind = .ready }, deadline);
     const result = try pair.waitReady(1000);
     switch (result) {
         .ready => {},
         .failed => return error.UnexpectedCreateFailure,
     }
+
     try pair.commit(1000, 123);
     const packet = (try recvPacket(pair.child_fd, deadline)) orelse
         return error.UnexpectedEof;
@@ -621,6 +690,7 @@ test "ready notification and commit" {
 
 test "create failure and parent disconnect" {
     var pair = try ReadyPair.init();
+
     defer pair.deinit();
 
     try pair.reportFailure(101);
@@ -636,6 +706,7 @@ test "create failure and parent disconnect" {
 
 test "readiness timeout" {
     var pair = try ReadyPair.init();
+
     defer pair.deinit();
     try std.testing.expectError(error.Timeout, pair.waitReady(5));
 }
@@ -644,18 +715,23 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     // mkdtemp creates a private directory, avoiding global socket collisions.
     var dir = "/tmp/thorcon-sync-XXXXXX".*;
 
-    if (c.mkdtemp(&dir) == null) return error.TestDirectoryFailed;
+    if (c.mkdtemp(&dir) == null)
+        return error.TestDirectoryFailed;
+
     defer _ = c.rmdir(&dir);
 
     var buf: [108]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/start.sock", .{dir[0..dir.len]}, 0);
     var gate = try StartGate.create(path);
+
     defer gate.deinit();
     defer removeSocket(path) catch {};
 
     const pid = c.fork();
 
-    if (pid < 0) return error.ForkFailed;
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
         var ticket = gate.waitForStart(3000) catch c._exit(1);
 
@@ -669,10 +745,12 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
             ticket.finishHooks(false) catch c._exit(2);
             c._exit(0);
         }
+
         if (expected == .exec_channel_closed) {
             // No explicit success message. exec closes the inherited ticket.
             var arg0 = "/bin/true".*;
             var argv = [_:null]?[*:0]u8{&arg0};
+
             _ = c.execv("/bin/true", @ptrCast(&argv));
             const err = std.c._errno().*;
             ticket.reportExecFailure(err) catch c._exit(2);
@@ -684,6 +762,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
 
     gate.deinit();
     var reaped = false;
+
     defer {
         if (!reaped) {
             _ = c.kill(pid, c.SIGKILL);
@@ -693,6 +772,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     }
 
     const result = try start(path, 3000);
+
     try std.testing.expectEqual(expected, std.meta.activeTag(result));
     switch (result) {
         .exec_failed => |err| {
@@ -700,11 +780,14 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
         },
         .exec_channel_closed, .missing_process, .start_hooks_failed => {},
     }
+
     var status: c_int = 0;
 
     while (true) {
         if (c.waitpid(pid, &status, 0) == pid) break;
-        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+
+        if (std.c._errno().* != c.EINTR)
+            return error.WaitFailed;
     }
     reaped = true;
     try std.testing.expectEqual(@as(c_int, 0), status);

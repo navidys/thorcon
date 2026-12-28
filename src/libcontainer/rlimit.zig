@@ -29,8 +29,12 @@ pub fn validate(limits: []const Limit) !void {
     var seen = std.EnumSet(oci.PosixRlimitType).empty;
 
     for (limits) |limit| {
-        if (limit.soft > limit.hard) return error.InvalidRlimit;
-        if (seen.contains(limit.type)) return error.DuplicateRlimit;
+        if (limit.soft > limit.hard)
+            return error.InvalidRlimit;
+
+        if (seen.contains(limit.type))
+            return error.DuplicateRlimit;
+
         seen.insert(limit.type);
     }
 }
@@ -46,6 +50,7 @@ pub fn apply(limits: []const Limit) !void {
             std.log.err("setrlimit(RLIMIT_{s}, soft={d}, hard={d}) failed: {s}", .{
                 @tagName(kind), limit.soft, limit.hard, @errorName(err),
             });
+
             return err;
         };
     }
@@ -54,6 +59,7 @@ pub fn apply(limits: []const Limit) !void {
 test "rlimits accept zero and infinity, reject duplicates and invalid bounds" {
     const core = Limit{ .type = .RlimitCore, .soft = 0, .hard = 0 };
     const unlimited = std.math.maxInt(u64);
+
     try apply(&.{});
     try validate(&.{ core, .{ .type = .RlimitCpu, .soft = unlimited, .hard = unlimited } });
     try std.testing.expectError(error.DuplicateRlimit, validate(&.{ core, core }));
@@ -76,7 +82,8 @@ test "applying limits in a child leaves the runtime limits unchanged" {
     const soft = hard / 2;
     const pid = std.c.fork();
 
-    if (pid < 0) return error.ForkFailed;
+    if (pid < 0)
+        return error.ForkFailed;
 
     if (pid == 0) {
         apply(&.{
@@ -88,14 +95,17 @@ test "applying limits in a child leaves the runtime limits unchanged" {
 
         if (files.cur != soft or files.max != hard or core.cur != 0 or core.max != 0)
             std.c._exit(4);
+
         std.c._exit(0);
     }
 
     var status: c_int = undefined;
 
     while (std.c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != @backingInt(std.os.linux.E.INTR)) return error.WaitFailed;
+        if (std.c._errno().* != @backingInt(std.os.linux.E.INTR))
+            return error.WaitFailed;
     }
+
     try std.testing.expectEqual(0, status);
     try std.testing.expectEqualDeep(before, try std.posix.getrlimit(.NOFILE));
 }

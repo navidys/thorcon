@@ -57,7 +57,8 @@ fn attributes(spec: oci.Scheduler) !linux.sched_attr {
 }
 
 pub fn validate(spec: ?oci.Scheduler) !void {
-    if (spec) |value| _ = try attributes(value);
+    if (spec) |value|
+        _ = try attributes(value);
 }
 
 pub fn apply(spec: ?oci.Scheduler) !void {
@@ -73,6 +74,7 @@ pub fn apply(spec: ?oci.Scheduler) !void {
 
 test "scheduler validates policy-specific fields and preserves signed nice" {
     const attr = try attributes(.{ .policy = .SchedBatch, .nice = -5 });
+
     try std.testing.expectEqual(-5, @as(i32, @bitCast(attr.nice)));
     try std.testing.expectError(error.InvalidSchedulerPriority, validate(.{ .policy = .SchedFifo }));
     try std.testing.expectError(error.InvalidSchedulerNice, validate(.{ .policy = .SchedOther, .nice = 20 }));

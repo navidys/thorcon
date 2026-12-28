@@ -112,35 +112,49 @@ pub const Update = struct {
     pids: ?i64 = null,
 
     pub fn validate(self: Update) !void {
-        if (std.meta.eql(self, Update{})) return error.MissingResourceUpdate;
+        if (std.meta.eql(self, Update{}))
+            return error.MissingResourceUpdate;
 
-        if (self.weight) |n| _ = try resource.ioWeight(n);
+        if (self.weight) |n|
+            _ = try resource.ioWeight(n);
 
-        if (self.shares) |n| _ = try resource.cpuWeight(n);
+        if (self.shares) |n|
+            _ = try resource.cpuWeight(n);
 
-        if (self.period) |n| if (n < 1000 or n > 1000000) return error.InvalidCpuPeriod;
+        if (self.period) |n|
+            if (n < 1000 or n > 1000000)
+                return error.InvalidCpuPeriod;
 
-        if (self.quota) |n| if (n != -1 and n < 1000) return error.InvalidCpuQuota;
+        if (self.quota) |n|
+            if (n != -1 and n < 1000)
+                return error.InvalidCpuQuota;
 
-        if (self.cpus) |set| try resource.validateSet(set);
+        if (self.cpus) |set|
+            try resource.validateSet(set);
 
-        if (self.mems) |set| try resource.validateSet(set);
+        if (self.mems) |set|
+            try resource.validateSet(set);
 
         if ((self.memory orelse 0) < -1 or (self.swap orelse 0) < -1 or (self.reservation orelse 0) < 0 or
-            (self.pids orelse 0) < -1) return error.InvalidResourceLimit;
+            (self.pids orelse 0) < -1)
+            return error.InvalidResourceLimit;
 
-        if (self.memory) |ram| try self.validateMemory(ram);
+        if (self.memory) |ram|
+            try self.validateMemory(ram);
     }
 
     fn validateMemory(self: Update, ram: i64) !void {
-        if (ram >= 0 and (self.reservation orelse 0) > ram) return error.InvalidMemoryReservation;
+        if (ram >= 0 and (self.reservation orelse 0) > ram)
+            return error.InvalidMemoryReservation;
 
         if (self.swap) |total| {
             if (total == -1) return;
 
-            if (ram == -1) return error.SwapRequiresMemoryLimit;
+            if (ram == -1)
+                return error.SwapRequiresMemoryLimit;
 
-            if (total < ram) return error.InvalidMemorySwap;
+            if (total < ram)
+                return error.InvalidMemorySwap;
         }
     }
 
@@ -160,7 +174,11 @@ pub const Update = struct {
             if (n == -1) "max" else try std.fmt.bufPrint(&quota_buf, "{d}", .{n})
         else
             quota;
-        const new_period = if (self.period) |n| try std.fmt.bufPrint(&period_buf, "{d}", .{n}) else period;
+
+        const new_period = if (self.period) |n|
+            try std.fmt.bufPrint(&period_buf, "{d}", .{n})
+        else
+            period;
 
         return std.fmt.allocPrint(a, "{s} {s}", .{ new_quota, new_period });
     }
@@ -168,7 +186,9 @@ pub const Update = struct {
     pub fn apply(self: Update, allocator: std.mem.Allocator, fd: c_int) !void {
         try self.validate();
         var arena = std.heap.ArenaAllocator.init(allocator);
+
         defer arena.deinit();
+
         const a = arena.allocator();
         // Resolve every control through the pinned, verified leaf, even if
         // another process renames or replaces the original cgroup path.
@@ -177,23 +197,32 @@ pub const Update = struct {
         var changes: std.json.ArrayHashMap([]const u8) = .{};
         const plan = &changes.map;
 
-        if (self.period != null or self.quota != null) try plan.put(a, "cpu.max", "");
+        if (self.period != null or self.quota != null)
+            try plan.put(a, "cpu.max", "");
 
-        if (self.shares) |n| try plan.put(a, "cpu.weight", try number(a, try resource.cpuWeight(n)));
+        if (self.shares) |n|
+            try plan.put(a, "cpu.weight", try number(a, try resource.cpuWeight(n)));
 
-        if (self.weight) |n| try plan.put(a, "io.weight", try number(a, try resource.ioWeight(n)));
+        if (self.weight) |n|
+            try plan.put(a, "io.weight", try number(a, try resource.ioWeight(n)));
 
-        if (self.mems) |set| try plan.put(a, "cpuset.mems", set);
+        if (self.mems) |set|
+            try plan.put(a, "cpuset.mems", set);
 
-        if (self.cpus) |set| try plan.put(a, "cpuset.cpus", set);
+        if (self.cpus) |set|
+            try plan.put(a, "cpuset.cpus", set);
 
-        if (self.pids) |n| try plan.put(a, "pids.max", try number(a, n));
+        if (self.pids) |n|
+            try plan.put(a, "pids.max", try number(a, n));
 
-        if (self.reservation) |n| try plan.put(a, "memory.low", try number(a, n));
+        if (self.reservation) |n|
+            try plan.put(a, "memory.low", try number(a, n));
 
-        if (self.swap) |n| try plan.put(a, "memory.swap.max", try number(a, n));
+        if (self.swap) |n|
+            try plan.put(a, "memory.swap.max", try number(a, n));
 
-        if (self.memory) |n| try plan.put(a, "memory.max", try number(a, n));
+        if (self.memory) |n|
+            try plan.put(a, "memory.max", try number(a, n));
 
         // A container created without limits may need new controllers.
         var missing: std.json.ArrayHashMap([]const u8) = .{};
@@ -201,14 +230,17 @@ pub const Update = struct {
         for (plan.keys()) |key| {
             const name = try a.dupeSentinel(u8, key, 0);
 
-            if (c.faccessat(fd, name.ptr, c.F_OK, 0) != 0) try missing.map.put(a, key, "");
+            if (c.faccessat(fd, name.ptr, c.F_OK, 0) != 0)
+                try missing.map.put(a, key, "");
         }
 
-        if (missing.map.count() != 0) try enableControllers(parent, .{ .unified = missing });
+        if (missing.map.count() != 0)
+            try enableControllers(parent, .{ .unified = missing });
 
         var buf: [4096]u8 = undefined;
 
-        if (plan.getPtr("cpu.max")) |value| value.* = try self.cpuMax(a, try readFile(leaf, "cpu.max", &buf));
+        if (plan.getPtr("cpu.max")) |value|
+            value.* = try self.cpuMax(a, try readFile(leaf, "cpu.max", &buf));
 
         if (self.reservation != null or (self.swap orelse -1) >= 0) {
             const ram = self.memory orelse blk: {
@@ -218,7 +250,8 @@ pub const Update = struct {
             try self.validateMemory(ram);
 
             if (self.swap) |total| {
-                if (total >= 0) plan.getPtr("memory.swap.max").?.* = try number(a, total - ram);
+                if (total >= 0)
+                    plan.getPtr("memory.swap.max").?.* = try number(a, total - ram);
             }
         }
 
@@ -227,19 +260,24 @@ pub const Update = struct {
                 // Check the parent to allow moving off the current CPU set.
                 const effective = try readFile(parent, name ++ ".effective", &buf);
 
-                if (!try resource.intersects(set, effective)) return error.InvalidCpuSet;
+                if (!try resource.intersects(set, effective))
+                    return error.InvalidCpuSet;
             }
         }
 
         if (self.weight) |n| {
             if (c.faccessat(fd, "io.bfq.weight", c.F_OK, 0) == 0) {
-                if (c.faccessat(fd, "io.weight", c.F_OK, 0) != 0) _ = plan.orderedRemove("io.weight");
+                if (c.faccessat(fd, "io.weight", c.F_OK, 0) != 0)
+                    _ = plan.orderedRemove("io.weight");
+
                 // Keep memory.max last since lowering it may trigger OOM.
                 const limit = plan.get("memory.max");
+
                 _ = plan.orderedRemove("memory.max");
                 try plan.put(a, "io.bfq.weight", try number(a, n));
 
-                if (limit) |value| try plan.put(a, "memory.max", value);
+                if (limit) |value|
+                    try plan.put(a, "memory.max", value);
             }
         }
 
@@ -250,17 +288,25 @@ pub const Update = struct {
         for (plan.keys(), old) |key, *saved| {
             const raw = try readFile(leaf, key, &buf);
 
-            if (raw.len == buf.len) return error.ReadFailed;
+            if (raw.len == buf.len)
+                return error.ReadFailed;
+
             var value = std.mem.trimEnd(u8, raw, "\n");
 
             if (std.mem.startsWith(u8, key, "io.")) {
                 var lines = std.mem.splitScalar(u8, value, '\n');
+
                 value = lines.first();
 
-                if (std.mem.startsWith(u8, value, "default ")) value = value["default ".len..];
+                if (std.mem.startsWith(u8, value, "default "))
+                    value = value["default ".len..];
             }
-            saved.* = if (value.len == 0) "\n" else try a.dupe(u8, value);
+            saved.* = if (value.len == 0)
+                "\n"
+            else
+                try a.dupe(u8, value);
         }
+
         var done: usize = 0;
 
         errdefer while (done > 0) {
@@ -279,12 +325,15 @@ pub const Update = struct {
 test "live changes preserve the other CPU bandwidth field" {
     const a = std.testing.allocator;
     const quota = try (Update{ .quota = 50000 }).cpuMax(a, "max 200000\n");
+
     defer a.free(quota);
     try std.testing.expectEqualStrings("50000 200000", quota);
     const period = try (Update{ .period = 75000 }).cpuMax(a, quota);
+
     defer a.free(period);
     try std.testing.expectEqualStrings("50000 75000", period);
     const unlimited = try (Update{ .quota = -1 }).cpuMax(a, period);
+
     defer a.free(unlimited);
     try std.testing.expectEqualStrings("max 75000", unlimited);
 }
@@ -336,7 +385,8 @@ pub const Cgroup = struct {
                 const current = try self.readControl("memory.current", &buffer);
                 const usage = std.fmt.parseUnsigned(u64, std.mem.trim(u8, current, " \n"), 10) catch return error.ReadFailed;
 
-                if (limit < usage) return error.MemoryLimitBelowUsage;
+                if (limit < usage)
+                    return error.MemoryLimitBelowUsage;
             }
         }
 
@@ -353,19 +403,26 @@ pub const Cgroup = struct {
             try self.writeControl("cpu.max", value);
         }
 
-        if (config.cpu_burst) |burst| try self.writeNumber("cpu.max.burst", burst);
+        if (config.cpu_burst) |burst|
+            try self.writeNumber("cpu.max.burst", burst);
 
-        if (config.cpu_weight) |weight| try self.writeNumber("cpu.weight", weight);
+        if (config.cpu_weight) |weight|
+            try self.writeNumber("cpu.weight", weight);
 
-        if (config.cpu_idle) |idle| try self.writeNumber("cpu.idle", idle);
+        if (config.cpu_idle) |idle|
+            try self.writeNumber("cpu.idle", idle);
 
-        if (config.mems) |mems| try self.writeSet("cpuset.mems", mems);
+        if (config.mems) |mems|
+            try self.writeSet("cpuset.mems", mems);
 
-        if (config.cpus) |cpus| try self.writeSet("cpuset.cpus", cpus);
+        if (config.cpus) |cpus|
+            try self.writeSet("cpuset.cpus", cpus);
 
-        if (config.memory_min) |limit| try self.writeNumber("memory.min", limit);
+        if (config.memory_min) |limit|
+            try self.writeNumber("memory.min", limit);
 
-        if (config.memory_low) |limit| try self.writeNumber("memory.low", limit);
+        if (config.memory_low) |limit|
+            try self.writeNumber("memory.low", limit);
 
         if (config.memory_high_unlimited) {
             try self.writeControl("memory.high", "max");
@@ -373,7 +430,8 @@ pub const Cgroup = struct {
             try self.writeNumber("memory.high", limit);
         }
 
-        if (config.memory_oom_group) |group| try self.writeNumber("memory.oom.group", @intFromBool(group));
+        if (config.memory_oom_group) |group|
+            try self.writeNumber("memory.oom.group", @intFromBool(group));
 
         if (config.memory_swap_high_unlimited) {
             try self.writeControl("memory.swap.high", "max");
@@ -407,7 +465,8 @@ pub const Cgroup = struct {
             try self.writeControl("io.max", limit);
         }
 
-        if (config.block_io) |io| try self.configureIo(io);
+        if (config.block_io) |io|
+            try self.configureIo(io);
 
         for (config.hugepages) |page| {
             try self.configureHugepage(page);
@@ -423,9 +482,11 @@ pub const Cgroup = struct {
                 var line = std.Io.Writer.fixed(&buffer);
                 line.writeAll(name) catch return error.InvalidConfiguration;
 
-                if (limit.hcaHandles) |n| line.print(" hca_handle={d}", .{n}) catch return error.InvalidConfiguration;
+                if (limit.hcaHandles) |n|
+                    line.print(" hca_handle={d}", .{n}) catch return error.InvalidConfiguration;
 
-                if (limit.hcaObjects) |n| line.print(" hca_object={d}", .{n}) catch return error.InvalidConfiguration;
+                if (limit.hcaObjects) |n|
+                    line.print(" hca_object={d}", .{n}) catch return error.InvalidConfiguration;
 
                 try self.writeControl("rdma.max", line.buffered());
             }
@@ -437,9 +498,11 @@ pub const Cgroup = struct {
             while (it.next()) |entry| {
                 const key = entry.key_ptr.*;
                 const value = entry.value_ptr.*;
+
                 _ = resource.controller(key) catch return error.InvalidConfiguration;
 
                 if (resource.typedMemory(key)) continue;
+
                 if (std.mem.eql(u8, key, "cpuset.cpus")) {
                     try self.writeSet("cpuset.cpus", value);
                 } else if (std.mem.eql(u8, key, "cpuset.mems")) {
@@ -447,7 +510,8 @@ pub const Cgroup = struct {
                 } else {
                     var lines = std.mem.tokenizeScalar(u8, value, '\n');
 
-                    if (lines.peek() == null) return error.InvalidConfiguration;
+                    if (lines.peek() == null)
+                        return error.InvalidConfiguration;
 
                     while (lines.next()) |line| try self.writeControl(key, line);
                 }
@@ -464,17 +528,23 @@ pub const Cgroup = struct {
 
         const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-        if (fd < 0) return error.OpenFailed;
+        if (fd < 0)
+            return error.OpenFailed;
+
         defer _ = c.close(fd);
+
         const devices = @import("devices.zig");
         devices.attach(fd, rules) catch |err| {
             if (devices.canInherit(rootless, rules, err)) {
                 std.log.warn("rootless BPF permission denied: skipping the OCI blanket device deny rule, only inherited device restrictions apply", .{});
+
                 return;
             }
             std.log.err("cannot enforce device rules via cgroup BPF: {s}", .{@errorName(err)});
 
-            if (err == error.PermissionDenied) return error.DeviceFilterPermissionDenied;
+            if (err == error.PermissionDenied)
+                return error.DeviceFilterPermissionDenied;
+
             return error.DeviceFilterFailed;
         };
     }
@@ -487,15 +557,21 @@ pub const Cgroup = struct {
             const generic = try self.hasControl("io.weight");
             const bfq = try self.hasControl("io.bfq.weight");
 
-            if (!generic and !bfq) return error.IoWeightUnsupported;
-            if (generic) try self.writeNumber("io.weight", value);
-            if (bfq) try self.writeNumber("io.bfq.weight", weight);
+            if (!generic and !bfq)
+                return error.IoWeightUnsupported;
+
+            if (generic)
+                try self.writeNumber("io.weight", value);
+
+            if (bfq)
+                try self.writeNumber("io.bfq.weight", weight);
         }
 
         if (io.weightDevice) |devices| {
             for (devices) |device| {
                 const value = resource.ioWeight(device.weight orelse return error.InvalidConfiguration) catch return error.InvalidConfiguration;
                 const line = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, value }) catch return error.InvalidConfiguration;
+
                 if (try self.hasControl("io.weight")) {
                     if (self.writeControl("io.weight", line)) |_| {
                         continue;
@@ -505,8 +581,11 @@ pub const Cgroup = struct {
                 }
 
                 // BFQ uses the original blkio scale on devices without iocost.
-                if (!try self.hasControl("io.bfq.weight")) return error.IoWeightUnsupported;
+                if (!try self.hasControl("io.bfq.weight"))
+                    return error.IoWeightUnsupported;
+
                 const bfq = std.fmt.bufPrint(&buffer, "{d}:{d} {d}", .{ device.major, device.minor, device.weight.? }) catch return error.InvalidConfiguration;
+
                 try self.writeControl("io.bfq.weight", bfq);
             }
         }
@@ -516,6 +595,7 @@ pub const Cgroup = struct {
             if (@field(io, field[0])) |devices| {
                 for (devices) |device| {
                     const line = std.fmt.bufPrint(&buffer, "{d}:{d} " ++ field[1] ++ "={d}", .{ device.major, device.minor, device.rate }) catch return error.InvalidConfiguration;
+
                     try self.writeControl("io.max", line);
                 }
             }
@@ -527,7 +607,9 @@ pub const Cgroup = struct {
         const target = std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ self.path, name }, 0) catch return error.PathTooLong;
 
         if (c.access(target.ptr, c.F_OK) == 0) return true;
+
         if (std.c._errno().* == c.ENOENT) return false;
+
         return error.OpenFailed;
     }
 
@@ -536,8 +618,11 @@ pub const Cgroup = struct {
         var buf: [64]u8 = undefined;
         const reserved = std.fmt.bufPrint(&buf, "hugetlb.{s}.rsvd.max", .{page.pageSize}) catch return error.InvalidConfiguration;
         // Fall back to usage accounting only on kernels without reservations.
-        if (try self.hasControl(reserved)) return self.writeNumber(reserved, page.limit);
+        if (try self.hasControl(reserved))
+            return self.writeNumber(reserved, page.limit);
+
         const usage = std.fmt.bufPrint(&buf, "hugetlb.{s}.max", .{page.pageSize}) catch return error.InvalidConfiguration;
+
         try self.writeNumber(usage, page.limit);
     }
 
@@ -643,6 +728,7 @@ pub const Cgroup = struct {
     // Write a cgroup control file.
     fn writeNumber(self: *Self, name: []const u8, number: u64) CgroupError!void {
         var buf: [20]u8 = undefined;
+
         try self.writeControl(name, std.fmt.bufPrint(&buf, "{d}", .{number}) catch return error.InvalidConfiguration);
     }
 
@@ -651,7 +737,9 @@ pub const Cgroup = struct {
         const effective = try self.readControl(name ++ ".effective", &buf);
         const usable = resource.intersects(value, effective) catch return error.InvalidConfiguration;
 
-        if (!usable) return error.InvalidConfiguration;
+        if (!usable)
+            return error.InvalidConfiguration;
+
         try self.writeControl(name, value);
     }
 
@@ -758,16 +846,22 @@ pub fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cgroup", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
 
-    if (fd < 0) return error.ReadMembershipFailed;
+    if (fd < 0)
+        return error.ReadMembershipFailed;
+
     defer _ = c.close(fd);
+
     const n = c.read(fd, buf.ptr, buf.len);
 
-    if (n <= 0 or n == buf.len) return error.ReadMembershipFailed;
+    if (n <= 0 or n == buf.len)
+        return error.ReadMembershipFailed;
+
     var lines = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
 
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "0::/")) return line[3..];
     }
+
     return error.CgroupV2Required;
 }
 
@@ -777,28 +871,47 @@ pub fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
 pub fn delegatedParent(buf: []u8, limits: ResourceConfig) ![]const u8 {
     var raw: [max_path]u8 = undefined;
     const member = try membership(c.getpid(), &raw);
-    if (!validMembership(member)) return error.InvalidCgroupPath;
+
+    if (!validMembership(member))
+        return error.InvalidCgroupPath;
+
     var path: []const u8 = try std.fmt.bufPrint(buf, "{s}{s}", .{ mount_root, if (member.len == 1) "" else member });
+
     while (true) {
         var storage: [max_path]u8 = undefined;
         const z = try std.fmt.bufPrintSentinel(&storage, "{s}", .{path}, 0);
         const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
-        if (fd < 0) return error.CgroupNotDelegated;
+
+        if (fd < 0)
+            return error.CgroupNotDelegated;
+
         defer _ = c.close(fd);
         _ = try directoryInode(fd);
+
         for ([_][*:0]const u8{ ".", "cgroup.procs", "cgroup.subtree_control" }) |name| {
             var st: c.struct_stat = undefined;
+
             if (c.fstatat(fd, name, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or
                 st.st_uid != c.geteuid() or st.st_mode & 0o200 == 0)
                 return error.CgroupNotDelegated;
         }
-        if (!limits.needsControllers() or path.len == mount_root.len) return path;
+
+        if (!limits.needsControllers() or path.len == mount_root.len)
+            return path;
+
         const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
-        if (procs < 0) return error.OpenFailed;
+
+        if (procs < 0)
+            return error.OpenFailed;
+
         defer _ = c.close(procs);
+
         var byte: u8 = undefined;
         const n = c.read(procs, &byte, 1);
-        if (n < 0) return error.ReadFailed;
+
+        if (n < 0)
+            return error.ReadFailed;
+
         if (n == 0) return path;
         path = std.fs.path.dirname(path) orelse return error.InvalidCgroupPath;
     }
@@ -806,11 +919,15 @@ pub fn delegatedParent(buf: []u8, limits: ResourceConfig) ![]const u8 {
 
 fn validMembership(path: []const u8) bool {
     if (std.mem.eql(u8, path, "/")) return true;
+
     if (path.len == 0 or path[0] != '/') return false;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
+
     while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+            return false;
     }
+
     return true;
 }
 
@@ -826,24 +943,33 @@ pub fn resolveDelegated(buf: []u8, base: []const u8, id: []const u8, configured:
         try std.fmt.bufPrint(buf, "{s}{s}", .{ mount_root, raw })
     else
         try std.fmt.bufPrint(buf, "{s}/{s}", .{ base, raw });
-    if (!below(path, base)) return error.InvalidCgroupPath;
+
+    if (!below(path, base))
+        return error.InvalidCgroupPath;
+
     var parts = std.mem.splitScalar(u8, path[base.len + 1 ..], '/');
+
     while (parts.next()) |part| {
-        if (!validContainerId(part)) return error.InvalidCgroupPath;
+        if (!validContainerId(part))
+            return error.InvalidCgroupPath;
     }
+
     return path;
 }
 
 test "delegated cgroupfs confines OCI paths to the caller's subtree" {
     const base = mount_root ++ "/user.slice/user@1000.service";
     var buf: [max_path]u8 = undefined;
+
     try std.testing.expectEqualStrings(base ++ "/demo", try resolveDelegated(&buf, base, "demo", null));
     try std.testing.expectEqualStrings(base ++ "/team/job", try resolveDelegated(&buf, base, "demo", "team/job"));
     try std.testing.expectEqualStrings(base ++ "/job", try resolveDelegated(&buf, base, "demo", "/user.slice/user@1000.service/job"));
+
     for ([_][]const u8{ "", "../escape", "/other", "/user.slice/user@1000.service2/job", "group//job", "group/.", "a:b:c" }) |bad|
         try std.testing.expectError(error.InvalidCgroupPath, resolveDelegated(&buf, base, "demo", bad));
     try std.testing.expect(!validMembership("/../outside"));
     const devices_only = ResourceConfig{ .device_rules = &.{.{ .allow = false }} };
+
     try std.testing.expect(devices_only.hasLimits());
     try std.testing.expect(!devices_only.needsControllers());
     try std.testing.expectError(error.InvalidCgroupPath, prepareSubtree(base, mount_root, .{}));
@@ -853,15 +979,22 @@ test "delegated cgroupfs confines OCI paths to the caller's subtree" {
 // The last component is always created exclusively for this container.
 pub fn resolvePath(buf: []u8, parent: []const u8, id: []const u8, configured: ?[]const u8) ![]const u8 {
     const path = if (configured) |raw| blk: {
-        const relative = if (std.mem.startsWith(u8, raw, "/")) raw[1..] else raw;
+        const relative = if (std.mem.startsWith(u8, raw, "/"))
+            raw[1..]
+        else
+            raw;
+
         break :blk std.fmt.bufPrint(buf, "{s}/{s}", .{ mount_root, relative }) catch return error.PathTooLong;
     } else std.fmt.bufPrint(buf, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), id }) catch return error.PathTooLong;
 
-    if (!std.mem.startsWith(u8, path, mount_root ++ "/")) return error.InvalidCgroupPath;
+    if (!std.mem.startsWith(u8, path, mount_root ++ "/"))
+        return error.InvalidCgroupPath;
+
     var parts = std.mem.splitScalar(u8, path[mount_root.len + 1 ..], '/');
 
     while (parts.next()) |part| {
-        if (!validContainerId(part)) return error.InvalidCgroupPath;
+        if (!validContainerId(part))
+            return error.InvalidCgroupPath;
     }
 
     return path;
@@ -873,7 +1006,9 @@ pub fn prepareParent(parent: []const u8, limits: ResourceConfig) !void {
 }
 
 pub fn prepareSubtree(base: []const u8, parent: []const u8, limits: ResourceConfig) !void {
-    if (!std.mem.eql(u8, parent, base) and !below(parent, base)) return error.InvalidCgroupPath;
+    if (!std.mem.eql(u8, parent, base) and !below(parent, base))
+        return error.InvalidCgroupPath;
+
     if (!std.mem.eql(u8, parent, mount_root) and !std.mem.startsWith(u8, parent, mount_root ++ "/"))
         return error.InvalidCgroupPath;
 
@@ -883,7 +1018,9 @@ pub fn prepareSubtree(base: []const u8, parent: []const u8, limits: ResourceConf
         const current = parent[0..end];
 
         if (end != base.len) {
-            if (!validContainerId(std.fs.path.basename(current))) return error.InvalidCgroupPath;
+            if (!validContainerId(std.fs.path.basename(current)))
+                return error.InvalidCgroupPath;
+
             try createParent(current);
         }
 
@@ -891,7 +1028,9 @@ pub fn prepareSubtree(base: []const u8, parent: []const u8, limits: ResourceConf
         const z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{current}, 0);
         const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
-        if (fd < 0) return error.OpenFailed;
+        if (fd < 0)
+            return error.OpenFailed;
+
         defer _ = c.close(fd);
         _ = try directoryInode(fd);
         try enableControllers(current, limits);
@@ -944,10 +1083,13 @@ pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError
         if (controller[1]) {
             if (!containsController(available, controller[0])) {
                 std.log.err("{s} controller unavailable under {s}", .{ controller[0], parent });
+
                 return error.ControllerUnavailable;
             }
 
-            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+            if (writer.end != 0)
+                writer.writeByte(' ') catch return error.InvalidConfiguration;
+
             writer.writeAll("+" ++ controller[0]) catch return error.InvalidConfiguration;
         }
     }
@@ -959,8 +1101,10 @@ pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError
             const name = resource.controller(entry.key_ptr.*) catch return error.InvalidConfiguration;
 
             if (std.mem.eql(u8, name, "cgroup")) continue;
+
             if (!containsController(available, name)) {
                 std.log.err("{s} controller unavailable under {s}", .{ name, parent });
+
                 return error.ControllerUnavailable;
             }
 
@@ -970,7 +1114,10 @@ pub fn enableControllers(parent: []const u8, limits: ResourceConfig) CgroupError
             } else false;
 
             if (enabled) continue;
-            if (writer.end != 0) writer.writeByte(' ') catch return error.InvalidConfiguration;
+
+            if (writer.end != 0)
+                writer.writeByte(' ') catch return error.InvalidConfiguration;
+
             writer.print("+{s}", .{name}) catch return error.InvalidConfiguration;
         }
     }
@@ -1150,8 +1297,12 @@ pub fn directoryInode(fd: c_int) !u64 {
     var fs: c.struct_statfs = undefined;
     var stat: c.struct_stat = undefined;
 
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270) return error.InvalidFilesystem;
-    if (c.fstat(fd, &stat) != 0) return error.InvalidCgroupPath;
+    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270)
+        return error.InvalidFilesystem;
+
+    if (c.fstat(fd, &stat) != 0)
+        return error.InvalidCgroupPath;
+
     return stat.st_ino;
 }
 
@@ -1159,7 +1310,8 @@ pub fn verifyIdentity(fd: c_int, path: []const u8, id: []const u8, inode: ?u64) 
     const actual = try directoryInode(fd);
 
     if (inode) |expected| {
-        if (actual != expected) return error.InvalidCgroupPath;
+        if (actual != expected)
+            return error.InvalidCgroupPath;
     } else if (!std.mem.eql(u8, std.fs.path.basename(path), id)) {
         // Older records and systemd scopes use the container ID as the leaf.
         return error.InvalidCgroupPath;
@@ -1174,17 +1326,21 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inod
 
     const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
-    if (fd < 0) return error.OpenCgroupFailed;
+    if (fd < 0)
+        return error.OpenCgroupFailed;
+
     errdefer _ = c.close(fd);
 
     try verifyIdentity(fd, path, id, inode);
 
     const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
 
-    if (procs < 0) return error.OpenFailed;
+    if (procs < 0)
+        return error.OpenFailed;
 
     const stream = c.fdopen(procs, "r") orelse {
         _ = c.close(procs);
+
         return error.OpenFailed;
     };
     defer _ = c.fclose(stream);
@@ -1197,7 +1353,8 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inod
         if (member == pid) return fd;
     }
 
-    if (c.ferror(stream) != 0) return error.ReadFailed;
+    if (c.ferror(stream) != 0)
+        return error.ReadFailed;
 
     return error.ContainerCgroupMismatch;
 }
@@ -1205,14 +1362,18 @@ pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inod
 fn readAt(dir: c_int, name: [*:0]const u8, buf: []u8) ![]const u8 {
     const fd = c.openat(dir, name, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0)
+        return error.OpenFailed;
+
     defer _ = c.close(fd);
 
     while (true) {
         const n = c.read(fd, buf.ptr, buf.len);
 
         if (n > 0) return buf[0..@intCast(n)];
+
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
+
         return error.ReadFailed;
     }
 }
@@ -1222,6 +1383,7 @@ pub fn freezeRequested(dir: c_int) !bool {
     const value = std.mem.trimEnd(u8, try readAt(dir, "cgroup.freeze", &buf), "\n");
 
     if (std.mem.eql(u8, value, "1")) return true;
+
     if (std.mem.eql(u8, value, "0")) return false;
 
     return error.InvalidEvents;
@@ -1230,13 +1392,16 @@ pub fn freezeRequested(dir: c_int) !bool {
 pub fn requestFreeze(dir: c_int, frozen: bool) !void {
     const fd = c.openat(dir, "cgroup.freeze", c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0)
+        return error.OpenFailed;
+
     defer _ = c.close(fd);
 
     const byte: u8 = if (frozen) '1' else '0';
 
     while (c.write(fd, &byte, 1) != 1) {
-        if (std.c._errno().* != c.EINTR) return error.WriteFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.WriteFailed;
     }
 }
 
@@ -1250,13 +1415,17 @@ pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
 
         const current = while (lines.next()) |line| {
             if (std.mem.eql(u8, line, "frozen 1")) break true;
+
             if (std.mem.eql(u8, line, "frozen 0")) break false;
         } else return error.InvalidEvents;
 
         if (current == frozen) return;
-        if (remaining == 0) return error.FreezerTimeout;
+
+        if (remaining == 0)
+            return error.FreezerTimeout;
 
         const delay: u32 = @min(remaining, 10);
+
         _ = c.usleep(delay * 1000);
         remaining -= delay;
     }
@@ -1264,7 +1433,9 @@ pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
 
 test "freezer waits for kernel confirmation independently of requested state" {
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     const io = std.testing.io;
     const fd = tmp.dir.handle;
 
@@ -1287,14 +1458,19 @@ test "freezer waits for kernel confirmation independently of requested state" {
 test "resource configuration writes control values and rejects invalid CPU limits" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
 
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+
     defer a.free(path);
 
     const id = try a.dupeSentinel(u8, "demo", 0);
+
     defer a.free(id);
+
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
+
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 0 }));
     try std.testing.expectError(error.InvalidConfiguration, group.configure(.{ .cpu_quota = 1, .cpu_period = 0 }));
 
@@ -1333,11 +1509,17 @@ test "resource configuration writes control values and rejects invalid CPU limit
 test "I/O weights and throttles, hugepage reservation fallback, and RDMA controls" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+
     defer a.free(path);
+
     const id = try a.dupeSentinel(u8, "demo", 0);
+
     defer a.free(id);
+
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     const names = [_][]const u8{ "io.weight", "io.max", "hugetlb.2MB.rsvd.max", "hugetlb.2MB.max", "hugetlb.1GB.max", "rdma.max", "cgroup.subtree_control" };
 
@@ -1345,6 +1527,7 @@ test "I/O weights and throttles, hugepage reservation fallback, and RDMA control
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.controllers", .data = "io hugetlb rdma\n" });
     var rdma: std.json.ArrayHashMap(oci.LinuxRdma) = .{};
+
     defer rdma.map.deinit(a);
     try rdma.map.put(a, "mlx5_0", .{ .hcaHandles = 2, .hcaObjects = 100 });
     var pages = [_]oci.LinuxHugepageLimit{
@@ -1354,6 +1537,7 @@ test "I/O weights and throttles, hugepage reservation fallback, and RDMA control
     var weights = [_]oci.LinuxWeightDevice{.{ .major = 8, .minor = 0, .weight = 1000 }};
     var rates = [_]oci.LinuxThrottleDevice{.{ .major = 8, .minor = 0, .rate = 300 }};
     var limits: ResourceConfig = .{};
+
     try resource.applyDevices(&limits, .{
         .blockIO = .{ .weightDevice = &weights, .throttleWriteIOPSDevice = &rates },
         .hugepageLimits = &pages,
@@ -1370,10 +1554,12 @@ test "I/O weights and throttles, hugepage reservation fallback, and RDMA control
 
 test "reject invalid I/O, hugepage and RDMA requests" {
     var limits: ResourceConfig = .{};
+
     try std.testing.expectEqual(1, try resource.ioWeight(10));
     try std.testing.expectError(error.InvalidIoWeight, resource.ioWeight(1001));
     try std.testing.expectError(error.UnsupportedLeafWeight, resource.applyDevices(&limits, .{ .blockIO = .{ .leafWeight = 10 } }));
     var rates = [_]oci.LinuxThrottleDevice{.{ .major = -1, .minor = 0, .rate = 1 }};
+
     try std.testing.expectError(error.InvalidBlockDevice, resource.applyDevices(&limits, .{ .blockIO = .{ .throttleReadBpsDevice = &rates } }));
     rates[0].major = 8;
     rates[0].rate = 0;
@@ -1386,14 +1572,22 @@ test "reject invalid I/O, hugepage and RDMA requests" {
 test "unified controllers are enabled once and cannot change membership or escape the leaf" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+
     defer a.free(path);
+
     const id = try a.dupeSentinel(u8, "demo", 0);
+
     defer a.free(id);
+
     var group = Cgroup{ .allocator = a, .path = path, .container_id = id, .parent_fd = -1 };
     var map: std.json.ArrayHashMap([]const u8) = .{};
+
     defer map.map.deinit(a);
+
     var limits: ResourceConfig = .{};
 
     for ([_][]const u8{ "../pids.max", "cpu./x", "cpu.max\x00", "cgroup.procs", "cgroup.kill", "cgroup.subtree_control", "cpu +io.max" }) |key| {
@@ -1424,6 +1618,7 @@ test "unified controllers are enabled once and cannot change membership or escap
 test "cgroupfs resolves OCI paths and rejects unsafe components" {
     var buf: [4096]u8 = undefined;
     const parent = mount_root ++ "/thorcon";
+
     try std.testing.expectError(error.InvalidCgroupPath, resolvePath(&buf, mount_root ++ "/../escape", "demo", null));
     try std.testing.expectEqualStrings(parent ++ "/demo", try resolvePath(&buf, parent, "demo", null));
     try std.testing.expectEqualStrings(mount_root ++ "/cgrouptest", try resolvePath(&buf, parent, "demo", "/cgrouptest"));

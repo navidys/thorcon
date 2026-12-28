@@ -15,6 +15,7 @@ pub const Program = struct {
     pub fn install(self: Program) !void {
         if (self.instructions.len == 0 or self.instructions.len > 4096 or self.flags & ~allowed_flags != 0)
             return error.InvalidSeccompProgram;
+
         const filter = extern struct { len: u16, filter: [*]const u64 }{
             .len = @intCast(self.instructions.len),
             .filter = self.instructions.ptr,
@@ -22,8 +23,10 @@ pub const Program = struct {
         // seccomp_load would implicitly set no_new_privs. Only the OCI
         // process configuration controls that bit. TSYNC can return a TID.
         const result = linux.seccomp(sc.SET_MODE_FILTER, self.flags, &filter);
+
         if (result != 0) {
             std.log.err("seccomp installation failed: result={d}", .{@as(isize, @bitCast(result))});
+
             return error.SeccompInstallFailed;
         }
     }
@@ -31,7 +34,10 @@ pub const Program = struct {
 
 fn action(kind: oci.LinuxSeccompAction, data: ?u32) !u32 {
     const value = data orelse c.EPERM;
-    if (value > sc.RET.DATA) return error.InvalidSeccompData;
+
+    if (value > sc.RET.DATA)
+        return error.InvalidSeccompData;
+
     return switch (kind) {
         .ScmpActAllow => sc.RET.ALLOW,
         .ScmpActKill, .ScmpActKillThread => sc.RET.KILL_THREAD,
@@ -55,6 +61,7 @@ fn flagValue(flag: oci.LinuxSeccompFilterFlag) !u32 {
 
 pub const supported_actions = blk: {
     var values: []const oci.LinuxSeccompAction = &.{};
+
     for (std.meta.tags(oci.LinuxSeccompAction)) |kind| {
         _ = action(kind, null) catch continue;
         values = values ++ .{kind};
@@ -64,6 +71,7 @@ pub const supported_actions = blk: {
 
 pub const supported_flags = blk: {
     var values: []const oci.LinuxSeccompFilterFlag = &.{};
+
     for (std.meta.tags(oci.LinuxSeccompFilterFlag)) |flag| {
         _ = flagValue(flag) catch continue;
         values = values ++ .{flag};
@@ -72,30 +80,48 @@ pub const supported_flags = blk: {
 };
 
 pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program {
-    if (profile.listenerPath != null or profile.listenerMetadata != null) return error.SeccompNotifyUnsupported;
+    if (profile.listenerPath != null or profile.listenerMetadata != null)
+        return error.SeccompNotifyUnsupported;
+
     var flags: u32 = 0;
+
     for (profile.flags orelse &.{}) |flag| {
         flags |= try flagValue(flag);
     }
+
     const default = try action(profile.defaultAction, profile.defaultErrnoRet);
     const ctx = c.seccomp_init(default) orelse return error.SeccompInitFailed;
+
     defer c.seccomp_release(ctx);
+
     for (profile.architectures orelse &.{}) |arch| {
         var name: [32]u8 = undefined;
         const lower = std.ascii.lowerString(&name, @tagName(arch)["ScmpArch".len..]);
+
         name[lower.len] = 0;
         const token = c.seccomp_arch_resolve_name(&name);
-        if (token == 0) return error.InvalidSeccompArchitecture;
+
+        if (token == 0)
+            return error.InvalidSeccompArchitecture;
+
         const rc = c.seccomp_arch_add(ctx, token);
-        if (rc != 0 and rc != -c.EEXIST) return error.InvalidSeccompArchitecture;
+
+        if (rc != 0 and rc != -c.EEXIST)
+            return error.InvalidSeccompArchitecture;
     }
+
     for (profile.syscalls orelse &.{}) |rule| {
         const verdict = try action(rule.action, rule.errnoRet);
         const args = rule.args orelse &.{};
         var comparisons: [6]c.struct_scmp_arg_cmp = undefined;
-        if (args.len > comparisons.len or rule.names.len == 0) return error.InvalidSeccompRule;
+
+        if (args.len > comparisons.len or rule.names.len == 0)
+            return error.InvalidSeccompRule;
+
         for (args, 0..) |arg, i| {
-            if (arg.index >= 6) return error.InvalidSeccompArgument;
+            if (arg.index >= 6)
+                return error.InvalidSeccompArgument;
+
             comparisons[i] = .{
                 .arg = @intCast(arg.index),
                 .op = switch (arg.op) {
@@ -111,13 +137,22 @@ pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program
                 .datum_b = arg.valueTwo orelse 0,
             };
         }
+
         for (rule.names) |name| {
-            if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidSeccompSyscall;
+            if (std.mem.indexOfScalar(u8, name, 0) != null)
+                return error.InvalidSeccompSyscall;
+
             const z = try allocator.dupeSentinel(u8, name, 0);
+
             defer allocator.free(z);
+
             const nr = c.seccomp_syscall_resolve_name(z.ptr);
-            if (nr == -1) return error.InvalidSeccompSyscall;
+
+            if (nr == -1)
+                return error.InvalidSeccompSyscall;
+
             if (verdict == default) continue;
+
             if (c.seccomp_rule_add_array(ctx, verdict, nr, @intCast(args.len), &comparisons) != 0)
                 return error.InvalidSeccompRule;
         }
@@ -127,12 +162,17 @@ pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program
         return exportViaFd(allocator, ctx, flags);
 
     var bytes: usize = 0;
+
     if (c.seccomp_export_bpf_mem(ctx, null, &bytes) != 0 or bytes == 0 or bytes % 8 != 0 or bytes / 8 > 4096)
         return error.InvalidSeccompProgram;
+
     const words = try allocator.alloc(u64, bytes / 8);
+
     errdefer allocator.free(words);
+
     if (c.seccomp_export_bpf_mem(ctx, words.ptr, &bytes) != 0 or bytes != words.len * 8)
         return error.SeccompExportFailed;
+
     return .{ .instructions = words, .flags = flags };
 }
 
@@ -145,32 +185,55 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
         \\ "args":[{"index":0,"value":255,"valueTwo":7,"op":"SCMP_CMP_MASKED_EQ"}]}]}
     , .{});
     defer profile.deinit();
+
     const program = try compile(a, profile.value);
+
     defer a.free(program.instructions);
+
     const bytes = try std.json.Stringify.valueAlloc(a, program, .{});
+
     defer a.free(bytes);
+
     const saved = try std.json.parseFromSlice(Program, a, bytes, .{});
+
     defer saved.deinit();
     try std.testing.expectEqualSlices(u64, program.instructions, saved.value.instructions);
     const pid = c.fork();
-    if (pid < 0) return error.ForkFailed;
+
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
-        if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0) c._exit(1);
+        if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
+            c._exit(1);
+
         saved.value.install() catch c._exit(2);
-        if (@as(isize, @bitCast(linux.syscall0(.getppid))) != -42) c._exit(3);
-        if (@as(isize, @bitCast(linux.syscall1(.getpgid, 263))) != -43) c._exit(4);
-        if (@as(isize, @bitCast(linux.syscall1(.getpgid, 0))) < 0) c._exit(5);
+
+        if (@as(isize, @bitCast(linux.syscall0(.getppid))) != -42)
+            c._exit(3);
+
+        if (@as(isize, @bitCast(linux.syscall1(.getpgid, 263))) != -43)
+            c._exit(4);
+
+        if (@as(isize, @bitCast(linux.syscall1(.getpgid, 0))) < 0)
+            c._exit(5);
+
         c._exit(0);
     }
+
     var status: c_int = undefined;
+
     while (c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.WaitFailed;
     }
+
     try std.testing.expectEqual(0, status);
 }
 
 test "unsupported and invalid filters fail closed" {
     const a = std.testing.allocator;
+
     try std.testing.expectError(error.SeccompNotifyUnsupported, compile(a, .{ .defaultAction = .ScmpActNotify }));
     try std.testing.expectError(error.InvalidSeccompData, compile(a, .{ .defaultAction = .ScmpActErrno, .defaultErrnoRet = 65536 }));
     const profile = try std.json.parseFromSlice(oci.LinuxSeccomp, a,
@@ -187,17 +250,23 @@ test "unsupported and invalid filters fail closed" {
 fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32) !Program {
     const fd = c.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC);
 
-    if (fd < 0) return error.SeccompExportFailed;
+    if (fd < 0)
+        return error.SeccompExportFailed;
+
     defer _ = c.close(fd);
 
-    if (c.seccomp_export_bpf(ctx, fd) != 0) return error.SeccompExportFailed;
+    if (c.seccomp_export_bpf(ctx, fd) != 0)
+        return error.SeccompExportFailed;
+
     const size = c.lseek(fd, 0, c.SEEK_END);
 
     if (size <= 0 or @rem(size, 8) != 0 or size > 4096 * 8)
         return error.InvalidSeccompProgram;
 
     const words = try allocator.alloc(u64, @intCast(@divExact(size, 8)));
+
     errdefer allocator.free(words);
+
     const data = std.mem.sliceAsBytes(words);
     var offset: usize = 0;
 
@@ -206,7 +275,9 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
 
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
 
-        if (n <= 0) return error.SeccompExportFailed;
+        if (n <= 0)
+            return error.SeccompExportFailed;
+
         offset += @intCast(n);
     }
 
@@ -215,14 +286,18 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
 
 test "descriptor export preserves the libseccomp program" {
     const ctx = c.seccomp_init(sc.RET.ALLOW) orelse return error.SeccompInitFailed;
+
     defer c.seccomp_release(ctx);
+
     const program = try exportViaFd(std.testing.allocator, ctx, 0);
+
     defer std.testing.allocator.free(program.instructions);
     try std.testing.expect(program.instructions.len > 0);
 
     if (comptime @hasDecl(c, "seccomp_export_bpf_mem")) {
         var expected: [4096]u64 = undefined;
         var bytes: usize = @sizeOf(@TypeOf(expected));
+
         try std.testing.expectEqual(0, c.seccomp_export_bpf_mem(ctx, &expected, &bytes));
         try std.testing.expectEqualSlices(u64, expected[0 .. bytes / 8], program.instructions);
     }

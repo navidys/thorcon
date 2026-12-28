@@ -59,15 +59,20 @@ pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: ?u32) ProcessError!void 
     if (c.chdir(cwd) != 0) {
         const err = std.c._errno().*;
         std.log.err("chdir({s}) failed: errno={d}", .{ cwd, err });
+
         return error.ChangeDirectoryFailed;
     }
 
     // Mark all other inherited descriptors CLOEXEC, without closing the
     // create readiness socket or the start-gate listener prematurely.
-    const fd_errno = if (preserve_fds) |count| protectDescriptors(count) else 0;
+    const fd_errno = if (preserve_fds) |count|
+        protectDescriptors(count)
+    else
+        0;
 
     if (fd_errno != 0) {
         std.log.err("close_range(CLOEXEC) failed: errno={d}", .{fd_errno});
+
         return error.FileDescriptorSetupFailed;
     }
 
@@ -85,7 +90,10 @@ pub fn execAfterStart(
     // The accepted ticket must remain open until exec or explicit error.
     // An early filter may deny close_range. In that case all internal
     // descriptors were protected before loading it and accept4 uses CLOEXEC.
-    const fd_errno = if (config.descriptors_protected) 0 else protectDescriptors(config.preserve_fds);
+    const fd_errno = if (config.descriptors_protected)
+        0
+    else
+        protectDescriptors(config.preserve_fds);
 
     if (fd_errno != 0) {
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
@@ -134,11 +142,15 @@ fn validate(config: ProcessConfig) ProcessError!void {
 /// Validate before opening state directories or internal sockets. A missing
 /// inherited FD must never be filled by a runtime descriptor.
 pub fn validatePreservedFds(count: u32) !void {
-    if (count > std.math.maxInt(c_int) - 2) return error.InvalidPreserveFds;
+    if (count > std.math.maxInt(c_int) - 2)
+        return error.InvalidPreserveFds;
+
     for (0..count) |i| {
         const fd: c_int = @intCast(3 + i);
         const flags = c.fcntl(fd, c.F_GETFD);
-        if (flags < 0 or flags & c.FD_CLOEXEC != 0) return error.InvalidPreserveFds;
+
+        if (flags < 0 or flags & c.FD_CLOEXEC != 0)
+            return error.InvalidPreserveFds;
     }
 }
 
@@ -156,6 +168,7 @@ pub fn protectDescriptors(count: u32) c_int {
 
     if (signed < 0 and signed >= -4095)
         return @intCast(-signed);
+
     return 0;
 }
 
@@ -175,6 +188,7 @@ fn resetSignalDispositions() ProcessError!void {
                 continue;
 
             std.log.err("signal({d}, SIG_DFL) failed: errno={d}", .{ sig, err });
+
             return error.SignalDispositionFailed;
         }
     }
@@ -186,6 +200,7 @@ fn resetSignalMask() ProcessError!void {
     if (c.sigemptyset(&mask) != 0) {
         const err = std.c._errno().*;
         std.log.err("sigemptyset failed: errno={d}", .{err});
+
         return error.SignalMaskFailed;
     }
 
@@ -194,6 +209,7 @@ fn resetSignalMask() ProcessError!void {
     if (c.sigprocmask(c.SIG_SETMASK, &mask, null) != 0) {
         const err = std.c._errno().*;
         std.log.err("sigprocmask failed: errno={d}", .{err});
+
         return error.SignalMaskFailed;
     }
 }
@@ -260,21 +276,31 @@ test "standard execution failure exit codes" {
 test "only requested consecutive descriptors survive exec" {
     try std.testing.expectError(error.InvalidPreserveFds, validatePreservedFds(std.math.maxInt(u32)));
     const pid = c.fork();
-    if (pid < 0) return error.ForkFailed;
+
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
         if (c.dup2(1, 3) < 0 or c.dup2(1, 5) < 0) c._exit(1);
         _ = c.close(4);
+
         if (validatePreservedFds(2)) |_| c._exit(2) else |_| {}
         if (c.dup2(1, 4) < 0) c._exit(3);
         validatePreservedFds(2) catch c._exit(4);
+
         if (protectDescriptors(2) != 0) c._exit(5);
         const argv = [_]?[*:0]const u8{ "sh", "-c", "test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5", null };
+
         _ = c.execv("/bin/sh", @ptrCast(&argv));
         c._exit(6);
     }
+
     var status: c_int = undefined;
+
     while (c.waitpid(pid, &status, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.WaitFailed;
     }
+
     try std.testing.expectEqual(0, status);
 }

@@ -143,18 +143,26 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, li
 
     try limits.validate();
     var dir = try state.StateDir.open(allocator, root, id);
+
     defer dir.deinit();
+
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
+
     const rec = &parsed.value;
 
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.ContainerNotRunning;
+
     const path = rec.cgroup_path orelse return error.ManagedCgroupRequired;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
+
     defer _ = c.close(fd);
 
-    if (try rec.refresh()) return error.ContainerNotRunning;
+    if (try rec.refresh())
+        return error.ContainerNotRunning;
+
     try limits.apply(allocator, fd);
 }
 
@@ -172,31 +180,42 @@ pub fn @"resume"(allocator: std.mem.Allocator, root: []const u8, id: []const u8)
 
 fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, paused: bool) !void {
     var dir = try state.StateDir.open(allocator, root, id);
+
     defer dir.deinit();
+
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
+
     const rec = &parsed.value;
 
-    if (rec.status != .running and rec.status != .paused) return error.ContainerNotRunning;
+    if (rec.status != .running and rec.status != .paused)
+        return error.ContainerNotRunning;
 
     const path = rec.cgroup_path orelse return error.RootlessCgroupUnsupported;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
+
     defer _ = c.close(fd);
 
-    if (try rec.refresh()) return error.ContainerNotRunning;
+    if (try rec.refresh())
+        return error.ContainerNotRunning;
 
     // Remember the local request separately from the effective frozen state,
     // which can also reflect an ancestor cgroup.
     const before = try cgroup.freezeRequested(fd);
 
-    if (before != paused) try cgroup.requestFreeze(fd, paused);
+    if (before != paused)
+        try cgroup.requestFreeze(fd, paused);
+
     errdefer if (before != paused) {
         cgroup.requestFreeze(fd, before) catch |err|
             std.log.err("restore cgroup.freeze: {s}", .{@errorName(err)});
     };
     try cgroup.waitFrozen(fd, paused, 5000);
 
-    if (try rec.refresh()) return error.ContainerNotRunning;
+    if (try rec.refresh())
+        return error.ContainerNotRunning;
+
     rec.status = if (paused) .paused else .running;
     try dir.save(rec);
 }
@@ -214,9 +233,11 @@ pub fn startAt(
     logger.lifecycle("start", container_id);
 
     var dir = try state.StateDir.open(allocator, state_root, container_id);
+
     defer dir.deinit();
 
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
     try startLocked(allocator, &dir, &parsed.value, timeout_ms);
 }
@@ -226,6 +247,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
 
     if (config.detach) {
         try launchDetached(allocator, config, .detached);
+
         return 0;
     }
 
@@ -248,6 +270,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     const pid = try launchLocked(allocator, config, launch, &dir, .foreground, &mon);
 
     var reaped = false;
+
     defer {
         if (!reaped) {
             if (cancelChild(pid)) {
@@ -281,6 +304,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     };
 
     std.log.debug("container {s} exited with code {d}", .{ config.container_id, code });
+
     return code;
 }
 
@@ -294,9 +318,13 @@ pub fn queryStateAt(
     container_id: []const u8,
 ) ![]u8 {
     var dir = try state.StateDir.open(allocator, state_root, container_id);
+
     defer dir.deinit();
+
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
+
     return parsed.value.json(allocator); // caller frees result
 }
 
@@ -321,10 +349,13 @@ pub fn killAt(
 
     if (signal_number <= 0 or signal_number >= c.NSIG)
         return error.InvalidSignal;
+
     var dir = try state.StateDir.open(allocator, state_root, container_id);
+
     defer dir.deinit();
 
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
     try signalLocked(&dir, &parsed.value, signal_number, false);
 }
@@ -346,16 +377,23 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
     if (opened < 0) {
         const err = std.c._errno().*;
 
-        if (err == c.ENOSYS) return error.PidfdUnavailable;
-        if (err == c.ESRCH) return error.ProcessNotFound;
+        if (err == c.ENOSYS)
+            return error.PidfdUnavailable;
+
+        if (err == c.ESRCH)
+            return error.ProcessNotFound;
+
         return errnoReported("pidfd_open", err, error.SignalFailed);
     }
+
     const pidfd: c_int = @intCast(opened);
+
     defer _ = c.close(pidfd);
 
     // Revalidate identity after obtaining the stable handle.
     if (try rec.refresh()) {
         try dir.save(rec);
+
         return error.ProcessNotFound;
     }
 
@@ -370,8 +408,12 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
     if (rc != 0) {
         const err = std.c._errno().*;
 
-        if (err == c.ENOSYS) return error.PidfdUnavailable;
-        if (err == c.ESRCH) return error.ProcessNotFound;
+        if (err == c.ENOSYS)
+            return error.PidfdUnavailable;
+
+        if (err == c.ESRCH)
+            return error.ProcessNotFound;
+
         return errnoReported("pidfd_send_signal", err, error.SignalFailed);
     }
 
@@ -380,9 +422,14 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
         var event = c.struct_pollfd{ .fd = pidfd, .events = c.POLLIN };
         const result = c.poll(&event, 1, 5000);
 
-        if (result < 0) return errnoReported("poll pidfd", std.c._errno().*, error.SignalFailed);
-        if (result == 0) return error.ContainerStopTimeout;
-        if (event.revents & (c.POLLIN | c.POLLHUP) == 0) return error.SignalFailed;
+        if (result < 0)
+            return errnoReported("poll pidfd", std.c._errno().*, error.SignalFailed);
+
+        if (result == 0)
+            return error.ContainerStopTimeout;
+
+        if (event.revents & (c.POLLIN | c.POLLHUP) == 0)
+            return error.SignalFailed;
     }
 }
 
@@ -409,10 +456,13 @@ pub fn deleteWithForce(
 
     var dir = state.StateDir.open(allocator, state_root, container_id) catch |err| {
         if (force and err == error.ContainerNotFound) return;
+
         return err;
     };
     defer dir.deinit();
+
     var parsed = try dir.loadFresh();
+
     defer parsed.deinit();
 
     // Keep the state lock across signal, exit confirmation and removal.
@@ -422,7 +472,8 @@ pub fn deleteWithForce(
             else => return err,
         };
 
-        if (try parsed.value.refresh()) try dir.save(&parsed.value);
+        if (try parsed.value.refresh())
+            try dir.save(&parsed.value);
     }
 
     try deleteLocked(allocator, &dir, &parsed.value);
@@ -438,6 +489,7 @@ pub fn collect(
     root_dir: []const u8,
 ) ![]ContainerInfo {
     var rows: std.ArrayList(ContainerInfo) = .empty;
+
     errdefer {
         for (rows.items) |row| row.deinit(allocator);
         rows.deinit(allocator);
@@ -455,6 +507,7 @@ pub fn collect(
         return error.InvalidStateRoot;
 
     const root_z = try allocator.dupeSentinel(u8, clean_root, 0);
+
     defer allocator.free(root_z);
 
     const root_fd = c.open(
@@ -467,11 +520,13 @@ pub fn collect(
 
         if (err == c.ENOENT)
             return rows.toOwnedSlice(allocator);
+
         return collectFailed("open state root", err, error.OpenStateFailed);
     }
 
     // fdopendir() assumes ownership on success.
     var own_fd = true;
+
     defer {
         if (own_fd)
             _ = c.close(root_fd);
@@ -493,6 +548,7 @@ pub fn collect(
 
     if (stream == null)
         return collectFailed("fdopendir state root", std.c._errno().*, error.ReadDirectoryFailed);
+
     own_fd = false;
     defer _ = c.closedir(stream);
 
@@ -505,6 +561,7 @@ pub fn collect(
 
             if (err != 0)
                 return collectFailed("readdir state root", err, error.ReadDirectoryFailed);
+
             break;
         };
 
@@ -525,6 +582,7 @@ pub fn collect(
 
             if (err == c.ENOENT)
                 continue;
+
             return collectFailed("fstatat container directory", err, error.ReadDirectoryFailed);
         }
 
@@ -536,6 +594,7 @@ pub fn collect(
         if (try readContainer(allocator, clean_root, id)) |row| {
             rows.append(allocator, row) catch |err| {
                 row.deinit(allocator);
+
                 return err;
             };
         }
@@ -543,6 +602,7 @@ pub fn collect(
 
     // Stable output regardless of filesystem enumeration order.
     std.mem.sort(ContainerInfo, rows.items, {}, lessThan);
+
     return rows.toOwnedSlice(allocator);
 }
 
@@ -567,7 +627,9 @@ fn readContainer(
 
     const record = &parsed.value;
     const owned_id = try allocator.dupe(u8, record.id);
+
     errdefer allocator.free(owned_id);
+
     const owned_bundle = try allocator.dupe(u8, record.bundle);
 
     return .{
@@ -585,6 +647,7 @@ fn lessThan(_: void, a: ContainerInfo, b: ContainerInfo) bool {
 
 fn collectFailed(operation: []const u8, err: c_int, result: CollectError) CollectError {
     std.log.err("{s} failed: errno={d}", .{ operation, err });
+
     return result;
 }
 
@@ -609,7 +672,9 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     try process.validatePreservedFds(config.preserve_fds);
     const launch = try validateConfig(config, mode);
 
-    if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0) return error.UserNamespaceRequired;
+    if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0)
+        return error.UserNamespaceRequired;
+
     return launch;
 }
 
@@ -626,13 +691,16 @@ fn isVirtualMount(kind: []const u8, destination: []const u8) bool {
     };
 
     for (virtual) |entry| {
-        if (std.mem.eql(u8, kind, entry[0]) and std.mem.eql(u8, destination, entry[1])) return true;
+        if (std.mem.eql(u8, kind, entry[0]) and std.mem.eql(u8, destination, entry[1]))
+            return true;
     }
+
     return false;
 }
 
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
     const uid = c.geteuid();
+
     return validateConfigFor(config, mode, if (uid != 0) .unprivileged else if (try idmap.rootlessUid() != null) .mapped_root else .host_root);
 }
 
@@ -642,10 +710,13 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     try state.validateId(config.container_id);
     _ = try state.Record.init(config.container_id, config.spec.bundle_path);
 
-    if (config.pidfd_socket) |path| try terminal.validatePidfdSocket(path);
+    if (config.pidfd_socket) |path|
+        try terminal.validatePidfdSocket(path);
 
     if (config.pid_file) |path| {
-        if (path.len == 0) return error.InvalidConfiguration;
+        if (path.len == 0)
+            return error.InvalidConfiguration;
+
         try runconfig.validateString(path);
     }
 
@@ -666,7 +737,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
 
     const oci = config.spec.spec();
 
-    if (mode != .create and oci.process == null) return error.MissingProcess;
+    if (mode != .create and oci.process == null)
+        return error.MissingProcess;
 
     var ns = namespace.NamespaceConfig{
         .new_uts = false,
@@ -679,7 +751,9 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     if (oci.linux) |linux| {
         for (linux.namespaces orelse &.{}) |entry| {
             if (seen.contains(entry.type)) {
-                if (entry.type == .Time) return error.DuplicateTimeNamespace;
+                if (entry.type == .Time)
+                    return error.DuplicateTimeNamespace;
+
                 return error.DuplicateNamespace;
             }
             seen.insert(entry.type);
@@ -687,6 +761,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             if (entry.path) |path| {
                 try namespace.validatePath(path);
                 ns.join.set(entry.type, path);
+
                 continue;
             }
 
@@ -702,7 +777,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             }
         }
 
-        if (linux.timeOffsets != null and ns.time == null) return error.TimeNamespaceRequired;
+        if (linux.timeOffsets != null and ns.time == null)
+            return error.TimeNamespaceRequired;
     }
 
     // Inherited and joined mount namespaces share a mount table. Only a
@@ -716,7 +792,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
             for (mounts) |mount| {
                 const kind = mount.type orelse return error.MountNamespaceRequired;
 
-                if (!isVirtualMount(kind, mount.destination)) return error.MountNamespaceRequired;
+                if (!isVirtualMount(kind, mount.destination))
+                    return error.MountNamespaceRequired;
             }
 
             if (mounts.len != 0)
@@ -728,17 +805,21 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         ns.hostname = config.spec.hostname() orelse "thorcon";
         ns.domainname = config.spec.domainname();
     } else if (config.spec.hostname() != null or config.spec.domainname() != null) {
-        if (ns.join.get(.Uts) == null) return error.UnsupportedNamespace;
+        if (ns.join.get(.Uts) == null)
+            return error.UnsupportedNamespace;
+
         std.log.warn("preserving hostname and domain name of joined UTS namespace", .{});
     }
 
-    if (oci.linux) |linux| try sysctl.configure(linux.sysctl, &ns);
+    if (oci.linux) |linux|
+        try sysctl.configure(linux.sysctl, &ns);
 
     // Detached terminal mode needs an independent receiver to retain
     // the PTY master after the create CLI exits.
     if (config.console_socket) |path| {
         if (!config.spec.terminal())
             return error.InvalidConfiguration;
+
         try terminal.validateSocketPath(path);
     } else if (mode != .foreground and config.spec.terminal()) {
         return error.ConsoleSocketRequired;
@@ -779,10 +860,14 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         }
 
         if (linux.cgroupsPath) |path| {
-            if (manager == .none) return error.RootlessCgroupUnsupported;
+            if (manager == .none)
+                return error.RootlessCgroupUnsupported;
+
             if (manager == .systemd) {
                 scope = systemd.Scope.parse(path) catch |err| {
-                    if (rootless) return error.RootlessCgroupUnsupported;
+                    if (rootless)
+                        return error.RootlessCgroupUnsupported;
+
                     return err;
                 };
             }
@@ -793,6 +878,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
                 inline for (@typeInfo(@TypeOf(resources)).@"struct".field_names) |name| {
                     if (@field(resources, name) != null) {
                         std.log.warn("none mode cannot enforce linux.resources.{s}", .{name});
+
                         return error.RootlessCgroupUnsupported;
                     }
                 }
@@ -801,6 +887,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
 
         if (manager == .cgroupfs and !rootless) {
             var buf: [4095]u8 = undefined;
+
             _ = try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, linux.cgroupsPath);
         }
     }
@@ -810,6 +897,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         if (c.fcntl(fd, c.F_GETFD) < 0)
             return error.LogSetupFailed;
     }
+
     return .{
         .ns = ns,
         .scope = scope,
@@ -829,7 +917,9 @@ fn launchLocked(
     mon: ?*monitor.Monitor,
 ) !c_int {
     var rec = try state.Record.init(config.container_id, config.spec.bundle_path);
+
     defer if (rec.seccomp) |filter| allocator.free(filter.instructions);
+
     const spec = config.spec.spec();
     const runtime_hooks: hook_runner.RuntimeCreate = if (spec.hooks) |h| .{
         .prestart = h.prestart orelse &.{},
@@ -837,7 +927,11 @@ fn launchLocked(
     } else .{};
     // Rollback can delete the container before init reaches the created state.
     rec.poststop = if (spec.hooks) |h| h.poststop orelse &.{} else &.{};
-    rec.poststart = if (spec.hooks) |h| h.poststart orelse &.{} else &.{};
+    rec.poststart = if (spec.hooks) |h|
+        h.poststart orelse &.{}
+    else
+        &.{};
+
     if (rec.poststart.len != 0 or rec.poststop.len != 0) {
         rec.ociVersion = spec.ociVersion;
         rec.annotations = spec.annotations;
@@ -845,27 +939,35 @@ fn launchLocked(
     rec.capabilities = launch.capabilities;
     rec.no_new_privileges = config.spec.noNewPrivileges();
 
-    if (config.spec.spec().process) |proc| rec.rlimits = proc.rlimits orelse &.{};
+    if (config.spec.spec().process) |proc|
+        rec.rlimits = proc.rlimits orelse &.{};
 
     const manager = launch.manager;
     const ns_config = launch.ns;
     const joined_user = ns_config.join.get(.User) != null;
     const rootless = launch.rootless;
+
     rec.joined_pid = !ns_config.new_pid;
     rec.joined_user = joined_user;
     rec.new_user = ns_config.new_user;
     const limits = launch.limits;
+
     rec.cgroup_manager = manager;
 
     // The optional cgroup lives until rollback has completed.
     var cg_opt: ?cgroup.Cgroup = null;
+
     defer if (cg_opt) |*cg| cg.deinit();
 
     var child_pid: ?c_int = null;
     var keep = false;
+
     defer {
         if (!keep) {
-            const stopped = if (child_pid) |pid| cancelChild(pid) else true;
+            const stopped = if (child_pid) |pid|
+                cancelChild(pid)
+            else
+                true;
 
             if (stopped) {
                 rec.markStopped(null);
@@ -895,20 +997,32 @@ fn launchLocked(
     }
 
     if (spec.linux) |settings| {
-        if (settings.seccomp) |profile| rec.seccomp = try @import("seccomp.zig").compile(allocator, profile);
+        if (settings.seccomp) |profile|
+            rec.seccomp = try @import("seccomp.zig").compile(allocator, profile);
     }
+
     try dir.save(&rec);
 
     if (manager == .cgroupfs) {
-        const configured = if (config.spec.spec().linux) |linux| linux.cgroupsPath else null;
+        const configured = if (config.spec.spec().linux) |linux|
+            linux.cgroupsPath
+        else
+            null;
+
         var buf: [4095]u8 = undefined;
         var base_buf: [4096]u8 = undefined;
-        const base = if (rootless) try cgroup.delegatedParent(&base_buf, limits) else null;
+        const base = if (rootless)
+            try cgroup.delegatedParent(&base_buf, limits)
+        else
+            null;
+
         const path = if (base) |delegation|
             try cgroup.resolveDelegated(&buf, delegation, config.container_id, configured)
         else
             try cgroup.resolvePath(&buf, config.cgroup_parent, config.container_id, configured);
+
         const parent = std.fs.path.dirname(path) orelse return error.InvalidCgroupPath;
+
         if (base) |delegation|
             try cgroup.prepareSubtree(delegation, parent, limits)
         else
@@ -917,21 +1031,30 @@ fn launchLocked(
         cg_opt = cgroup.create(allocator, parent, std.fs.path.basename(path)) catch |err|
             return reported("cgroup creation", err, error.CgroupCreationFailed);
         const cg = &cg_opt.?;
+
         rec.cgroup_path = cg.path;
         const fd = c.openat(cg.parent_fd, cg.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-        if (fd < 0) return error.CgroupCreationFailed;
+        if (fd < 0)
+            return error.CgroupCreationFailed;
+
         defer _ = c.close(fd);
         rec.cgroup_inode = try cgroup.directoryInode(fd);
         try dir.save(&rec);
         cg.configureControls(limits) catch |err|
             return reported("cgroup resource limits", err, error.CgroupConfigurationFailed);
     }
+
     const socket_path = try dir.filePath(sync.socket_name);
+
     defer allocator.free(socket_path);
+
     var gate = try sync.StartGate.create(socket_path);
+
     defer gate.deinit();
+
     var ready = try sync.ReadyPair.init();
+
     defer ready.deinit();
 
     // Preserve namespace.createPaused(read_fd, write_fd)'s contract.
@@ -941,13 +1064,17 @@ fn launchLocked(
 
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release) != 0)
         return errnoReported("cgroup release socketpair", std.c._errno().*, error.PipeFailed);
+
     defer closeFd(&release[0]);
     defer closeFd(&release[1]);
 
     // Detached create cannot retain the invoking CLI's terminal/stdio.
     var log_fd: c_int = -1;
+
     defer closeFd(&log_fd);
+
     var null_fd: c_int = -1;
+
     defer closeFd(&null_fd);
 
     if (mode != .foreground) {
@@ -955,6 +1082,7 @@ fn launchLocked(
 
         if (log_fd < 0)
             return errnoReported("open container log", std.c._errno().*, error.LogSetupFailed);
+
         null_fd = c.open("/dev/null", c.O_RDONLY | c.O_CLOEXEC);
 
         if (null_fd < 0)
@@ -965,6 +1093,7 @@ fn launchLocked(
     // The child inherits the connected socket, allocates its private
     // PTY after rootfs setup, and sends the master using SCM_RIGHTS.
     var console: ?terminal.ChildConsole = null;
+
     defer if (console) |*con| con.deinit();
 
     if (config.console_socket) |path| {
@@ -980,6 +1109,7 @@ fn launchLocked(
 
         if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair) != 0)
             return error.SocketFailed;
+
         mon.?.handoff = pair[0];
         console = .{
             .fd = pair[1],
@@ -992,13 +1122,27 @@ fn launchLocked(
     // before release: rootfs setup must never run in the runtime namespace.
     const host_mount = try namespaceIdentity("/proc/self/ns/mnt");
     const shared_mount = ns_config.join.get(.Mount) != null;
-    const expected_root = if (shared_mount) try namespaceIdentity(config.spec.rootfs_path) else null;
-    const host_pts = if (shared_mount and console != null) try terminal.hostDevptsDevice() else null;
+    const expected_root = if (shared_mount)
+        try namespaceIdentity(config.spec.rootfs_path)
+    else
+        null;
 
-    const container_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h| h.create_container orelse &.{} else &.{};
+    const host_pts = if (shared_mount and console != null)
+        try terminal.hostDevptsDevice()
+    else
+        null;
+
+    const container_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h|
+        h.create_container orelse &.{}
+    else
+        &.{};
+
     const files = try hook_runner.openFiles(allocator, container_hooks);
+
     defer hook_runner.closeFiles(allocator, files, files.len);
+
     var input = rec.ociState();
+
     input.ociVersion = spec.ociVersion;
     input.annotations = spec.annotations;
     const stage: ?hook_runner.Container = if (container_hooks.len == 0) null else .{
@@ -1010,6 +1154,7 @@ fn launchLocked(
 
     const settings = if (spec.linux) |linux| linux.sysctl else null;
     var sysctl_proc = try sysctl.openProc(settings);
+
     defer closeFd(&sysctl_proc);
 
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
@@ -1050,7 +1195,8 @@ fn launchLocked(
             }
 
             if (stage) |container| {
-                if (!ns_config.new_mount) container.invoke() catch childError(&ready, "createContainer", 106);
+                if (!ns_config.new_mount)
+                    container.invoke() catch childError(&ready, "createContainer", 106);
             } else if (runtime_hooks.enabled()) {
                 _ = ready.waitForHooks() catch c._exit(125);
             }
@@ -1065,14 +1211,24 @@ fn launchLocked(
 
                     const selected = namespaceIdentity("/") catch childError(&ready, "verify joined root", 105);
 
-                    if (!sameNamespace(root, selected)) childError(&ready, "joined root does not match OCI root", 105);
+                    if (!sameNamespace(root, selected))
+                        childError(&ready, "joined root does not match OCI root", 105);
                 }
             }
 
             const init_config = init.InitConfig{
-                .scheduler = if (spec.process) |proc| proc.scheduler else null,
-                .io_priority = if (spec.process) |proc| proc.ioPriority else null,
-                .container_hooks = if (ns_config.new_mount) stage else null,
+                .scheduler = if (spec.process) |proc|
+                    proc.scheduler
+                else
+                    null,
+                .io_priority = if (spec.process) |proc|
+                    proc.ioPriority
+                else
+                    null,
+                .container_hooks = if (ns_config.new_mount)
+                    stage
+                else
+                    null,
                 .rootfs_path = config.spec.rootfs_path,
                 .no_pivot = config.no_pivot,
                 .mounts = config.spec.mounts,
@@ -1083,7 +1239,10 @@ fn launchLocked(
                 .readonly = config.spec.readonlyRootfs(),
                 .process = if (config.spec.spec().process != null) .{
                     .descriptors_protected = rec.seccomp != null and !rec.no_new_privileges,
-                    .late_seccomp = if (rec.no_new_privileges) rec.seccomp else null,
+                    .late_seccomp = if (rec.no_new_privileges)
+                        rec.seccomp
+                    else
+                        null,
                     .preserve_fds = config.preserve_fds,
                     .path = config.spec.process_path,
                     .argv = config.spec.argv,
@@ -1128,7 +1287,11 @@ fn launchLocked(
                 ticket.reportMissingProcess() catch c._exit(125);
                 c._exit(125);
             };
-            const start_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h| h.start_container orelse &.{} else &.{};
+            const start_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h|
+                h.start_container orelse &.{}
+            else
+                &.{};
+
             if (start_hooks.len != 0) {
                 input.status = .created;
                 ticket.beginHooks() catch c._exit(125);
@@ -1159,11 +1322,17 @@ fn launchLocked(
 
             if (manager == .systemd) {
                 var buf: [4096]u8 = undefined;
-                const bus: systemd.Bus = if (rootless) .user else .system;
+                const bus: systemd.Bus = if (rootless)
+                    .user
+                else
+                    .system;
+
                 const scope = systemd.delegate(bus, pid, launch.scope, &buf) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
-                    if (err != error.UserManagerUnavailable or !launch.canInheritCgroup(config.cgroup_manager)) return err;
+                    if (err != error.UserManagerUnavailable or !launch.canInheritCgroup(config.cgroup_manager))
+                        return err;
+
                     std.log.warn("no systemd user manager, inheriting caller cgroup", .{});
                     rec.cgroup_manager = .none;
                     break :fallback null;
@@ -1172,6 +1341,7 @@ fn launchLocked(
                 if (scope) |parent| {
                     cg_opt = try cgroup.create(allocator, parent, config.container_id);
                     const cg = &cg_opt.?;
+
                     rec.cgroup_path = cg.path;
                     try dir.save(&rec);
                     try cg.attach(pid);
@@ -1185,7 +1355,8 @@ fn launchLocked(
 
             // Use the host procfs while init is paused, independent of OCI mounts.
             if (config.spec.spec().process) |proc| {
-                if (proc.oomScoreAdj) |score| try setOomScoreAdj(pid, score);
+                if (proc.oomScoreAdj) |score|
+                    try setOomScoreAdj(pid, score);
             }
 
             try releaseChild(release[1]);
@@ -1196,13 +1367,16 @@ fn launchLocked(
                 input.pid = @intCast(pid);
                 try runtime_hooks.invoke(allocator, input);
                 try ready.finishHooks(pid);
-                if (stage != null) try ready.waitContainerHooks();
+
+                if (stage != null)
+                    try ready.waitContainerHooks();
             }
 
             switch (try ready.waitReady(config.create_timeout_ms)) {
                 .ready => {},
                 .failed => |detail| {
                     std.log.err("child setup failed: stage={d}", .{detail});
+
                     return error.ContainerInitializationFailed;
                 },
             }
@@ -1215,15 +1389,23 @@ fn launchLocked(
 
             try rec.markCreated(pid);
             try dir.save(&rec);
-            if (config.pidfd_socket) |socket| try terminal.sendPidfd(socket, pid, config.create_timeout_ms);
+
+            if (config.pidfd_socket) |socket|
+                try terminal.sendPidfd(socket, pid, config.create_timeout_ms);
 
             try ready.commit(config.create_timeout_ms, pid);
             ready.deinit();
 
-            const pid_path = if (config.pid_file) |path| try allocator.dupeSentinel(u8, path, 0) else null;
+            const pid_path = if (config.pid_file) |path|
+                try allocator.dupeSentinel(u8, path, 0)
+            else
+                null;
+
             defer if (pid_path) |path| allocator.free(path);
 
-            if (pid_path) |path| try writePidFile(allocator, path, pid);
+            if (pid_path) |path|
+                try writePidFile(allocator, path, pid);
+
             errdefer if (pid_path) |path| {
                 _ = c.unlink(path.ptr);
             };
@@ -1232,6 +1414,7 @@ fn launchLocked(
                 try startLocked(allocator, dir, &rec, config.start_timeout_ms);
 
             keep = true;
+
             return pid;
         },
     }
@@ -1242,8 +1425,11 @@ pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/oom_score_adj", .{pid}, 0);
     const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
 
-    if (fd < 0) return errnoReported("open oom_score_adj", std.c._errno().*, error.OomScoreAdjFailed);
+    if (fd < 0)
+        return errnoReported("open oom_score_adj", std.c._errno().*, error.OomScoreAdjFailed);
+
     defer _ = c.close(fd);
+
     var buf: [16]u8 = undefined;
     const value = try std.fmt.bufPrint(&buf, "{d}", .{score});
 
@@ -1254,10 +1440,13 @@ pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
             const err = std.c._errno().*;
 
             if (err == c.EINTR) continue;
+
             return errnoReported("write oom_score_adj", err, error.OomScoreAdjFailed);
         }
 
-        if (n != value.len) return error.OomScoreAdjFailed;
+        if (n != value.len)
+            return error.OomScoreAdjFailed;
+
         return;
     }
 }
@@ -1266,10 +1455,14 @@ pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
 // regular file containing a decimal PID that no longer exists.
 fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
     const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY);
-    if (fd < 0) return error.PidFileAlreadyExists;
+
+    if (fd < 0)
+        return error.PidFileAlreadyExists;
+
     defer _ = c.close(fd);
 
     var info: c.struct_stat = undefined;
+
     if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFREG or
         info.st_uid != c.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077 != 0 or
         info.st_size < 1 or info.st_size > 10 or c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0)
@@ -1277,27 +1470,39 @@ fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
 
     var buf: [11]u8 = undefined;
     const n = c.read(fd, &buf, buf.len);
-    if (n != info.st_size) return error.PidFileAlreadyExists;
+
+    if (n != info.st_size)
+        return error.PidFileAlreadyExists;
+
     const digits = buf[0..@intCast(n)];
+
     for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.PidFileAlreadyExists;
     const old_pid = std.fmt.parseInt(c.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
+
     if (old_pid <= 0 or c.kill(old_pid, 0) == 0 or std.c._errno().* != c.ESRCH)
         return error.PidFileAlreadyExists;
 
     // Another publisher may have replaced the file before we acquired the lock.
     var current: c.struct_stat = undefined;
+
     if (c.lstat(path, &current) != 0 or current.st_dev != info.st_dev or current.st_ino != info.st_ino)
         return error.PidFileAlreadyExists;
-    if (c.rename(tmp, path) != 0) return errnoReported("replace PID file", std.c._errno().*, error.PidFileFailed);
+
+    if (c.rename(tmp, path) != 0)
+        return errnoReported("replace PID file", std.c._errno().*, error.PidFileFailed);
 }
 
 // Publish only a complete decimal PID from a temporary file in the same directory.
 pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int) !void {
     const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.XXXXXX", .{path}, 0);
+
     defer allocator.free(tmp);
+
     const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);
 
-    if (fd < 0) return errnoReported("create PID file", std.c._errno().*, error.PidFileFailed);
+    if (fd < 0)
+        return errnoReported("create PID file", std.c._errno().*, error.PidFileFailed);
+
     defer _ = c.unlink(tmp.ptr);
     defer _ = c.close(fd);
 
@@ -1305,13 +1510,17 @@ pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int
     const digits = try std.fmt.bufPrint(&buf, "{d}", .{pid});
     const written = c.write(fd, digits.ptr, digits.len);
 
-    if (written < 0) return errnoReported("write PID file", std.c._errno().*, error.PidFileFailed);
-    if (written != digits.len) return error.PidFileFailed;
+    if (written < 0)
+        return errnoReported("write PID file", std.c._errno().*, error.PidFileFailed);
+
+    if (written != digits.len)
+        return error.PidFileFailed;
 
     if (c.link(tmp.ptr, path.ptr) != 0) {
         const err = std.c._errno().*;
 
         if (err == c.EEXIST) return replaceStalePidFile(tmp.ptr, path.ptr);
+
         return errnoReported("publish PID file", err, error.PidFileFailed);
     }
 }
@@ -1326,6 +1535,7 @@ fn startLocked(
         return error.InvalidContainerState;
 
     const path = try dir.filePath(sync.socket_name);
+
     defer allocator.free(path);
 
     // Persist an intent marker BEFORE attempting start. If acknowledgement
@@ -1335,7 +1545,9 @@ fn startLocked(
     if (intent < 0) {
         const err = std.c._errno().*;
 
-        if (err == c.EEXIST) return error.StartOutcomeUnknown;
+        if (err == c.EEXIST)
+            return error.StartOutcomeUnknown;
+
         return errnoReported("create start intent", err, error.CleanupFailed);
     }
     _ = c.close(intent);
@@ -1346,6 +1558,7 @@ fn startLocked(
                 std.log.err("start intent cleanup failed: {s}", .{@errorName(cleanup_err)});
             };
         }
+
         return err;
     };
 
@@ -1356,8 +1569,10 @@ fn startLocked(
             // Capture the exec event even if a short-lived process has
             // already exited when markRunning checks its identity.
             var input = rec.ociState();
+
             input.status = .running;
             const poststart = rec.poststart;
+
             rec.poststart = &.{};
             try rec.markRunning();
             try dir.save(rec);
@@ -1368,26 +1583,33 @@ fn startLocked(
                 // A runtime hook may query this container through thorcon state.
                 try unlockDir(dir.fd);
                 const result = hook_runner.poststart(allocator, poststart, input);
+
                 try lockDir(dir.fd);
                 result catch |err| {
                     std.log.err("poststart failed: {s}", .{@errorName(err)});
+
                     if (rec.status != .stopped) {
                         signalLocked(dir, rec, c.SIGKILL, true) catch |cause| switch (cause) {
                             error.ProcessNotFound => {},
                             else => return cause,
                         };
-                        if (try rec.refresh()) try dir.save(rec);
+
+                        if (try rec.refresh())
+                            try dir.save(rec);
                     }
+
                     return error.PoststartHookFailed;
                 };
             }
         },
         .start_hooks_failed => {
             try sync.removeSocket(path);
+
             return error.StartContainerHookFailed;
         },
         .missing_process => {
             try sync.removeSocket(path);
+
             return error.MissingProcess;
         },
         .exec_failed => |err| {
@@ -1423,7 +1645,8 @@ fn finishForeground(
     parsed.value.markStopped(exit_code);
     try dir.save(&parsed.value);
 
-    if (!keep) try deleteLocked(allocator, dir, &parsed.value);
+    if (!keep)
+        try deleteLocked(allocator, dir, &parsed.value);
 }
 
 fn deleteLocked(
@@ -1443,6 +1666,7 @@ fn deleteLocked(
     }
 
     const socket_path = try dir.filePath(sync.socket_name);
+
     defer allocator.free(socket_path);
     try sync.removeSocket(socket_path);
     try unlinkKnown(dir.fd, pending_name);
@@ -1457,6 +1681,7 @@ fn deleteLocked(
         dir.save(rec) catch |save_err| {
             std.log.err("cannot restore stopped state: {s}", .{@errorName(save_err)});
         };
+
         return errnoReported("remove state directory", err, error.CleanupFailed);
     }
 
@@ -1470,6 +1695,7 @@ fn removeCgroup(
     inode: ?u64,
 ) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
+
     defer allocator.free(path_z);
 
     const fd = c.open(path_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
@@ -1478,6 +1704,7 @@ fn removeCgroup(
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
+
         return errnoReported("open container cgroup", err, error.CleanupFailed);
     }
     defer _ = c.close(fd);
@@ -1487,8 +1714,10 @@ fn removeCgroup(
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
+
         if (err == c.EBUSY or err == c.ENOTEMPTY)
             return errnoReported("cgroup still populated or contains child cgroups", err, error.CgroupBusy);
+
         return errnoReported("rmdir container cgroup", err, error.CleanupFailed);
     }
 }
@@ -1509,17 +1738,21 @@ fn cancelChild(pid: c_int) bool {
         const rc = c.waitpid(pid, null, c.WNOHANG);
 
         if (rc == pid) return true;
+
         if (rc == 0) break;
         const err = std.c._errno().*;
 
         if (err == c.EINTR) continue;
+
         if (err == c.ECHILD) return true;
         std.log.err("waitpid before cancellation failed: errno={d}", .{err});
+
         return false;
     }
 
     if (c.kill(pid, c.SIGKILL) != 0 and std.c._errno().* != c.ESRCH) {
         std.log.err("cancel child failed: errno={d}", .{std.c._errno().*});
+
         return false;
     }
 
@@ -1528,6 +1761,7 @@ fn cancelChild(pid: c_int) bool {
         const err = std.c._errno().*;
 
         if (err == c.EINTR) continue;
+
         return err == c.ECHILD;
     }
 }
@@ -1539,7 +1773,9 @@ fn releaseChild(fd: c_int) !void {
         const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
 
         if (n == 1) return;
+
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
+
         return errnoReported("release cgroup-attached child", std.c._errno().*, error.ChildReleaseFailed);
     }
 }
@@ -1576,6 +1812,7 @@ fn namespaceIdentity(path: [*:0]const u8) !NsIdentity {
     // stat follows the procfs namespace magic link.
     if (c.stat(path, &info) != 0)
         return errnoReported("stat namespace", std.c._errno().*, error.NamespaceCreationFailed);
+
     return .{ .device = @intCast(info.st_dev), .inode = @intCast(info.st_ino) };
 }
 
@@ -1584,7 +1821,9 @@ fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
 }
 
 fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.NamespaceConfig) !void {
-    if (pid <= 0) return error.NamespaceCreationFailed;
+    if (pid <= 0)
+        return error.NamespaceCreationFailed;
+
     const current = try namespaceIdentity("/proc/self/ns/mnt");
 
     if (!sameNamespace(original_mount, current))
@@ -1609,16 +1848,19 @@ fn verifyIsolation(pid: c_int, original_mount: NsIdentity, ns: namespace.Namespa
 
 fn reported(operation: []const u8, err: anyerror, result: RuntimeError) RuntimeError {
     std.log.err("{s} failed: {s}", .{ operation, @errorName(err) });
+
     return result;
 }
 
 fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) RuntimeError {
     std.log.err("{s} failed: errno={d}", .{ operation, err });
+
     return result;
 }
 
 test "isolation check rejects a process in the runtime mount namespace" {
     const host = try namespaceIdentity("/proc/self/ns/mnt");
+
     try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{}));
     try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host, .{}));
     try std.testing.expectError(error.PidNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{ .new_mount = false }));
@@ -1627,13 +1869,17 @@ test "isolation check rejects a process in the runtime mount namespace" {
 
 test "runtime validation requires isolation, timeouts and a detached console" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = RuntimeConfig{
         .container_id = "demo",
         .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     defer cfg.spec.parsed.deinit();
+
     const ns = (try validateConfig(cfg, .foreground)).ns;
+
     try std.testing.expect(ns.new_pid and ns.new_mount and ns.new_ipc);
     try std.testing.expectError(error.ConsoleSocketRequired, validateConfig(cfg, .detached));
     cfg.console_socket = "/tmp/console.sock";
@@ -1647,6 +1893,7 @@ test "runtime validation requires isolation, timeouts and a detached console" {
     cfg.console_socket = null;
     cfg.spec.parsed.value.mounts = null;
     const inherited = (try validateConfig(cfg, .create)).ns;
+
     try std.testing.expect(!inherited.new_pid and !inherited.new_mount and !inherited.new_ipc);
     cfg.spec.parsed.value.hostname = "forbidden";
     try std.testing.expectError(error.UnsupportedNamespace, validateConfig(cfg, .create));
@@ -1654,15 +1901,19 @@ test "runtime validation requires isolation, timeouts and a detached console" {
 
 test "rootless Podman requests a user scope and a PID limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = RuntimeConfig{
         .container_id = "demo",
         .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     const linux = &cfg.spec.parsed.value.linux.?;
+
     linux.cgroupsPath = "user.slice:libpod:demo";
     linux.resources = .{ .pids = .{ .limit = 2048 } };
     const launch = try validateConfigFor(cfg, .foreground, .mapped_root);
+
     try std.testing.expectEqual(cgroup.Manager.systemd, launch.manager);
     try std.testing.expectEqualStrings("user.slice", launch.scope.?.slice);
     try std.testing.expectEqualStrings("libpod", launch.scope.?.prefix);
@@ -1674,28 +1925,35 @@ test "rootless Podman requests a user scope and a PID limit" {
     cfg.cgroup_manager = .auto;
     linux.cgroupsPath = null;
     const limited = try validateConfigFor(cfg, .foreground, .mapped_root);
+
     try std.testing.expect(!limited.canInheritCgroup(.auto));
     linux.resources = null;
     const automatic = try validateConfigFor(cfg, .foreground, .mapped_root);
+
     try std.testing.expect(automatic.canInheritCgroup(.auto));
     try std.testing.expect(!automatic.canInheritCgroup(.systemd));
     linux.cgroupsPath = "user.slice:libpod:demo";
     const named = try validateConfigFor(cfg, .foreground, .mapped_root);
+
     try std.testing.expect(!named.canInheritCgroup(.auto));
 }
 
 test "rootful managers share resource validation and respect scope ownership" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = RuntimeConfig{
         .container_id = "demo",
         .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     defer cfg.spec.parsed.deinit();
+
     const linux = &cfg.spec.parsed.value.linux.?;
     const original = linux.resources;
 
     const mapped = try validateConfigFor(cfg, .foreground, .mapped_root);
+
     try std.testing.expect(mapped.rootless and !mapped.ns.new_user);
     try std.testing.expectEqual(cgroup.Manager.systemd, mapped.manager);
 
@@ -1703,6 +1961,7 @@ test "rootful managers share resource validation and respect scope ownership" {
         cfg.cgroup_manager = manager;
         linux.resources = original;
         const launch = try validateConfig(cfg, .foreground);
+
         try std.testing.expectEqual(if (manager == .auto) cgroup.Manager.cgroupfs else manager, launch.manager);
         try std.testing.expectEqual(50000, launch.limits.cpu_quota.?);
         linux.resources = .{ .network = .{ .classID = 1 } };
@@ -1721,6 +1980,7 @@ test "rootful managers share resource validation and respect scope ownership" {
     cfg.cgroup_manager = .systemd;
     linux.cgroupsPath = "machine.slice:libpod:demo";
     const requested = (try validateConfig(cfg, .foreground)).scope.?;
+
     try std.testing.expectEqualStrings("libpod", requested.prefix);
     try std.testing.expectEqualStrings("demo", requested.name);
     linux.cgroupsPath = "/thorcon/demo";
@@ -1736,18 +1996,23 @@ test "rootful managers share resource validation and respect scope ownership" {
 test "state queries and sorted container listing reflect only saved records" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var path: [4096]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &path);
     const root = try std.fs.path.join(a, &.{ path[0..len], "state" });
+
     defer a.free(root);
 
     const empty = try collect(a, root);
+
     defer freeRows(a, empty);
     try std.testing.expectEqual(0, empty.len);
 
     for ([_][]const u8{ "zulu", "alpha", "pending" }) |id| {
         var dir = try state.StateDir.reserve(a, root, id);
+
         defer dir.deinit();
 
         if (std.mem.eql(u8, id, "pending")) continue;
@@ -1755,7 +2020,9 @@ test "state queries and sorted container listing reflect only saved records" {
         rec.markStopped(0);
         try dir.save(&rec);
     }
+
     const rows = try collect(a, root);
+
     defer freeRows(a, rows);
     try std.testing.expectEqual(2, rows.len);
     try std.testing.expectEqualStrings("alpha", rows[0].id);
@@ -1763,8 +2030,11 @@ test "state queries and sorted container listing reflect only saved records" {
     try std.testing.expectEqual(state.Status.stopped, rows[0].status);
 
     const json = try queryState(a, root, "alpha");
+
     defer a.free(json);
+
     const parsed = try std.json.parseFromSlice(state.OciState, a, json, .{});
+
     defer parsed.deinit();
     try std.testing.expectEqualStrings("alpha", parsed.value.id);
     try std.testing.expectError(error.ContainerNotRunning, pause(a, root, "alpha"));
@@ -1786,7 +2056,9 @@ test "invalid state roots and signals fail before lookup" {
 
 test "privileged user namespaces accept shifted UID and GID ranges" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = RuntimeConfig{
         .container_id = "mapped",
         .spec = try runconfig.Config.load(arena.allocator(), "/bundle", "src/libcontainer/testdata/bundle.json"),
@@ -1798,9 +2070,11 @@ test "privileged user namespaces accept shifted UID and GID ranges" {
     linux.namespaces = &namespaces;
     var uid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 2000 }};
     var gid = [_]idmap.Entry{.{ .containerID = 0, .hostID = 1000, .size = 3000 }};
+
     linux.uidMappings = &uid;
     linux.gidMappings = &gid;
     const launch = try validateConfigFor(cfg, .foreground, .host_root);
+
     try std.testing.expectEqual(cgroup.Manager.cgroupfs, launch.manager);
     try std.testing.expectEqual(2000, launch.ns.uid_map[0].size);
     try std.testing.expectEqual(3000, launch.ns.gid_map[0].size);
@@ -1812,21 +2086,29 @@ test "privileged user namespaces accept shifted UID and GID ranges" {
 test "rootless spec maps only the caller and rejects unsupported requests" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var buffer: [4096]u8 = undefined;
     const bundle = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
     try @import("spec.zig").generate(io, std.testing.allocator, bundle, null, true);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     var cfg = RuntimeConfig{
         .container_id = "rootless",
         .spec = try runconfig.Config.load(arena.allocator(), bundle, null),
     };
     defer cfg.spec.parsed.deinit();
+
     const ns = (try validateConfigFor(cfg, .foreground, .unprivileged)).ns;
+
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
+
     try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
     try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
     linux.uidMappings.?[0].size = 2;
@@ -1836,6 +2118,7 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     try std.testing.expectError(error.RootlessCgroupUnsupported, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.cgroupsPath = null;
     var devices = [_]ocispec.runtime.LinuxDeviceCgroup{.{ .allow = false, .access = "rwm" }};
+
     linux.resources = .{ .devices = &devices };
     _ = try validateConfigFor(cfg, .foreground, .unprivileged);
     linux.resources = .{
@@ -1864,18 +2147,23 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
 
 test "OCI time isolation is opt-in and offsets require a new time namespace" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     var cfg = RuntimeConfig{
         .container_id = "clock",
         .spec = try runconfig.Config.load(a, "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     defer cfg.spec.parsed.deinit();
+
     const linux = &cfg.spec.parsed.value.linux.?;
+
     try std.testing.expect((try validateConfig(cfg, .foreground)).ns.time == null);
 
     linux.timeOffsets = .{};
     const offsets = &linux.timeOffsets.?.map;
+
     try offsets.put(a, "monotonic", .{ .secs = -1, .nanosecs = 999_999_999 });
     try std.testing.expectError(error.TimeNamespaceRequired, validateConfig(cfg, .foreground));
 
@@ -1886,6 +2174,7 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
     linux.namespaces = entries[0 .. original.len + 1];
     try offsets.put(a, "boottime", .{ .secs = 30 });
     const time = (try validateConfig(cfg, .foreground)).ns.time.?;
+
     try std.testing.expectEqual(-1, time.monotonic.?.secs);
     try std.testing.expectEqual(999_999_999, time.monotonic.?.nanosecs);
     try std.testing.expectEqual(0, time.boottime.?.nanosecs);
@@ -1907,13 +2196,16 @@ test "OCI time isolation is opt-in and offsets require a new time namespace" {
 
 test "namespace paths replace creation and duplicate entries are rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+
     defer arena.deinit();
+
     const a = arena.allocator();
     var cfg = RuntimeConfig{
         .container_id = "join",
         .spec = try runconfig.Config.load(a, "/bundle", "src/libcontainer/testdata/bundle.json"),
     };
     defer cfg.spec.parsed.deinit();
+
     const linux = &cfg.spec.parsed.value.linux.?;
     var entries = [_]ocispec.runtime.LinuxNamespace{
         .{ .type = .Pid },     .{ .type = .Mount },   .{ .type = .Ipc }, .{ .type = .Uts },
@@ -1923,12 +2215,14 @@ test "namespace paths replace creation and duplicate entries are rejected" {
     try std.testing.expect((try validateConfig(cfg, .foreground)).ns.new_network);
     entries[4].path = "/run/netns/demo";
     const ns = (try validateConfig(cfg, .foreground)).ns;
+
     try std.testing.expect(!ns.new_network);
     try std.testing.expectEqualStrings("/run/netns/demo", ns.join.get(.Network).?);
     entries[1].path = "/proc/123/ns/mnt";
     entries[3].path = "/proc/123/ns/uts";
     cfg.spec.parsed.value.hostname = "ignored";
     const joined = (try validateConfig(cfg, .foreground)).ns;
+
     try std.testing.expect(!joined.new_mount and !joined.new_uts);
     try std.testing.expectEqualStrings(entries[1].path.?, joined.join.get(.Mount).?);
     try std.testing.expectEqualStrings(entries[3].path.?, joined.join.get(.Uts).?);
@@ -1939,15 +2233,20 @@ test "namespace paths replace creation and duplicate entries are rejected" {
 test "only forced deletion terminates a created init and removes its state" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var path: [4096]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &path);
     const root = try std.fs.path.join(a, &.{ path[0..len], "state" });
+
     defer a.free(root);
 
     const pid = c.fork();
 
-    if (pid < 0) return error.ForkFailed;
+    if (pid < 0)
+        return error.ForkFailed;
+
     if (pid == 0) {
         _ = c.pause();
         c._exit(1);
@@ -1956,8 +2255,11 @@ test "only forced deletion terminates a created init and removes its state" {
 
     {
         var dir = try state.StateDir.reserve(a, root, "demo");
+
         defer dir.deinit();
+
         var rec = try state.Record.init("demo", "/bundle");
+
         try rec.markCreated(pid);
         try dir.save(&rec);
     }
@@ -1966,6 +2268,7 @@ test "only forced deletion terminates a created init and removes its state" {
     try deleteWithForce(a, root, "demo", true);
     try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "demo"));
     var status: c_int = 0;
+
     try std.testing.expectEqual(pid, c.waitpid(pid, &status, c.WNOHANG));
     try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
 }
@@ -1973,24 +2276,36 @@ test "only forced deletion terminates a created init and removes its state" {
 test "PID file replaces a reaped PID but protects a live PID and symlinks" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var path: [4096]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &path);
     const file = try std.fmt.allocPrintSentinel(a, "{s}/init.pid", .{path[0..len]}, 0);
+
     defer a.free(file);
 
     const child = c.fork();
-    if (child < 0) return error.ForkFailed;
+
+    if (child < 0)
+        return error.ForkFailed;
+
     if (child == 0) c._exit(0);
+
     while (c.waitpid(child, null, 0) < 0) {
-        if (std.c._errno().* != c.EINTR) return error.WaitFailed;
+        if (std.c._errno().* != c.EINTR)
+            return error.WaitFailed;
     }
+
     try writePidFile(a, file, child);
     try writePidFile(a, file, c.getpid());
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
     const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
+
     defer a.free(contents);
+
     var buf: [16]u8 = undefined;
+
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{c.getpid()}), contents);
     try std.testing.expectEqual(0, c.unlink(file.ptr));
     try std.testing.expectEqual(0, c.symlink("missing", file.ptr));
@@ -2000,26 +2315,37 @@ test "PID file replaces a reaped PID but protects a live PID and symlinks" {
 test "poststop runs after deletion, continues on failure and does not repeat" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
+
     defer tmp.cleanup();
+
     var path: [4096]u8 = undefined;
     const bundle = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const root = try std.fs.path.join(a, &.{ bundle, "state" });
+
     defer a.free(root);
     {
         var dir = try state.StateDir.reserve(a, root, "demo");
+
         defer dir.deinit();
+
         var rec = try state.Record.init("demo", bundle);
+
         rec.ociVersion = "1.3.0";
         var args = [_][]const u8{ "sh", "-c", "test ! -e state/demo && cat >> received" };
+
         rec.poststop = &.{ .{ .path = "/bin/false" }, .{ .path = "/bin/sh", .args = &args, .timeout = 5 } };
         rec.markStopped(0);
         try dir.save(&rec);
     }
+
     try delete(a, root, "demo");
     try deleteWithForce(a, root, "demo", true);
     const data = try tmp.dir.readFileAlloc(std.testing.io, "received", a, .unlimited);
+
     defer a.free(data);
+
     const parsed = try std.json.parseFromSlice(state.OciState, a, data, .{});
+
     defer parsed.deinit();
     try std.testing.expectEqualDeep(state.OciState{
         .ociVersion = "1.3.0",
