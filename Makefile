@@ -81,7 +81,7 @@ test: ## Run unit tests
 .PHONY: test.oci
 test.oci: ## Run OCI runtime tool tests
 	GO111MODULE=auto GOPATH=$(ROOT_DIR)/tests/oci-runtime-tests make
-	sh tools/oci_runtime_tests.sh
+	bash tools/oci_runtime_tests.sh
 
 .PHONY: coverage
 coverage: test ## Measure unit tests and CLI help against the Thorcon executable
