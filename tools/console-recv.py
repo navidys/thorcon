@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Minimal Thorcon detached-console recorder (Linux).
 
 Run before thorcon create, in a trusted private directory:

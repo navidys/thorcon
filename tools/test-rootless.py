@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Run as a regular user after zig build. Requires cc with static libc."""
 import argparse
 import fcntl

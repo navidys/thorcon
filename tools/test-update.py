@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Run as root after zig build on cgroup v2 with cc and static libc."""
 
 import json

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Check rootless init and exec with a static syscall probe after zig build."""
 
 import json

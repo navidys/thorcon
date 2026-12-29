@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // OCI linux.devices creates filesystem entries, independently of cgroup access rules.
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");

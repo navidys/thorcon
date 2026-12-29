@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Thorcon: Linux namespace creation for the OCI runtime.
 //
 // Caller must be single-threaded when createPaused() is called. The raw

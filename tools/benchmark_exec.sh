@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 # Benchmark `run` + `delete -f` of one or more OCI runtimes.
 #
 # Usage: benchmark_exec.sh [-s <scenario>]... <workdir> <name>=<runtime> [<name>=<runtime>...]

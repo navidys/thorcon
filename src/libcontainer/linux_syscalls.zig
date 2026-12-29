@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Linux syscall helpers shared by the container runtime.
 const linux = @import("std").os.linux;
 const builtin = @import("builtin");

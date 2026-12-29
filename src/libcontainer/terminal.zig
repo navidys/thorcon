@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Linux OCI console handoff.
 // A host-side manager listens on a Unix stream socket and receives one
 // PTY master via SCM_RIGHTS. It must retain and drain that master.

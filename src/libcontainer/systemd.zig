@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // A transient scope owns the paused init. Its delegated child holds the
 // workload. The manager removes the scope when its last process exits.
 const membership = @import("cgroup.zig").membership;

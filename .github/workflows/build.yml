@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 name: build
 on:
   push:
@@ -9,6 +12,13 @@ env:
   GO_VERSION: '1.26.8'
 
 jobs:
+  spdx:
+    name: SPDX headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test.spdx
+
   pre-commit:
     runs-on: ubuntu-latest
     steps:

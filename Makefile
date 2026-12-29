@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 TARGET := "thorcon"
 BIN := "./bin/"
 ZIG := zig
@@ -69,7 +72,7 @@ uninstall:  ## Uninstall binary
 	@rm -f $(DESTDIR)/$(TARGET)
 
 .PHONY: validate
-validate: pre-commit codespell fmt test ## validate pre-commit, codespell, fmt and unit test
+validate: pre-commit codespell fmt test.spdx test ## Check pre-commit, spelling, formatting, SPDX headers and unit tests
 
 #=================================================
 # Required tools installation tartgets
@@ -103,6 +106,10 @@ install.tools: .install.pre-commit .install.codespell .install.kcov .install.hyp
 .PHONY: test
 test: ## Run unit tests
 	$(ZIG) build test -Dabi=$(ABI) $(SECCOMP_FLAG)
+
+.PHONY: test.spdx
+test.spdx: ## Check first-party SPDX headers
+	python3 tools/check-spdx.py
 
 .PHONY: test.oci
 test.oci: build ## Run OCI runtime tool tests

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 ROOT=$(git rev-parse --show-toplevel)
 RUNTIME=${1:-$ROOT}/bin/thorcon
 PATTERN=${2:-.}

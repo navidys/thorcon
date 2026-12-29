@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+SPDX-License-Identifier: MIT
+-->
+
 ## Features and roadmap
 
 | Feature | Description | State |

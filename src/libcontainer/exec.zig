@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // src/libcontainer/exec.zig — Linux exec, Zig 0.17.1.
 // Foreground commands with optional input or PTY, and detached commands.
 // Inherit the container process environment and effective credentials.

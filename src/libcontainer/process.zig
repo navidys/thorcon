@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Thorcon container process lifecycle (Linux / Zig 0.17.1).
 //
 // prepare(): called during OCI create, inside the container child, after

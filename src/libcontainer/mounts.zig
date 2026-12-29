@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const state = @import("state.zig");

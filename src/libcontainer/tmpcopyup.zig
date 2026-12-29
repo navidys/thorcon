@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Copy only from the covered directory into a fresh, private tmpfs.
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");

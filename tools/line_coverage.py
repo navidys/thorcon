@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Measure Thorcon's executable lines using kcov's production and test maps."""
 
 import json

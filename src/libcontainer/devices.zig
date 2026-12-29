@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // OCI device permissions are applied in order to the requested access bits.
 const std = @import("std");
 const linux = std.os.linux;

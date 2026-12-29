@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Thorcon OCI lifecycle runtime, Zig 0.17.1 / Linux.
 //
 // Uses the supplied config.zig, namespace.zig, cgroup.zig and monitor.zig,

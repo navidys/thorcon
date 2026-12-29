@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Exercise isolated OCI sysctls with a static probe after zig build."""
 
 import json

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Runtime diagnostics use a host descriptor inherited across fork and closed
 // on exec. Keep this path independent of allocators and stdio locks.
 const std = @import("std");
