@@ -23,8 +23,6 @@ const sync = @import("sync.zig");
 const terminal = @import("terminal.zig");
 const exec_process = @import("exec.zig");
 
-const c = @import("linux_c");
-
 pub const RuntimeConfig = struct {
     preserve_fds: u32 = 0,
     // Host path relative to the caller, independent of the OCI bundle.
@@ -288,8 +286,8 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     try unlockDir(dir.fd);
 
     var owned: ?c_int = pid;
-    var out: c_int = -1;
-    var errout: c_int = -1;
+    var out: std.os.linux.fd_t = -1;
+    var errout: std.os.linux.fd_t = -1;
     const code = (if (mon.handoff >= 0)
         monitor.superviseTty(pid, &owned, &mon, &out, &errout, &mon.handoff, true, true)
     else
@@ -348,7 +346,7 @@ pub fn killAt(
 ) !void {
     logger.lifecycle("signal", container_id);
 
-    if (signal_number <= 0 or signal_number >= c.NSIG)
+    if (signal_number <= 0 or signal_number >= std.os.linux.NSIG)
         return error.InvalidSignal;
 
     var dir = try state.StateDir.open(allocator, state_root, container_id);
@@ -374,7 +372,7 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
         else => |err| return errnoReported("pidfd_open", err, error.SignalFailed),
     }
 
-    const pidfd: c_int = @intCast(opened);
+    const pidfd: std.os.linux.fd_t = @intCast(opened);
 
     defer _ = std.os.linux.close(pidfd);
 
@@ -396,7 +394,7 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
 
     if (wait) {
         // Detached init is not our child. Wait on the same verified pidfd.
-        var event = std.os.linux.pollfd{ .fd = pidfd, .events = c.POLLIN };
+        var event = std.os.linux.pollfd{ .fd = pidfd, .events = std.os.linux.POLL.IN };
         const result = std.os.linux.poll(@ptrCast(&event), 1, 5000);
 
         const poll_err = std.os.linux.errno(result);
@@ -405,7 +403,7 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
         if (result == 0)
             return error.ContainerStopTimeout;
 
-        if (event.revents & (c.POLLIN | c.POLLHUP) == 0)
+        if (event.revents & (std.os.linux.POLL.IN | std.os.linux.POLL.HUP) == 0)
             return error.SignalFailed;
     }
 }
@@ -444,7 +442,7 @@ pub fn deleteWithForce(
 
     // Keep the state lock across signal, exit confirmation and removal.
     if (force and parsed.value.status != .stopped) {
-        signalLocked(&dir, &parsed.value, c.SIGKILL, true) catch |err| switch (err) {
+        signalLocked(&dir, &parsed.value, @backingInt(std.os.linux.SIG.KILL), true) catch |err| switch (err) {
             error.ProcessNotFound => {},
             else => return err,
         };
@@ -527,9 +525,7 @@ pub fn collect(
             else => |err| return collectFailed("fstatat container directory", err, error.ReadDirectoryFailed),
         }
 
-        const kind = info.mode & @as(c.mode_t, @intCast(c.S_IFMT));
-
-        if (kind != @as(c.mode_t, @intCast(c.S_IFDIR)))
+        if (!std.os.linux.S.ISDIR(info.mode))
             continue;
 
         if (try readContainer(allocator, clean_root, id)) |row| {
@@ -834,8 +830,8 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     }
 
     // Prevent host-only descriptors from accidentally occupying 0/1/2.
-    for ([_]c_int{ 0, 1, 2 }) |fd| {
-        if (std.os.linux.errno(std.os.linux.fcntl(fd, c.F_GETFD, 0)) != .SUCCESS)
+    for ([_]std.os.linux.fd_t{ 0, 1, 2 }) |fd| {
+        if (std.os.linux.errno(std.os.linux.fcntl(fd, std.os.linux.F.GETFD, 0)) != .SUCCESS)
             return error.LogSetupFailed;
     }
 
@@ -1001,25 +997,25 @@ fn launchLocked(
     // Preserve namespace.createPaused(read_fd, write_fd)'s contract.
     // A Unix socketpair behaves like a pipe for read(), but send() with
     // MSG_NOSIGNAL avoids SIGPIPE if the child exits before release.
-    var release: [2]c_int = undefined;
+    var release: [2]std.os.linux.fd_t = undefined;
 
-    const pair_err = std.os.linux.errno(std.os.linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release));
+    const pair_err = std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC, 0, &release));
     if (pair_err != .SUCCESS) return errnoReported("cgroup release socketpair", pair_err, error.PipeFailed);
 
     defer closeFd(&release[0]);
     defer closeFd(&release[1]);
 
     // Detached create cannot retain the invoking CLI's terminal/stdio.
-    var log_fd: c_int = -1;
+    var log_fd: std.os.linux.fd_t = -1;
 
     defer closeFd(&log_fd);
 
-    var null_fd: c_int = -1;
+    var null_fd: std.os.linux.fd_t = -1;
 
     defer closeFd(&null_fd);
 
     if (mode != .foreground) {
-        log_fd = try checkedFd(std.os.linux.openat(dir.fd, log_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600)), "open container log", error.LogSetupFailed);
+        log_fd = try checkedFd(std.os.linux.openat(dir.fd, log_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(std.os.linux.mode_t, 0o600)), "open container log", error.LogSetupFailed);
 
         null_fd = try checkedFd(std.os.linux.open("/dev/null", .{ .CLOEXEC = true }, 0), "open /dev/null", error.LogSetupFailed);
     }
@@ -1040,9 +1036,9 @@ fn launchLocked(
     } else if (mode == .foreground and config.spec.terminal()) {
         // The child creates its PTY in the container's private devpts.
         // Only the monitor retains the receiving end of this socketpair.
-        var pair: [2]c_int = undefined;
+        var pair: [2]std.os.linux.fd_t = undefined;
 
-        if (std.os.linux.errno(std.os.linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair)) != .SUCCESS)
+        if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC | std.os.linux.SOCK.NONBLOCK, 0, &pair)) != .SUCCESS)
             return error.SocketFailed;
 
         mon.?.handoff = pair[0];
@@ -1115,7 +1111,7 @@ fn launchLocked(
                 // collect workload output after the start command returns.
                 var stdout_stat: sys.Stat = undefined;
                 const redirected = mode == .create and statFd(1, &stdout_stat) == .SUCCESS and
-                    stdout_stat.mode & c.S_IFMT == c.S_IFREG;
+                    std.os.linux.S.ISREG(stdout_stat.mode);
 
                 if (std.os.linux.errno(std.os.linux.dup2(null_fd, 0)) != .SUCCESS or (!redirected and std.os.linux.errno(std.os.linux.dup2(log_fd, 1)) != .SUCCESS) or
                     std.os.linux.errno(std.os.linux.dup2(log_fd, 2)) != .SUCCESS)
@@ -1393,9 +1389,9 @@ fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
 
     var info: sys.Stat = undefined;
 
-    if (statFd(fd, &info) != .SUCCESS or info.mode & c.S_IFMT != c.S_IFREG or
+    if (statFd(fd, &info) != .SUCCESS or !std.os.linux.S.ISREG(info.mode) or
         info.uid != std.os.linux.geteuid() or info.nlink != 1 or info.mode & 0o077 != 0 or
-        info.size < 1 or info.size > 10 or std.os.linux.errno(std.os.linux.flock(fd, c.LOCK_EX | c.LOCK_NB)) != .SUCCESS)
+        info.size < 1 or info.size > 10 or std.os.linux.errno(std.os.linux.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB)) != .SUCCESS)
         return error.PidFileAlreadyExists;
 
     var buf: [11]u8 = undefined;
@@ -1407,7 +1403,7 @@ fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
     const digits = buf[0..n];
 
     for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.PidFileAlreadyExists;
-    const old_pid = std.fmt.parseInt(c.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
+    const old_pid = std.fmt.parseInt(std.os.linux.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
 
     if (old_pid <= 0 or std.os.linux.errno(std.os.linux.kill(old_pid, @fromBackingInt(0))) != .SRCH)
         return error.PidFileAlreadyExists;
@@ -1472,7 +1468,7 @@ fn startLocked(
 
     // Persist an intent marker BEFORE attempting start. If acknowledgement
     // is lost or state saving fails after exec, do not allow a blind retry.
-    const opened = std.os.linux.openat(dir.fd, pending_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    const opened = std.os.linux.openat(dir.fd, pending_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.os.linux.mode_t, 0o600));
 
     switch (std.os.linux.errno(opened)) {
         .SUCCESS => {},
@@ -1519,7 +1515,7 @@ fn startLocked(
                     std.log.err("poststart failed: {s}", .{@errorName(err)});
 
                     if (rec.status != .stopped) {
-                        signalLocked(dir, rec, c.SIGKILL, true) catch |cause| switch (cause) {
+                        signalLocked(dir, rec, @backingInt(std.os.linux.SIG.KILL), true) catch |cause| switch (cause) {
                             error.ProcessNotFound => {},
                             else => return cause,
                         };
@@ -1646,7 +1642,7 @@ fn removeCgroup(
     }
 }
 
-fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
+fn unlinkKnown(fd: std.os.linux.fd_t, name: [*:0]const u8) !void {
     switch (std.os.linux.errno(std.os.linux.unlinkat(fd, name, 0))) {
         .SUCCESS, .NOENT => {},
         else => |err| return errnoReported("unlink state artifact", err, error.CleanupFailed),
@@ -1658,7 +1654,7 @@ fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
 fn cancelChild(pid: c_int) bool {
     if (pid <= 0) return false;
     while (true) {
-        const rc = sys.waitpid(pid, null, c.WNOHANG);
+        const rc = sys.waitpid(pid, null, std.os.linux.W.NOHANG);
 
         switch (std.os.linux.errno(rc)) {
             .SUCCESS => if (rc == 0) break else return true,
@@ -1686,11 +1682,11 @@ fn cancelChild(pid: c_int) bool {
     };
 }
 
-fn releaseChild(fd: c_int) !void {
+fn releaseChild(fd: std.os.linux.fd_t) !void {
     const token: u8 = 1;
 
     while (true) {
-        const n = std.os.linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0);
+        const n = std.os.linux.sendto(fd, @ptrCast(&token), 1, std.os.linux.MSG.NOSIGNAL, null, 0);
 
         switch (std.os.linux.errno(n)) {
             .SUCCESS => if (n == 1) return else return error.ChildReleaseFailed,
@@ -1706,21 +1702,21 @@ fn childError(ready: *const sync.ReadyPair, stage: []const u8, code: i32) noretu
     std.os.linux.exit_group(125);
 }
 
-fn closeFd(fd: *c_int) void {
+fn closeFd(fd: *std.os.linux.fd_t) void {
     if (fd.* >= 0) _ = std.os.linux.close(fd.*);
     fd.* = -1;
 }
 
-fn lockDir(fd: c_int) !void {
-    while (true) switch (std.os.linux.errno(std.os.linux.flock(fd, c.LOCK_EX))) {
+fn lockDir(fd: std.os.linux.fd_t) !void {
+    while (true) switch (std.os.linux.errno(std.os.linux.flock(fd, std.posix.LOCK.EX))) {
         .SUCCESS => return,
         .INTR => continue,
         else => |err| return errnoReported("lock state directory", err, error.CleanupFailed),
     };
 }
 
-fn unlockDir(fd: c_int) !void {
-    const err = std.os.linux.errno(std.os.linux.flock(fd, c.LOCK_UN));
+fn unlockDir(fd: std.os.linux.fd_t) !void {
+    const err = std.os.linux.errno(std.os.linux.flock(fd, std.posix.LOCK.UN));
     if (err != .SUCCESS) return errnoReported("unlock state directory", err, error.CleanupFailed);
 }
 
@@ -1969,7 +1965,7 @@ test "state queries and sorted container listing reflect only saved records" {
     try std.testing.expectEqualStrings("alpha", parsed.value.id);
     try std.testing.expectError(error.ContainerNotRunning, pause(a, root, "alpha"));
     try std.testing.expectError(error.ContainerNotRunning, update(a, root, "alpha", .{ .pids = 32 }));
-    try std.testing.expectError(error.InvalidContainerState, killAt(a, root, "alpha", c.SIGTERM));
+    try std.testing.expectError(error.InvalidContainerState, killAt(a, root, "alpha", @backingInt(std.os.linux.SIG.TERM)));
     try delete(a, root, "alpha");
     try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "alpha"));
 }
@@ -1980,7 +1976,7 @@ test "invalid state roots and signals fail before lookup" {
     for ([_][]const u8{ "", "relative", "///", "/bad\x00root" }) |path|
         try std.testing.expectError(error.InvalidStateRoot, collect(a, path));
 
-    for ([_]c_int{ -1, 0, c.NSIG }) |sig|
+    for ([_]c_int{ -1, 0, std.os.linux.NSIG }) |sig|
         try std.testing.expectError(error.InvalidSignal, killAt(a, "/", "demo", sig));
 }
 
@@ -2198,8 +2194,8 @@ test "only forced deletion terminates a created init and removes its state" {
     try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "demo"));
     var status: c_int = 0;
 
-    try std.testing.expectEqual(@as(usize, @intCast(pid)), sys.waitpid(pid, &status, c.WNOHANG));
-    try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
+    try std.testing.expectEqual(@as(usize, @intCast(pid)), sys.waitpid(pid, &status, std.os.linux.W.NOHANG));
+    try std.testing.expectEqual(@as(c_int, @backingInt(std.os.linux.SIG.KILL)), status & 0x7f);
 }
 
 test "PID file replaces a reaped PID but protects a live PID and symlinks" {
@@ -2293,7 +2289,7 @@ test "cancellation rejects process groups and recognizes a reaped child" {
     if (rc == 0) std.os.linux.exit_group(0);
     const pid: std.os.linux.pid_t = @intCast(rc);
     try std.testing.expect(cancelChild(pid));
-    try std.testing.expectEqual(std.os.linux.E.CHILD, std.os.linux.errno(sys.waitpid(pid, null, c.WNOHANG)));
+    try std.testing.expectEqual(std.os.linux.E.CHILD, std.os.linux.errno(sys.waitpid(pid, null, std.os.linux.W.NOHANG)));
     try std.testing.expect(cancelChild(pid));
 }
 

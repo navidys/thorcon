@@ -1,13 +1,12 @@
 // Copy only from the covered directory into a fresh, private tmpfs.
 const std = @import("std");
-const c = @import("linux_c");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 const dir_flags: linux.O = .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
 const failed = error.TmpCopyUpFailed;
 const CopyError = error{ TmpCopyUpFailed, TmpCopyUpTooDeep, UnsupportedTmpCopyUpEntry };
 
-pub fn openDirectory(path: [*:0]const u8) !c_int {
+pub fn openDirectory(path: [*:0]const u8) !linux.fd_t {
     const fd_rc = linux.open(path, dir_flags, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return failed;
     const fd: linux.fd_t = @intCast(fd_rc);
@@ -15,12 +14,12 @@ pub fn openDirectory(path: [*:0]const u8) !c_int {
     return fd;
 }
 
-pub fn populate(source: c_int, target: [*:0]const u8) !void {
+pub fn populate(source: linux.fd_t, target: [*:0]const u8) !void {
     const dest = try openDirectory(target);
 
     defer _ = linux.close(dest);
 
-    var fs: c.struct_statfs = undefined;
+    var fs: sys.Statfs = undefined;
 
     if (linux.errno(sys.fstatfs(dest, &fs)) != .SUCCESS or fs.f_type != 0x01021994)
         return failed;
@@ -30,7 +29,7 @@ pub fn populate(source: c_int, target: [*:0]const u8) !void {
     try copyDirectory(source, dest, &buf, 0);
 }
 
-fn copyDirectory(src: c_int, dst: c_int, buf: []u8, depth: usize) CopyError!void {
+fn copyDirectory(src: linux.fd_t, dst: linux.fd_t, buf: []u8, depth: usize) CopyError!void {
     if (depth >= 128)
         return error.TmpCopyUpTooDeep;
 
@@ -48,55 +47,55 @@ fn copyDirectory(src: c_int, dst: c_int, buf: []u8, depth: usize) CopyError!void
     }
 }
 
-fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usize) CopyError!void {
+fn copyEntry(src: linux.fd_t, dst: linux.fd_t, name: [*:0]const u8, buf: []u8, depth: usize) CopyError!void {
     var st: sys.Stat = undefined;
 
-    if (sys.fstatat(src, name, &st, c.AT_SYMLINK_NOFOLLOW) != .SUCCESS)
+    if (sys.fstatat(src, name, &st, linux.AT.SYMLINK_NOFOLLOW) != .SUCCESS)
         return failed;
 
-    const kind = st.mode & c.S_IFMT;
+    const kind = st.mode & linux.S.IFMT;
 
-    if (kind == c.S_IFLNK) {
+    if (kind == linux.S.IFLNK) {
         const n = linux.readlinkat(src, name, buf.ptr, buf.len);
 
         if (linux.errno(n) != .SUCCESS or n == 0 or n >= buf.len) return failed;
         buf[n] = 0;
 
         if (linux.errno(linux.symlinkat(@ptrCast(buf.ptr), dst, name)) != .SUCCESS or
-            linux.errno(linux.fchownat(dst, name, st.uid, st.gid, c.AT_SYMLINK_NOFOLLOW)) != .SUCCESS) return failed;
+            linux.errno(linux.fchownat(dst, name, st.uid, st.gid, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) return failed;
 
         return;
     }
 
-    if (kind != c.S_IFREG and kind != c.S_IFDIR)
+    if (kind != linux.S.IFREG and kind != linux.S.IFDIR)
         return error.UnsupportedTmpCopyUpEntry;
 
-    const how = c.struct_open_how{
-        .flags = c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC,
-        .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_XDEV | c.RESOLVE_NO_SYMLINKS,
+    const how = sys.OpenHow{
+        .flags = sys.openBits(.{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }),
+        .resolve = sys.RESOLVE.BENEATH | sys.RESOLVE.NO_XDEV | sys.RESOLVE.NO_SYMLINKS,
     };
     const raw = sys.openat2(src, name, &how);
 
     if (linux.errno(raw) != .SUCCESS)
         return failed;
 
-    const input: c_int = @intCast(raw);
+    const input: linux.fd_t = @intCast(raw);
 
     defer _ = linux.close(input);
 
-    if (sys.fstat(input, &st) != .SUCCESS or st.mode & c.S_IFMT != kind)
+    if (sys.fstat(input, &st) != .SUCCESS or st.mode & linux.S.IFMT != kind)
         return failed;
 
-    const output_rc = if (kind == c.S_IFDIR) blk: {
+    const output_rc = if (kind == linux.S.IFDIR) blk: {
         if (linux.errno(linux.mkdirat(dst, name, 0o700)) != .SUCCESS) return failed;
         break :blk linux.openat(dst, name, dir_flags, 0);
-    } else linux.openat(dst, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600));
+    } else linux.openat(dst, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(linux.mode_t, 0o600));
 
     if (linux.errno(output_rc) != .SUCCESS) return failed;
     const output: linux.fd_t = @intCast(output_rc);
     defer _ = linux.close(output);
 
-    if (kind == c.S_IFDIR) {
+    if (kind == linux.S.IFDIR) {
         try copyDirectory(input, output, buf, depth + 1);
     } else {
         while (true) {

@@ -8,8 +8,6 @@ const idmap = @import("idmap.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
-const c = @import("linux_c");
-
 pub const TimeNamespace = struct {
     const Offset = struct {
         secs: i64,
@@ -47,7 +45,7 @@ pub const TimeNamespace = struct {
     // unshare changes time_for_children only. Offsets become immutable
     // when the first child enters the namespace.
     fn prepare(self: TimeNamespace) !void {
-        const rc = linux.unshare(@intCast(c.CLONE_NEWTIME));
+        const rc = linux.unshare(linux.CLONE.NEWTIME);
         if (linux.errno(rc) != .SUCCESS) {
             std.log.err("unshare(CLONE_NEWTIME) failed: errno={t}", .{linux.errno(rc)});
             return error.TimeNamespaceFailed;
@@ -67,19 +65,19 @@ pub const TimeNamespace = struct {
 
 const Kind = @import("ocispec").runtime.LinuxNamespaceType;
 const Paths = std.enums.EnumArray(Kind, ?[]const u8);
-const Handles = std.enums.EnumArray(Kind, c_int);
+const Handles = std.enums.EnumArray(Kind, linux.fd_t);
 pub const order = [_]Kind{ .User, .Network, .Ipc, .Uts, .Cgroup, .Time, .Pid, .Mount };
 
-fn flag(kind: Kind) c_int {
+fn flag(kind: Kind) u32 {
     return switch (kind) {
-        .User => c.CLONE_NEWUSER,
-        .Network => c.CLONE_NEWNET,
-        .Ipc => c.CLONE_NEWIPC,
-        .Uts => c.CLONE_NEWUTS,
-        .Cgroup => c.CLONE_NEWCGROUP,
-        .Time => c.CLONE_NEWTIME,
-        .Pid => c.CLONE_NEWPID,
-        .Mount => c.CLONE_NEWNS,
+        .User => linux.CLONE.NEWUSER,
+        .Network => linux.CLONE.NEWNET,
+        .Ipc => linux.CLONE.NEWIPC,
+        .Uts => linux.CLONE.NEWUTS,
+        .Cgroup => linux.CLONE.NEWCGROUP,
+        .Time => linux.CLONE.NEWTIME,
+        .Pid => linux.CLONE.NEWPID,
+        .Mount => linux.CLONE.NEWNS,
     };
 }
 
@@ -112,10 +110,10 @@ fn openTargets(paths: Paths) !Handles {
         const fd: linux.fd_t = @intCast(rc);
         handles.set(kind, fd);
 
-        var fs: c.struct_statfs = undefined;
+        var fs: sys.Statfs = undefined;
 
         if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != 0x6e736673 or
-            linux.ioctl(fd, c.NS_GET_NSTYPE, 0) != flag(kind))
+            linux.ioctl(fd, sys.NS_GET_NSTYPE, 0) != flag(kind))
             return error.WrongNamespaceType;
     }
 
@@ -136,7 +134,7 @@ fn joinTargets(handles: Handles, mount_only: bool) !void {
 
         if (fd < 0 or (kind == .Mount) != mount_only) continue;
 
-        const err = linux.errno(linux.setns(fd, @intCast(flag(kind))));
+        const err = linux.errno(linux.setns(fd, flag(kind)));
         if (err != .SUCCESS) {
             std.log.err("setns({s}): errno={t}", .{ @tagName(kind), err });
 
@@ -189,7 +187,7 @@ pub const NamespaceConfig = struct {
 };
 
 pub const SpawnResult = union(enum) {
-    parent: c.pid_t,
+    parent: linux.pid_t,
     child: struct { groups_locked: bool },
 };
 
@@ -245,8 +243,8 @@ const release_token: u8 = 1;
 /// runtime's parent-side cleanup code.
 pub fn createPaused(
     config: NamespaceConfig,
-    ready_read_fd: c_int,
-    ready_write_fd: c_int,
+    ready_read_fd: linux.fd_t,
+    ready_write_fd: linux.fd_t,
 ) NamespaceError!SpawnResult {
     try validateConfig(config);
 
@@ -293,7 +291,7 @@ fn validateConfig(config: NamespaceConfig) NamespaceError!void {
             .User => config.new_user or config.uid_map.len != 0 or config.gid_map.len != 0,
             .Time => config.time != null,
             .Cgroup => config.new_cgroup,
-            else => namespaceFlags(config) & @as(usize, @intCast(flag(kind))) != 0,
+            else => namespaceFlags(config) & @as(usize, flag(kind)) != 0,
         };
 
         if (create)
@@ -332,19 +330,19 @@ fn namespaceFlags(config: NamespaceConfig) usize {
     var flags: usize = 0;
 
     if (config.new_uts)
-        flags |= c.CLONE_NEWUTS;
+        flags |= linux.CLONE.NEWUTS;
 
     if (config.new_ipc)
-        flags |= c.CLONE_NEWIPC;
+        flags |= linux.CLONE.NEWIPC;
 
     if (config.new_mount)
-        flags |= c.CLONE_NEWNS;
+        flags |= linux.CLONE.NEWNS;
 
     if (config.new_pid)
-        flags |= c.CLONE_NEWPID;
+        flags |= linux.CLONE.NEWPID;
 
     if (config.new_network)
-        flags |= c.CLONE_NEWNET;
+        flags |= linux.CLONE.NEWNET;
 
     return flags;
 }
@@ -362,18 +360,18 @@ fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
         return error.WriteProcFileFailed;
 }
 
-fn signalMapping(fd: c_int) !void {
+fn signalMapping(fd: linux.fd_t) !void {
     const token: u8 = 1;
 
-    if (linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0) != 1)
+    if (linux.sendto(fd, @ptrCast(&token), 1, linux.MSG.NOSIGNAL, null, 0) != 1)
         return error.MappingSyncFailed;
 }
 
-fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
+fn enterUserNamespace(config: NamespaceConfig, fd: linux.fd_t) !void {
     const uid = linux.geteuid();
     const gid = linux.getegid();
 
-    const rc = linux.unshare(@intCast(c.CLONE_NEWUSER));
+    const rc = linux.unshare(linux.CLONE.NEWUSER);
     if (linux.errno(rc) != .SUCCESS) {
         std.log.err("unshare(CLONE_NEWUSER) failed: errno={t}", .{linux.errno(rc)});
         return error.UserNamespaceFailed;
@@ -405,7 +403,7 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
 }
 
 // The privileged parent writes each complete map in one procfs write.
-fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fallback: u32) !void {
+fn writeIdMap(pid: linux.pid_t, name: []const u8, entries: []const idmap.Entry, fallback: u32) !void {
     var path: [64]u8 = undefined;
     const target = try std.fmt.bufPrintSentinel(&path, "/proc/{d}/{s}", .{ pid, name }, 0);
     var data: [4096]u8 = undefined;
@@ -422,7 +420,7 @@ fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fall
     try writeProcFile(target, writer.buffered());
 }
 
-fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
+fn installMappings(config: NamespaceConfig, pid: linux.pid_t, fd: linux.fd_t) !void {
     defer _ = linux.close(fd);
 
     var token: u8 = 0;
@@ -447,11 +445,11 @@ fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
 }
 
 // Keep the intermediate in the host PID namespace to publish a host PID.
-fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) NamespaceError!c.pid_t {
+fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) NamespaceError!linux.pid_t {
     // Have the kernel publish init's PID directly into shared memory.
     // Even if the intermediate dies immediately after clone, the runtime
     // still owns and can reap the paused init.
-    const size = @sizeOf(c.pid_t);
+    const size = @sizeOf(linux.pid_t);
     const mapping = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
 
     if (linux.errno(mapping) != .SUCCESS)
@@ -459,12 +457,12 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
 
     defer _ = linux.munmap(@ptrFromInt(mapping), size);
 
-    const init_pid: *volatile c.pid_t = @ptrFromInt(mapping);
+    const init_pid: *volatile linux.pid_t = @ptrFromInt(mapping);
 
-    var channel = [2]c_int{ -1, -1 };
+    var channel = [2]linux.fd_t{ -1, -1 };
 
     if (config.new_user and (linux.geteuid() == 0 or config.uid_map.len > 1 or config.gid_map.len > 1)) {
-        if (linux.errno(linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel)) != .SUCCESS)
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &channel)) != .SUCCESS)
             return error.IntermediateSetupFailed;
     }
 
@@ -560,10 +558,10 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
     return init_pid.*;
 }
 
-fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError!c.pid_t {
+fn spawnInit(namespace_flags: usize, init_pid: *volatile linux.pid_t) NamespaceError!linux.pid_t {
     // CLONE_PARENT makes init a direct child of the runtime and inherits
     // the intermediate's SIGCHLD exit signal. clone3 requires zero here.
-    const flags = namespace_flags | c.CLONE_PARENT | c.CLONE_PARENT_SETTID;
+    const flags = namespace_flags | linux.CLONE.PARENT | linux.CLONE.PARENT_SETTID;
     const args = CloneArgs{
         .flags = @intCast(flags),
         .parent_tid = @intFromPtr(init_pid),
@@ -605,7 +603,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile c.pid_t) NamespaceError
 }
 
 /// Parent must write exactly one release byte with value 1.
-fn waitForParent(fd: c_int) NamespaceError!void {
+fn waitForParent(fd: linux.fd_t) NamespaceError!void {
     defer _ = linux.close(fd);
 
     var token: u8 = 0;
@@ -662,7 +660,7 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
 }
 
 fn setupLoopback() NamespaceError!void {
-    const rc = linux.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
 
     if (linux.errno(rc) != .SUCCESS) return loopbackFailure("socket", linux.errno(rc));
     const fd: linux.fd_t = @intCast(rc);
@@ -693,7 +691,7 @@ fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
     if (!config.new_cgroup)
         return;
 
-    const err = linux.errno(linux.unshare(@intCast(c.CLONE_NEWCGROUP)));
+    const err = linux.errno(linux.unshare(linux.CLONE.NEWCGROUP));
     if (err != .SUCCESS) {
         std.log.err("unshare(CLONE_NEWCGROUP) failed: errno={t}", .{err});
 
@@ -717,11 +715,11 @@ test "namespace flags exclude cgroup namespace" {
         .new_network = true,
         .new_cgroup = true,
     });
-    const expected: usize = c.CLONE_NEWUTS | c.CLONE_NEWIPC |
-        c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWNET;
+    const expected: usize = linux.CLONE.NEWUTS | linux.CLONE.NEWIPC |
+        linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET;
 
     try std.testing.expectEqual(expected, flags);
-    try std.testing.expect((flags & c.CLONE_NEWCGROUP) == 0);
+    try std.testing.expect((flags & linux.CLONE.NEWCGROUP) == 0);
 }
 
 test "UTS names are validated before cloning" {
@@ -752,7 +750,7 @@ test "namespace release rejects EOF and invalid tokens" {
 }
 
 test "intermediate leaves paused init directly waitable by runtime" {
-    var release: [2]c_int = undefined;
+    var release: [2]linux.fd_t = undefined;
 
     try std.testing.expectEqual(0, linux.pipe(&release));
     const runtime_pid = linux.getpid();
@@ -769,7 +767,7 @@ test "intermediate leaves paused init directly waitable by runtime" {
 
             var status: c_int = undefined;
 
-            try std.testing.expectEqual(0, sys.waitpid(pid, &status, c.WNOHANG));
+            try std.testing.expectEqual(0, sys.waitpid(pid, &status, linux.W.NOHANG));
             try std.testing.expectEqual(1, linux.write(release[1], @ptrCast(&release_token), 1));
             try std.testing.expectEqual(@as(usize, @intCast(pid)), sys.waitpid(pid, &status, 0));
             try std.testing.expectEqual(42 << 8, status);
@@ -802,13 +800,13 @@ test "loopback comes up in an isolated network namespace" {
 
     const pid: linux.pid_t = @intCast(fork_rc);
     if (pid == 0) {
-        switch (linux.errno(linux.unshare(@intCast(c.CLONE_NEWUSER | c.CLONE_NEWNET)))) {
+        switch (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNET))) {
             .SUCCESS => {},
             .PERM, .INVAL, .NOSYS => linux.exit_group(77),
             else => linux.exit_group(1),
         }
 
-        const rc = linux.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
 
         if (linux.errno(rc) != .SUCCESS) linux.exit_group(4);
         const fd: linux.fd_t = @intCast(rc);

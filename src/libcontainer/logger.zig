@@ -3,13 +3,12 @@
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
-const c = @import("linux_c");
 const Level = std.log.Level;
 const Format = enum { text, json };
 const max_message = 4096;
 const max_record = max_message * 6 + 128;
 
-var destination: c_int = 2;
+var destination: linux.fd_t = 2;
 var format: Format = .text;
 var threshold: Level = .info;
 var lifecycle_enabled = false;
@@ -47,7 +46,7 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
     var buf: [4096]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.InvalidLogPath;
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true };
-    const opened = linux.open(z.ptr, flags, @as(c.mode_t, 0o600));
+    const opened = linux.open(z.ptr, flags, @as(linux.mode_t, 0o600));
 
     const open_err = linux.errno(opened);
     if (open_err != .SUCCESS) {
@@ -64,14 +63,14 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
     };
     var st: sys.Stat = undefined;
 
-    if (sys.fstat(fd, &st) != .SUCCESS or st.mode & c.S_IFMT != c.S_IFREG or st.nlink != 1)
+    if (sys.fstat(fd, &st) != .SUCCESS or !linux.S.ISREG(st.mode) or st.nlink != 1)
         return error.InvalidLogTarget;
 
     // Never accidentally turn a closed stdin/stdout/stderr into the log file.
     if (fd >= 3) {
         destination = fd;
     } else {
-        const dup = linux.fcntl(fd, c.F_DUPFD_CLOEXEC, 3);
+        const dup = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
         if (linux.errno(dup) != .SUCCESS) {
             destination = 2;
             return error.OpenLogFailed;

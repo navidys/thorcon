@@ -3,7 +3,6 @@ const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
 const terminal = @import("terminal.zig");
-const c = @import("linux_c");
 
 pub const MonitorError = error{
     SignalMaskFailed,
@@ -14,8 +13,8 @@ pub const MonitorError = error{
 };
 
 pub const Monitor = struct {
-    signal_fd: c_int,
-    handoff: c_int = -1,
+    signal_fd: linux.fd_t,
+    handoff: linux.fd_t = -1,
     original_mask: linux.sigset_t,
 
     const Self = @This();
@@ -27,7 +26,7 @@ pub const Monitor = struct {
         const signals = [_]linux.SIG{ .CHLD, .WINCH, .PIPE, .TERM, .INT, .QUIT, .HUP, .USR1, .USR2 };
         for (signals) |sig| linux.sigaddset(&mask, sig);
 
-        const mask_err = linux.errno(linux.sigprocmask(c.SIG_BLOCK, &mask, &original_mask));
+        const mask_err = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &original_mask));
         if (mask_err != .SUCCESS) {
             logErrno("sigprocmask", mask_err);
 
@@ -36,13 +35,13 @@ pub const Monitor = struct {
 
         errdefer {
             _ = linux.sigprocmask(
-                c.SIG_SETMASK,
+                linux.SIG.SETMASK,
                 &original_mask,
                 null,
             );
         }
 
-        const fd = linux.signalfd(-1, &mask, c.SFD_CLOEXEC);
+        const fd = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
         const fd_err = linux.errno(fd);
         if (fd_err != .SUCCESS) {
             logErrno("signalfd", fd_err);
@@ -61,7 +60,7 @@ pub const Monitor = struct {
         _ = linux.close(self.signal_fd);
 
         _ = linux.sigprocmask(
-            c.SIG_SETMASK,
+            linux.SIG.SETMASK,
             &self.original_mask,
             null,
         );
@@ -78,13 +77,13 @@ pub const Monitor = struct {
         _ = linux.close(self.signal_fd);
     }
 
-    pub fn forward(self: *Self, pid: c_int, master: c_int) MonitorError!void {
+    pub fn forward(self: *Self, pid: c_int, master: linux.fd_t) MonitorError!void {
         const info = try self.readSignal();
-        const sig: c_int = @intCast(info.signo);
+        const sig: linux.SIG = @fromBackingInt(info.signo);
 
         switch (sig) {
-            c.SIGCHLD, c.SIGPIPE => {},
-            c.SIGWINCH => {
+            .CHLD, .PIPE => {},
+            .WINCH => {
                 if (master >= 0)
                     terminal.resizeMaster(master, terminal.hostWindowSize()) catch {};
             },
@@ -94,7 +93,7 @@ pub const Monitor = struct {
 
     pub fn wait(
         self: *Self,
-        pid: c.pid_t,
+        pid: linux.pid_t,
     ) MonitorError!u8 {
         if (pid <= 0)
             return error.InvalidPid;
@@ -133,11 +132,11 @@ pub const Monitor = struct {
     }
 };
 
-fn checkExit(pid: c.pid_t) MonitorError!?u8 {
+fn checkExit(pid: linux.pid_t) MonitorError!?u8 {
     while (true) {
         var status: c_int = 0;
 
-        const result = sys.waitpid(pid, &status, c.WNOHANG);
+        const result = sys.waitpid(pid, &status, linux.W.NOHANG);
 
         switch (linux.errno(result)) {
             .SUCCESS => return if (result == 0) null else decodeExitStatus(status),
@@ -150,19 +149,19 @@ fn checkExit(pid: c.pid_t) MonitorError!?u8 {
     }
 }
 
-fn forwardSignal(pid: c.pid_t, sig: c_int) void {
+fn forwardSignal(pid: linux.pid_t, sig: linux.SIG) void {
     std.log.debug(
         "forward signal={d} to container pid={d}",
-        .{ sig, pid },
+        .{ @backingInt(sig), pid },
     );
 
-    switch (linux.errno(linux.kill(pid, @fromBackingInt(@intCast(sig))))) {
+    switch (linux.errno(linux.kill(pid, sig))) {
         .SUCCESS, .SRCH => {},
         else => |err| logErrno("kill", err),
     }
 }
 
-pub fn terminateAndReap(pid: c.pid_t) void {
+pub fn terminateAndReap(pid: linux.pid_t) void {
     if (pid <= 0)
         return;
 
@@ -190,12 +189,12 @@ fn logErrno(operation: []const u8, err: linux.E) void {
 test "wait status distinguishes normal exits, signals and core dumps" {
     try std.testing.expectEqual(0, decodeExitStatus(0));
     try std.testing.expectEqual(42, decodeExitStatus(42 << 8));
-    try std.testing.expectEqual(143, decodeExitStatus(c.SIGTERM));
-    try std.testing.expectEqual(139, decodeExitStatus(c.SIGSEGV | 0x80));
+    try std.testing.expectEqual(143, decodeExitStatus(@backingInt(linux.SIG.TERM)));
+    try std.testing.expectEqual(139, decodeExitStatus(@backingInt(linux.SIG.SEGV) | 0x80));
 }
 
-pub fn nonblocking(fd: c_int) !void {
-    const flags = linux.fcntl(fd, c.F_GETFL, 0);
+pub fn nonblocking(fd: linux.fd_t) !void {
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
 
     const get_err = linux.errno(flags);
     if (get_err != .SUCCESS) {
@@ -203,7 +202,7 @@ pub fn nonblocking(fd: c_int) !void {
         return error.PipeFailed;
     }
 
-    const set_err = linux.errno(linux.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK));
+    const set_err = linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | sys.openBits(.{ .NONBLOCK = true })));
     if (set_err != .SUCCESS) {
         logErrno("fcntl O_NONBLOCK", set_err);
         return error.PipeFailed;
@@ -217,16 +216,16 @@ pub fn superviseTty(
     pid: c_int,
     owned: *?c_int,
     signals: *Monitor,
-    out: *c_int,
-    errout: *c_int,
-    handoff: *c_int,
+    out: *linux.fd_t,
+    errout: *linux.fd_t,
+    handoff: *linux.fd_t,
     interactive: bool,
     resize_on_handoff: bool,
 ) !u8 {
     var read_input = interactive;
     var term: linux.termios = undefined;
     const host_tty = linux.errno(linux.tcgetattr(0, &term)) == .SUCCESS;
-    var master: c_int = -1;
+    var master: linux.fd_t = -1;
 
     defer closeFd(&master);
 
@@ -242,7 +241,7 @@ pub fn superviseTty(
 
     while (true) {
         var status: c_int = 0;
-        const n = sys.waitpid(pid, &status, c.WNOHANG);
+        const n = sys.waitpid(pid, &status, linux.W.NOHANG);
         switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -266,18 +265,18 @@ pub fn superviseTty(
         }
 
         const can_read = read_input and master >= 0 and first == end;
-        const master_events: c_short = @as(c_short, c.POLLIN) |
-            (if (first < end) @as(c_short, c.POLLOUT) else 0);
+        var master_events: i16 = linux.POLL.IN;
+        if (first < end) master_events |= linux.POLL.OUT;
         var fds = [_]linux.pollfd{
-            .{ .fd = signals.signal_fd, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = out.*, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = handoff.*, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = signals.signal_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = out.*, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = errout.*, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = handoff.*, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = master, .events = master_events, .revents = 0 },
             .{ .fd = if (can_read)
                 0
             else
-                -1, .events = c.POLLIN, .revents = 0 },
+                -1, .events = linux.POLL.IN, .revents = 0 },
         };
 
         switch (linux.errno(linux.poll(&fds, fds.len, 100))) {
@@ -312,10 +311,10 @@ pub fn superviseTty(
             }
         }
 
-        if (master >= 0 and (fds[4].revents & (c.POLLIN | c.POLLHUP | c.POLLERR)) != 0)
+        if (master >= 0 and (fds[4].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0)
             try drainPty(&master, 16);
 
-        if (master >= 0 and (fds[4].revents & c.POLLNVAL) != 0)
+        if (master >= 0 and (fds[4].revents & linux.POLL.NVAL) != 0)
             return error.InvalidPtyDescriptor;
 
         if (master >= 0 and can_read and fds[5].revents != 0) {
@@ -357,7 +356,7 @@ pub fn superviseTty(
     }
 }
 
-fn acceptPty(handoff: *c_int, master: *c_int) !void {
+fn acceptPty(handoff: *linux.fd_t, master: *linux.fd_t) !void {
     if (handoff.* < 0) return;
     const received = terminal.receivePtyMaster(handoff.*) catch |err| switch (err) {
         error.WouldBlock => return,
@@ -378,15 +377,15 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
 
 /// Linux PTY masters report EIO (rather than zero) after the last slave
 /// closes. Both are normal end-of-stream, not container execution errors.
-fn drainPty(master: *c_int, iterations: usize) !void {
+fn drainPty(master: *linux.fd_t, iterations: usize) !void {
     return drainOutput(master, 1, iterations, .pty);
 }
 
-pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
+pub fn drain(fd: *linux.fd_t, destination: linux.fd_t, iterations: usize) !void {
     return drainOutput(fd, destination, iterations, .pipe);
 }
 
-fn drainOutput(fd: *c_int, destination: c_int, iterations: usize, source: enum { pipe, pty }) !void {
+fn drainOutput(fd: *linux.fd_t, destination: linux.fd_t, iterations: usize, source: enum { pipe, pty }) !void {
     if (fd.* < 0) return;
     var buf: [8192]u8 = undefined;
 
@@ -414,7 +413,7 @@ fn drainOutput(fd: *c_int, destination: c_int, iterations: usize, source: enum {
     }
 }
 
-fn closeFd(fd: *c_int) void {
+fn closeFd(fd: *linux.fd_t) void {
     if (fd.* >= 0) _ = linux.close(fd.*);
     fd.* = -1;
 }

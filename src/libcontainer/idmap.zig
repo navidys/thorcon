@@ -186,7 +186,7 @@ fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
 
 // Run in the host user namespace while the intermediate waits. No shell
 // or PATH lookup. A failed helper must never fall back to a smaller map.
-pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !void {
+pub fn install(helper: [*:0]const u8, pid: linux.pid_t, entries: []const Entry) !void {
     if (entries.len == 0 or entries.len > max_entries)
         return error.UnsupportedIdMapping;
 

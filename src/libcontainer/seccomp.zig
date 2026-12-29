@@ -204,7 +204,7 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
     const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (linux.errno(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != .SUCCESS)
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS)
             linux.exit_group(1);
 
         saved.value.install() catch linux.exit_group(2);
@@ -249,7 +249,7 @@ test "unsupported and invalid filters fail closed" {
 
 // Older distribution headers expose only the descriptor-based export API.
 fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32) !Program {
-    const fd_rc = linux.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC);
+    const fd_rc = linux.memfd_create("thorcon-seccomp", linux.MFD.CLOEXEC);
     if (linux.errno(fd_rc) != .SUCCESS) return error.SeccompExportFailed;
     const fd: linux.fd_t = @intCast(fd_rc);
 
@@ -258,7 +258,7 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
     if (c.seccomp_export_bpf(ctx, fd) != 0)
         return error.SeccompExportFailed;
 
-    const size = linux.lseek(fd, 0, c.SEEK_END);
+    const size = linux.lseek(fd, 0, linux.SEEK.END);
 
     if (linux.errno(size) != .SUCCESS or size == 0 or @rem(size, 8) != 0 or size > 4096 * 8)
         return error.InvalidSeccompProgram;

@@ -4,7 +4,6 @@ const membership = @import("cgroup.zig").membership;
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
-const c = @import("linux_c");
 
 pub const Bus = enum { system, user };
 
@@ -36,7 +35,7 @@ pub const Scope = struct {
     }
 };
 
-fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: c.pid_t) !void {
+fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: linux.pid_t) !void {
     var buf: [24]u8 = undefined;
     const number = try std.fmt.bufPrintSentinel(&buf, "{d}", .{pid}, 0);
     const argv = [_:null]?[*:0]const u8{
@@ -106,7 +105,7 @@ fn scopePath(path: []const u8, slice: []const u8, unit: []const u8) bool {
         std.mem.eql(u8, std.fs.path.basename(path), unit);
 }
 
-pub fn delegate(bus: Bus, pid: c.pid_t, requested: ?Scope, buffer: []u8) ![:0]const u8 {
+pub fn delegate(bus: Bus, pid: linux.pid_t, requested: ?Scope, buffer: []u8) ![:0]const u8 {
     var slice_buf: [256]u8 = undefined;
     var unit_buf: [256]u8 = undefined;
     const slice = try std.fmt.bufPrintSentinel(&slice_buf, "{s}", .{if (requested) |scope| scope.slice else "thorcon.slice"}, 0);
@@ -132,12 +131,12 @@ pub fn delegate(bus: Bus, pid: c.pid_t, requested: ?Scope, buffer: []u8) ![:0]co
 
         if (scopePath(path, slice, unit)) {
             const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
-            var info: c.struct_statfs = undefined;
+            var info: sys.Statfs = undefined;
 
             if (linux.errno(linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&info))) != .SUCCESS or info.f_type != 0x63677270)
                 return error.CgroupV2Required;
 
-            if (linux.errno(linux.access(dir.ptr, c.W_OK)) == .SUCCESS) return dir;
+            if (linux.errno(linux.access(dir.ptr, linux.W_OK)) == .SUCCESS) return dir;
         }
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10_000_000 }, null);
     }

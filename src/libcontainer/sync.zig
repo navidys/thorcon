@@ -105,16 +105,16 @@ fn nowMs() SyncError!u64 {
         @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-fn closeFd(fd: *c_int) void {
+fn closeFd(fd: *linux.fd_t) void {
     if (fd.* >= 0) _ = linux.close(fd.*);
     fd.* = -1;
 }
 
-pub fn waitReadable(fd: c_int, timeout_ms: u32) SyncError!void {
-    try waitEvent(fd, c.POLLIN, try Deadline.init(timeout_ms));
+pub fn waitReadable(fd: linux.fd_t, timeout_ms: u32) SyncError!void {
+    try waitEvent(fd, linux.POLL.IN, try Deadline.init(timeout_ms));
 }
 
-fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
+fn waitEvent(fd: linux.fd_t, events: i16, deadline: Deadline) SyncError!void {
     if (fd < 0)
         return error.InvalidDescriptor;
 
@@ -135,24 +135,24 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
 
         if (rc == 0) continue;
 
-        if ((pfd.revents & @as(c_short, c.POLLNVAL)) != 0)
+        if ((pfd.revents & linux.POLL.NVAL) != 0)
             return error.InvalidDescriptor;
 
         // Read/write once on HUP/ERR to expose EOF or the real errno.
-        if ((pfd.revents & (events | @as(c_short, c.POLLHUP) | @as(c_short, c.POLLERR))) != 0)
+        if ((pfd.revents & (events | linux.POLL.HUP | linux.POLL.ERR)) != 0)
             return;
     }
 }
 
-fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
+fn sendPacket(fd: linux.fd_t, packet: Packet, deadline: Deadline) SyncError!void {
     var bytes: [packet_size]u8 = undefined;
 
     bytes[0] = @backingInt(packet.kind);
     std.mem.writeInt(i32, bytes[1..5], packet.detail, .little);
 
     while (true) {
-        try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
-        const n = linux.sendto(fd, @ptrCast(&bytes), bytes.len, c.MSG_NOSIGNAL, null, 0);
+        try waitEvent(fd, linux.POLL.OUT, deadline);
+        const n = linux.sendto(fd, @ptrCast(&bytes), bytes.len, linux.MSG.NOSIGNAL, null, 0);
 
         switch (linux.errno(n)) {
             .SUCCESS => {},
@@ -168,13 +168,13 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
     }
 }
 
-fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
+fn recvPacket(fd: linux.fd_t, deadline: Deadline) SyncError!?Packet {
     var bytes: [packet_size]u8 = undefined;
 
     while (true) {
-        try waitEvent(fd, @as(c_short, c.POLLIN), deadline);
+        try waitEvent(fd, linux.POLL.IN, deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
-        const n = linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, c.MSG_TRUNC, null, null);
+        const n = linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, linux.MSG.TRUNC, null, null);
 
         switch (linux.errno(n)) {
             .SUCCESS => {},
@@ -224,13 +224,13 @@ pub const ReadyResult = union(enum) {
 };
 
 pub const ReadyPair = struct {
-    parent_fd: c_int,
-    child_fd: c_int,
+    parent_fd: linux.fd_t,
+    child_fd: linux.fd_t,
 
     pub fn init() SyncError!ReadyPair {
-        var fds: [2]c_int = undefined;
+        var fds: [2]linux.fd_t = undefined;
 
-        const code = linux.errno(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds));
+        const code = linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds));
         if (code != .SUCCESS)
             return fail("socketpair readiness", code, error.SocketFailed);
 
@@ -346,7 +346,7 @@ pub const StartOutcome = union(enum) {
 pub const ExecTicket = struct {
     // This accepted socket is close-on-exec. Do not close or clear CLOEXEC
     // before invoking execve, otherwise the host may see premature EOF.
-    fd: c_int,
+    fd: linux.fd_t,
 
     pub fn deinit(self: *ExecTicket) void {
         closeFd(&self.fd);
@@ -377,7 +377,7 @@ pub const ExecTicket = struct {
 };
 
 pub const StartGate = struct {
-    fd: c_int,
+    fd: linux.fd_t,
 
     // Must run in the host namespace before clone3/pivot_root.
     // path must be within the runtime's private StateDir (mode 0700).
@@ -421,8 +421,8 @@ pub const StartGate = struct {
         const deadline = try Deadline.init(timeout_ms);
 
         while (true) {
-            try waitEvent(self.fd, @as(c_short, c.POLLIN), deadline);
-            const rc = linux.accept4(self.fd, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK);
+            try waitEvent(self.fd, linux.POLL.IN, deadline);
+            const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
 
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
@@ -516,8 +516,8 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     return .{ .exec_channel_closed = {} };
 }
 
-fn makeSocket() SyncError!c_int {
-    const rc = linux.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
+fn makeSocket() SyncError!linux.fd_t {
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
 
     const code = linux.errno(rc);
     if (code != .SUCCESS) return fail("socket", code, error.SocketFailed);
@@ -535,27 +535,27 @@ fn makeAddress(path: []const u8) SyncError!c.struct_sockaddr_un {
     if (path.len >= path_bytes.len)
         return error.PathTooLong;
 
-    addr.sun_family = @intCast(c.AF_UNIX);
+    addr.sun_family = linux.AF.UNIX;
     @memcpy(path_bytes[0..path.len], path);
 
     return addr;
 }
 
-fn addressLength() c.socklen_t {
+fn addressLength() linux.socklen_t {
     return @intCast(@sizeOf(c.struct_sockaddr_un));
 }
 
-fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadline) SyncError!void {
+fn connectSocket(fd: linux.fd_t, addr: *const c.struct_sockaddr_un, deadline: Deadline) SyncError!void {
     switch (linux.errno(linux.connect(fd, @ptrCast(addr), addressLength()))) {
         .INPROGRESS => {},
         else => |err| return connectResult(err),
     }
 
-    try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
+    try waitEvent(fd, linux.POLL.OUT, deadline);
     var socket_err: c_int = 0;
-    var len: c.socklen_t = @intCast(@sizeOf(c_int));
+    var len: linux.socklen_t = @intCast(@sizeOf(c_int));
 
-    const code = linux.errno(linux.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, @ptrCast(&socket_err), &len));
+    const code = linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_err), &len));
     if (code != .SUCCESS)
         return fail("getsockopt SO_ERROR", code, error.ConnectFailed);
 
@@ -590,8 +590,7 @@ pub fn removeSocket(path: []const u8) SyncError!void {
         else => |err| return fail("lstat start socket", err, error.RemoveFailed),
     }
 
-    if ((info.mode & @as(c.mode_t, @intCast(c.S_IFMT))) !=
-        @as(c.mode_t, @intCast(c.S_IFSOCK)))
+    if (!linux.S.ISSOCK(info.mode))
         return error.NotSocket;
 
     switch (linux.errno(linux.unlink(path_z.ptr))) {
@@ -621,7 +620,7 @@ test "socket address validation" {
     try std.testing.expectError(error.PathTooLong, makeAddress(&long_path));
     const addr = try makeAddress("/tmp/thorcon.sock");
 
-    try std.testing.expectEqual(@as(c.sa_family_t, c.AF_UNIX), addr.sun_family);
+    try std.testing.expectEqual(@as(c.sa_family_t, linux.AF.UNIX), addr.sun_family);
 }
 
 test "ready notification and commit" {

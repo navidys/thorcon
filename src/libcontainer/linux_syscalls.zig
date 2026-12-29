@@ -2,25 +2,75 @@
 const linux = @import("std").os.linux;
 const c = @import("linux_c");
 
-// Use the target headers for the kernel's filesystem statistics layout.
+// Filesystem ABI layouts supplied by the target headers.
 pub const Statfs = c.struct_statfs;
+pub const OpenHow = c.struct_open_how;
+pub const MountAttr = c.struct_mount_attr;
+
+// Linux statfs.f_flags and openat2 resolve bits missing from std.os.linux.
+pub const ST_RDONLY = 1;
+pub const RESOLVE = struct {
+    pub const NO_XDEV = 0x01;
+    pub const NO_MAGICLINKS = 0x02;
+    pub const NO_SYMLINKS = 0x04;
+    pub const BENEATH = 0x08;
+    pub const IN_ROOT = 0x10;
+};
+
+/// Use the target's open flag layout for interfaces taking an integer mask.
+pub fn openBits(flags: linux.O) u32 {
+    return @bitCast(flags);
+}
+
+// Linux UAPI bits missing from std.os.linux (linux/mount.h and linux/nsfs.h).
+pub const MS_NOSYMFOLLOW = 1 << 8;
+pub const OPEN_TREE_CLONE: u32 = 1;
+pub const NS_GET_NSTYPE = linux.IOCTL.IO(0xb7, 3);
+
+// mount_setattr uses a different flag layout from mount.
+pub const MOUNT_ATTR = struct {
+    pub const RDONLY = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "RDONLY");
+    pub const NOATIME = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "NOATIME");
+    pub const STRICTATIME = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "STRICTATIME");
+    pub const NODIRATIME = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "NODIRATIME");
+    pub const NOSYMFOLLOW = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "NOSYMFOLLOW");
+    // Clearing atime requires the entire field, including the reserved bit.
+    pub const ATIME = 0x70;
+};
+
+pub const move_from_fd = linux.MOVE_MOUNT{
+    .F_SYMLINKS = false,
+    .F_AUTOMOUNTS = false,
+    .F_EMPTY_PATH = true,
+    .T_SYMLINKS = false,
+    .T_AUTOMOUNTS = false,
+    .T_EMPTY_PATH = false,
+    .SET_GROUP = false,
+};
+pub const move_between_fds = blk: {
+    var flags = move_from_fd;
+    flags.T_EMPTY_PATH = true;
+    break :blk flags;
+};
+
+pub const clone_tree_flags = OPEN_TREE_CLONE | openBits(.{ .CLOEXEC = true });
 
 // These wrappers return raw syscall results for linux.errno().
 pub fn fstatfs(fd: linux.fd_t, stats: *Statfs) usize {
     return linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(stats));
 }
 
-pub fn openat2(dir: c_int, path: [*:0]const u8, how: *const c.struct_open_how) usize {
+pub fn openat2(dir: linux.fd_t, path: [*:0]const u8, how: *const OpenHow) usize {
     return linux.syscall4(
         .openat2,
         @bitCast(@as(isize, dir)),
         @intFromPtr(path),
         @intFromPtr(how),
-        @sizeOf(c.struct_open_how),
+        @sizeOf(OpenHow),
     );
 }
 
-pub fn openTree(dir: c_int, path: [*:0]const u8, flags: c_uint) usize {
+pub fn openTree(dir: linux.fd_t, path: [*:0]const u8, flags: u32) usize {
     return linux.syscall3(
         .open_tree,
         @bitCast(@as(isize, dir)),
@@ -29,14 +79,14 @@ pub fn openTree(dir: c_int, path: [*:0]const u8, flags: c_uint) usize {
     );
 }
 
-pub fn mountSetattr(dir: c_int, path: [*:0]const u8, flags: c_uint, attr: *const c.struct_mount_attr) usize {
+pub fn mountSetattr(dir: linux.fd_t, path: [*:0]const u8, flags: u32, attr: *const MountAttr) usize {
     return linux.syscall5(
         .mount_setattr,
         @bitCast(@as(isize, dir)),
         @intFromPtr(path),
         flags,
         @intFromPtr(attr),
-        @sizeOf(c.struct_mount_attr),
+        @sizeOf(MountAttr),
     );
 }
 

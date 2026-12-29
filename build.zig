@@ -173,9 +173,8 @@ pub fn build(b: *std.Build) void {
         translate.addIncludePath(seccomp.path("include"));
     }
     const bindings = translate.createModule();
-    for ([_]*std.Build.Module{ lib_mod, libcontainer_unit_tests.root_module, exe.root_module }) |mod| {
-        mod.addImport("linux_c", bindings);
-    }
+    lib_mod.addImport("linux_c", bindings);
+    libcontainer_unit_tests.root_module.addImport("linux_c", bindings);
 
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
 
