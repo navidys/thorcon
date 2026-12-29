@@ -8,8 +8,6 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
-const c = @import("linux_c");
-
 pub const socket_name = "start.sock";
 pub const default_create_timeout_ms: u32 = 30_000;
 pub const default_start_timeout_ms: u32 = 30_000;
@@ -152,7 +150,7 @@ fn sendPacket(fd: linux.fd_t, packet: Packet, deadline: Deadline) SyncError!void
 
     while (true) {
         try waitEvent(fd, linux.POLL.OUT, deadline);
-        const n = linux.sendto(fd, @ptrCast(&bytes), bytes.len, linux.MSG.NOSIGNAL, null, 0);
+        const n = linux.sendto(fd, &bytes, bytes.len, linux.MSG.NOSIGNAL, null, 0);
 
         switch (linux.errno(n)) {
             .SUCCESS => {},
@@ -174,7 +172,7 @@ fn recvPacket(fd: linux.fd_t, deadline: Deadline) SyncError!?Packet {
     while (true) {
         try waitEvent(fd, linux.POLL.IN, deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
-        const n = linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, linux.MSG.TRUNC, null, null);
+        const n = linux.recvfrom(fd, &bytes, bytes.len, linux.MSG.TRUNC, null, null);
 
         switch (linux.errno(n)) {
             .SUCCESS => {},
@@ -388,7 +386,7 @@ pub const StartGate = struct {
 
         errdefer _ = linux.close(fd);
 
-        switch (linux.errno(linux.bind(fd, @ptrCast(&addr), addressLength()))) {
+        switch (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
             .SUCCESS => {},
             .ADDRINUSE => return error.SocketExists,
             else => |err| return fail("bind start socket", err, error.BindFailed),
@@ -524,29 +522,23 @@ fn makeSocket() SyncError!linux.fd_t {
     return @intCast(rc);
 }
 
-fn makeAddress(path: []const u8) SyncError!c.struct_sockaddr_un {
+fn makeAddress(path: []const u8) SyncError!linux.sockaddr.un {
     if (path.len == 0 or path[0] != '/' or
         std.mem.indexOfScalar(u8, path, 0) != null)
         return error.InvalidPath;
 
-    var addr = std.mem.zeroes(c.struct_sockaddr_un);
-    const path_bytes = std.mem.asBytes(&addr.sun_path);
-    // Linux sun_path has 108 bytes, including the terminating NUL.
-    if (path.len >= path_bytes.len)
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    // Reserve one byte for the terminating NUL.
+    if (path.len >= addr.path.len)
         return error.PathTooLong;
 
-    addr.sun_family = linux.AF.UNIX;
-    @memcpy(path_bytes[0..path.len], path);
+    @memcpy(addr.path[0..path.len], path);
 
     return addr;
 }
 
-fn addressLength() linux.socklen_t {
-    return @intCast(@sizeOf(c.struct_sockaddr_un));
-}
-
-fn connectSocket(fd: linux.fd_t, addr: *const c.struct_sockaddr_un, deadline: Deadline) SyncError!void {
-    switch (linux.errno(linux.connect(fd, @ptrCast(addr), addressLength()))) {
+fn connectSocket(fd: linux.fd_t, addr: *const linux.sockaddr.un, deadline: Deadline) SyncError!void {
+    switch (linux.errno(linux.connect(fd, @ptrCast(addr), @sizeOf(linux.sockaddr.un)))) {
         .INPROGRESS => {},
         else => |err| return connectResult(err),
     }
@@ -555,7 +547,7 @@ fn connectSocket(fd: linux.fd_t, addr: *const c.struct_sockaddr_un, deadline: De
     var socket_err: c_int = 0;
     var len: linux.socklen_t = @intCast(@sizeOf(c_int));
 
-    const code = linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_err), &len));
+    const code = linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&socket_err), &len));
     if (code != .SUCCESS)
         return fail("getsockopt SO_ERROR", code, error.ConnectFailed);
 
@@ -608,7 +600,7 @@ fn fail(operation: []const u8, err: linux.E, result: SyncError) SyncError {
 
 // --------------------------------------------------------------------
 // Tests (ordinary Linux user; no container privileges required).
-// Run: zig test src/libcontainer/sync.zig -lc
+// Run: zig build test
 // --------------------------------------------------------------------
 
 test "socket address validation" {
@@ -618,9 +610,11 @@ test "socket address validation" {
 
     long_path[0] = '/';
     try std.testing.expectError(error.PathTooLong, makeAddress(&long_path));
-    const addr = try makeAddress("/tmp/thorcon.sock");
-
-    try std.testing.expectEqual(@as(c.sa_family_t, linux.AF.UNIX), addr.sun_family);
+    const longest = long_path[0..107];
+    const addr = try makeAddress(longest);
+    try std.testing.expectEqual(linux.AF.UNIX, addr.family);
+    try std.testing.expectEqualSlices(u8, longest, addr.path[0..longest.len]);
+    try std.testing.expectEqual(0, addr.path[longest.len]);
 }
 
 test "ready notification and commit" {

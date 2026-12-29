@@ -1,11 +1,43 @@
 // Linux syscall helpers shared by the container runtime.
 const linux = @import("std").os.linux;
-const c = @import("linux_c");
+const builtin = @import("builtin");
 
-// Filesystem ABI layouts supplied by the target headers.
-pub const Statfs = c.struct_statfs;
-pub const OpenHow = c.struct_open_how;
-pub const MountAttr = c.struct_mount_attr;
+// These LP64 targets use the Linux asm-generic/statfs.h layout.
+// Keep the target headers for other ABIs, including 32-bit variants.
+pub const Statfs = if (@sizeOf(usize) == 8 and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64))
+    StatfsLP64
+else
+    @import("linux_c").struct_statfs;
+
+const StatfsLP64 = extern struct {
+    f_type: i64,
+    f_bsize: i64,
+    f_blocks: i64,
+    f_bfree: i64,
+    f_bavail: i64,
+    f_files: i64,
+    f_ffree: i64,
+    f_fsid: [2]i32,
+    f_namelen: i64,
+    f_frsize: i64,
+    f_flags: i64,
+    f_spare: [4]i64,
+};
+
+/// Linux mount_setattr(2) version 0. Unspecified fields must be zero.
+pub const MountAttr = extern struct {
+    attr_set: u64 = 0,
+    attr_clr: u64 = 0,
+    propagation: u64 = 0,
+    userns_fd: u64 = 0,
+};
+
+/// Linux openat2(2) version 0. Non-creating opens require a zero mode.
+pub const OpenHow = extern struct {
+    flags: u64 = 0,
+    mode: u64 = 0,
+    resolve: u64 = 0,
+};
 
 // Linux statfs.f_flags and openat2 resolve bits missing from std.os.linux.
 pub const ST_RDONLY = 1;
@@ -56,6 +88,10 @@ pub const move_between_fds = blk: {
 pub const clone_tree_flags = OPEN_TREE_CLONE | openBits(.{ .CLOEXEC = true });
 
 // These wrappers return raw syscall results for linux.errno().
+pub fn statfs(path: [*:0]const u8, stats: *Statfs) usize {
+    return linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(stats));
+}
+
 pub fn fstatfs(fd: linux.fd_t, stats: *Statfs) usize {
     return linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(stats));
 }
@@ -184,4 +220,68 @@ test "metadata helpers return native errors for missing paths and invalid descri
     try std.testing.expectEqual(linux.E.NOENT, fstatat(tmp.dir.handle, "missing", &info, 0));
     try std.testing.expectEqual(linux.E.BADF, fstat(-1, &info));
     try std.testing.expectEqual(linux.E.SUCCESS, fstat(tmp.dir.handle, &info));
+}
+
+test "openat2 accepts a directory and rejects escape with RESOLVE_BENEATH" {
+    const std = @import("std");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const how = OpenHow{
+        .flags = openBits(.{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }),
+        .resolve = RESOLVE.BENEATH,
+    };
+    const opened = openat2(tmp.dir.handle, ".", &how);
+    switch (linux.errno(opened)) {
+        .NOSYS, .PERM => return error.SkipZigTest,
+        .SUCCESS => {},
+        else => return error.OpenDirectoryFailed,
+    }
+    defer _ = linux.close(@intCast(opened));
+
+    const parent = openat2(tmp.dir.handle, "..", &how);
+    if (linux.errno(parent) == .SUCCESS) _ = linux.close(@intCast(parent));
+    try std.testing.expectEqual(linux.E.XDEV, linux.errno(parent));
+}
+
+test "mount_setattr version 0 layout and defaults" {
+    const std = @import("std");
+    try std.testing.expectEqual(32, @sizeOf(MountAttr));
+    const attr: MountAttr = .{ .propagation = linux.MS.PRIVATE };
+    const expected = [_]u64{ 0, 0, linux.MS.PRIVATE, 0 };
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&attr));
+}
+
+test "statfs and fstatfs agree on procfs type and mount flags" {
+    const std = @import("std");
+    const opened = linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(opened));
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var path_info: Statfs = undefined;
+    var fd_info: Statfs = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(statfs("/proc", &path_info)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fstatfs(fd, &fd_info)));
+    try std.testing.expectEqual(0x9fa0, path_info.f_type);
+    try std.testing.expectEqual(path_info.f_type, fd_info.f_type);
+    try std.testing.expectEqual(path_info.f_flags, fd_info.f_flags);
+    try std.testing.expect(path_info.f_bsize > 0);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(fstatfs(-1, &fd_info)));
+}
+
+test "Linux LP64 statfs layout" {
+    const std = @import("std");
+    try std.testing.expectEqual(120, @sizeOf(StatfsLP64));
+    try std.testing.expectEqual(56, @offsetOf(StatfsLP64, "f_fsid"));
+    try std.testing.expectEqual(80, @offsetOf(StatfsLP64, "f_flags"));
+    try std.testing.expectEqual(88, @offsetOf(StatfsLP64, "f_spare"));
+}
+
+test "openat2 version 0 layout and defaults" {
+    const std = @import("std");
+    try std.testing.expectEqual(24, @sizeOf(OpenHow));
+    const how: OpenHow = .{ .flags = 1, .resolve = RESOLVE.BENEATH };
+    const expected = [_]u64{ 1, 0, RESOLVE.BENEATH };
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&how));
 }

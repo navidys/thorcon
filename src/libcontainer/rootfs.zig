@@ -358,7 +358,7 @@ pub fn cloneBind(m: *MountConfig) !void {
 
 fn bindAttributes(fd: linux.fd_t, value: usize, changed: usize, scope: u32) !void {
     if (changed & bind_mask == 0) return;
-    var attr = std.mem.zeroes(sys.MountAttr);
+    var attr: sys.MountAttr = .{};
     const low = restricted | linux.MS.RDONLY;
 
     attr.attr_set = value & changed & low;
@@ -387,10 +387,7 @@ fn bindAttributes(fd: linux.fd_t, value: usize, changed: usize, scope: u32) !voi
 }
 
 fn setAttributes(fd: linux.fd_t, path: [*:0]const u8, opts: u32, mask: u64) !void {
-    var attr = std.mem.zeroes(sys.MountAttr);
-
-    attr.attr_set = mask;
-    try applyAttributes(fd, path, opts, attr);
+    try applyAttributes(fd, path, opts, .{ .attr_set = mask });
 }
 
 fn applyAttributes(fd: linux.fd_t, path: [*:0]const u8, opts: u32, attr: sys.MountAttr) !void {

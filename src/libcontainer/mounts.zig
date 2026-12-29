@@ -182,9 +182,7 @@ fn apply(proc: linux.fd_t, ns: linux.fd_t, rootfd: linux.fd_t, items: []rootfs.M
                 try rootfs.cloneBind(item);
                 // A clone of a shared host mount must not propagate later
                 // container mount changes back to its host peers.
-                var attr = std.mem.zeroes(sys.MountAttr);
-
-                attr.propagation = linux.MS.PRIVATE;
+                const attr: sys.MountAttr = .{ .propagation = linux.MS.PRIVATE };
                 const scope: u32 = linux.AT.EMPTY_PATH | linux.AT.RECURSIVE;
 
                 const rc = sys.mountSetattr(item.tree, "", scope, &attr);
