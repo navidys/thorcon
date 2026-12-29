@@ -39,9 +39,6 @@ pub const TerminalError = error{
     SharedDevpts,
 };
 
-const devpts_magic = 0x1cd1;
-const proc_magic = 0x9fa0;
-
 pub fn validateSocketPath(path: []const u8) TerminalError!void {
     const capacity = @sizeOf(@FieldType(linux.sockaddr.un, "path"));
 
@@ -207,7 +204,7 @@ pub const PtyPair = struct {
 
         _ = try checked(sys.fstatfs(pair.master, &fs), "fstatfs(devpts)", error.InvalidDevpts);
 
-        if (fs.f_type != devpts_magic)
+        if (fs.f_type != sys.DEVPTS_SUPER_MAGIC)
             return error.InvalidDevpts;
 
         // Extra safeguard for exec: reject the host's devpts instance.
@@ -441,7 +438,7 @@ fn bindConsole(slave: linux.fd_t) TerminalError!void {
 
     var fs: sys.Statfs = undefined;
 
-    if (linux.errno(sys.fstatfs(proc, &fs)) != .SUCCESS or fs.f_type != proc_magic)
+    if (linux.errno(sys.fstatfs(proc, &fs)) != .SUCCESS or fs.f_type != sys.PROC_SUPER_MAGIC)
         return error.ConsoleMountFailed;
 
     var target_rc = linux.open("/dev/console", .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);

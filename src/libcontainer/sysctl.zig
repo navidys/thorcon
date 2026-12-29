@@ -129,7 +129,7 @@ pub fn openProc(settings: ?Settings) !linux.fd_t {
 
     var fs: sys.Statfs = undefined;
 
-    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != 0x9fa0)
+    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != sys.PROC_SUPER_MAGIC)
         return error.InvalidProcfs;
 
     return fd;

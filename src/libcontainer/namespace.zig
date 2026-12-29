@@ -112,7 +112,7 @@ fn openTargets(paths: Paths) !Handles {
 
         var fs: sys.Statfs = undefined;
 
-        if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != 0x6e736673 or
+        if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != sys.NSFS_MAGIC or
             linux.ioctl(fd, sys.NS_GET_NSTYPE, 0) != flag(kind))
             return error.WrongNamespaceType;
     }
@@ -207,25 +207,6 @@ pub const NamespaceError = error{
     ChildReleaseFailed,
     HostnameTooLong,
 };
-
-// Linux clone_args version 0 (64-byte ABI). All optional fields are zero.
-// No CLONE_VM, CLONE_FILES, CLONE_THREAD or CLONE_SIGHAND: the child
-// has its own address space and descriptor table, like fork().
-const CloneArgs = extern struct {
-    flags: u64 = 0,
-    pidfd: u64 = 0,
-    child_tid: u64 = 0,
-    parent_tid: u64 = 0,
-    exit_signal: u64 = 0,
-    stack: u64 = 0,
-    stack_size: u64 = 0,
-    tls: u64 = 0,
-};
-
-comptime {
-    if (@sizeOf(CloneArgs) != 64)
-        @compileError("Unexpected clone_args version 0 layout");
-}
 
 const uts_name_max = 64;
 const setup_failure_exit: c_int = 125;
@@ -562,7 +543,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile linux.pid_t) NamespaceE
     // CLONE_PARENT makes init a direct child of the runtime and inherits
     // the intermediate's SIGCHLD exit signal. clone3 requires zero here.
     const flags = namespace_flags | linux.CLONE.PARENT | linux.CLONE.PARENT_SETTID;
-    const args = CloneArgs{
+    const args = sys.CloneArgs{
         .flags = @intCast(flags),
         .parent_tid = @intFromPtr(init_pid),
     };
@@ -573,7 +554,7 @@ fn spawnInit(namespace_flags: usize, init_pid: *volatile linux.pid_t) NamespaceE
     var result = linux.syscall2(
         .clone3,
         @intFromPtr(&args),
-        @sizeOf(CloneArgs),
+        @sizeOf(sys.CloneArgs),
     );
 
     // On x86-64 only, support older kernels without clone3.

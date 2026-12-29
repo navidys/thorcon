@@ -1255,10 +1255,9 @@ fn readFile(
 }
 
 pub fn directoryInode(fd: linux.fd_t) !u64 {
-    const cgroup2_magic = 0x63677270;
     var fs: sys.Statfs = undefined;
 
-    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != cgroup2_magic)
+    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != sys.CGROUP2_SUPER_MAGIC)
         return error.InvalidFilesystem;
 
     var st: linux.Statx = undefined;

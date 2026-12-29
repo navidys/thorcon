@@ -2,7 +2,6 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 pub const Entry = @import("ocispec").runtime.LinuxIdMapping;
-const c = @import("linux_c");
 
 const max_entries = 340;
 
@@ -156,10 +155,11 @@ pub fn subordinate(io: std.Io, a: std.mem.Allocator, path: []const u8) !Entry {
     defer a.free(data);
 
     const uid = linux.geteuid();
-    const user = c.getpwuid(uid) orelse return error.UnknownUser;
+    const user = std.c.getpwuid(uid) orelse return error.UnknownUser;
+    const name = user.name orelse return error.UnknownUser;
     var buf: [16]u8 = undefined;
 
-    return findRange(data, std.mem.span(user.*.pw_name), try std.fmt.bufPrint(&buf, "{d}", .{uid}));
+    return findRange(data, std.mem.span(name), try std.fmt.bufPrint(&buf, "{d}", .{uid}));
 }
 
 fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {

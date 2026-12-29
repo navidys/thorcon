@@ -21,7 +21,7 @@ pub fn populate(source: linux.fd_t, target: [*:0]const u8) !void {
 
     var fs: sys.Statfs = undefined;
 
-    if (linux.errno(sys.fstatfs(dest, &fs)) != .SUCCESS or fs.f_type != 0x01021994)
+    if (linux.errno(sys.fstatfs(dest, &fs)) != .SUCCESS or fs.f_type != sys.TMPFS_MAGIC)
         return failed;
 
     var buf: [16384]u8 = undefined;

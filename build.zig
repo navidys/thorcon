@@ -119,8 +119,24 @@ pub fn build(b: *std.Build) void {
     }) });
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
+
+    // Keep the fallback in sync with Statfs in linux_syscalls.zig.
+    const arch_tag = target.result.cpu.arch;
+
+    if (target.result.ptrBitWidth() != 64 or (arch_tag != .x86_64 and arch_tag != .aarch64)) {
+        const fallback = b.addTranslateC(.{
+            .root_source_file = b.path("src/linux.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const linux_c = fallback.createModule();
+
+        lib_mod.addImport("linux_c", linux_c);
+        libcontainer_unit_tests.root_module.addImport("linux_c", linux_c);
+    }
+
     const translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/linux.h"),
+        .root_source_file = b.path("src/libseccomp.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -173,8 +189,8 @@ pub fn build(b: *std.Build) void {
         translate.addIncludePath(seccomp.path("include"));
     }
     const bindings = translate.createModule();
-    lib_mod.addImport("linux_c", bindings);
-    libcontainer_unit_tests.root_module.addImport("linux_c", bindings);
+    lib_mod.addImport("seccomp_c", bindings);
+    libcontainer_unit_tests.root_module.addImport("seccomp_c", bindings);
 
     const run_libcontainer_unit_tests = b.addRunArtifact(libcontainer_unit_tests);
 
