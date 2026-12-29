@@ -3,12 +3,12 @@ const std = @import("std");
 const c = @import("linux_c");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
-const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC;
+const dir_flags: linux.O = .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
 const failed = error.TmpCopyUpFailed;
 const CopyError = error{ TmpCopyUpFailed, TmpCopyUpTooDeep, UnsupportedTmpCopyUpEntry };
 
 pub fn openDirectory(path: [*:0]const u8) !c_int {
-    const fd = c.open(path, dir_flags);
+    const fd = sys.result(linux.open(path, dir_flags, 0));
 
     if (fd < 0) return failed;
 
@@ -18,11 +18,11 @@ pub fn openDirectory(path: [*:0]const u8) !c_int {
 pub fn populate(source: c_int, target: [*:0]const u8) !void {
     const dest = try openDirectory(target);
 
-    defer _ = c.close(dest);
+    defer _ = linux.close(dest);
 
     var fs: c.struct_statfs = undefined;
 
-    if (c.fstatfs(dest, &fs) != 0 or fs.f_type != 0x01021994)
+    if (sys.result(sys.fstatfs(dest, &fs)) != 0 or fs.f_type != 0x01021994)
         return failed;
 
     var buf: [16384]u8 = undefined;
@@ -34,26 +34,13 @@ fn copyDirectory(src: c_int, dst: c_int, buf: []u8, depth: usize) CopyError!void
     if (depth >= 128)
         return error.TmpCopyUpTooDeep;
 
-    const fd = c.openat(src, ".", dir_flags);
+    const fd = sys.result(linux.openat(src, ".", dir_flags, 0));
 
     if (fd < 0) return failed;
-    const dir = c.fdopendir(fd) orelse {
-        _ = c.close(fd);
+    defer _ = linux.close(fd);
 
-        return failed;
-    };
-    defer _ = c.closedir(dir);
-
-    while (true) {
-        std.c._errno().* = 0;
-        const entry: ?*c.struct_dirent = c.readdir(dir);
-        const item = entry orelse {
-            if (std.c._errno().* != 0) return failed;
-
-            break;
-        };
-        const name: [*:0]const u8 = @ptrCast(&item.d_name);
-
+    var entries: sys.DirIterator = .{ .fd = fd };
+    while (entries.next() catch return failed) |name| {
         if (std.mem.eql(u8, std.mem.span(name), ".") or std.mem.eql(u8, std.mem.span(name), ".."))
             continue;
 
@@ -62,21 +49,21 @@ fn copyDirectory(src: c_int, dst: c_int, buf: []u8, depth: usize) CopyError!void
 }
 
 fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usize) CopyError!void {
-    var st: c.struct_stat = undefined;
+    var st: sys.Stat = undefined;
 
-    if (c.fstatat(src, name, &st, c.AT_SYMLINK_NOFOLLOW) != 0)
+    if (sys.fstatat(src, name, &st, c.AT_SYMLINK_NOFOLLOW) != 0)
         return failed;
 
-    const kind = st.st_mode & c.S_IFMT;
+    const kind = st.mode & c.S_IFMT;
 
     if (kind == c.S_IFLNK) {
-        const n = c.readlinkat(src, name, buf.ptr, buf.len);
+        const n = sys.count(linux.readlinkat(src, name, buf.ptr, buf.len));
 
         if (n <= 0 or n >= buf.len) return failed;
         buf[@intCast(n)] = 0;
 
-        if (c.symlinkat(@ptrCast(buf.ptr), dst, name) != 0 or
-            c.fchownat(dst, name, st.st_uid, st.st_gid, c.AT_SYMLINK_NOFOLLOW) != 0) return failed;
+        if (sys.result(linux.symlinkat(@ptrCast(buf.ptr), dst, name)) != 0 or
+            sys.result(linux.fchownat(dst, name, st.uid, st.gid, c.AT_SYMLINK_NOFOLLOW)) != 0) return failed;
 
         return;
     }
@@ -95,24 +82,24 @@ fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usiz
 
     const input: c_int = @intCast(raw);
 
-    defer _ = c.close(input);
+    defer _ = linux.close(input);
 
-    if (c.fstat(input, &st) != 0 or st.st_mode & c.S_IFMT != kind)
+    if (sys.fstat(input, &st) != 0 or st.mode & c.S_IFMT != kind)
         return failed;
 
     const output = if (kind == c.S_IFDIR) blk: {
-        if (c.mkdirat(dst, name, 0o700) != 0) return failed;
-        break :blk c.openat(dst, name, dir_flags);
-    } else c.openat(dst, name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+        if (sys.result(linux.mkdirat(dst, name, 0o700)) != 0) return failed;
+        break :blk sys.result(linux.openat(dst, name, dir_flags, 0));
+    } else sys.result(linux.openat(dst, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600)));
 
     if (output < 0) return failed;
-    defer _ = c.close(output);
+    defer _ = linux.close(output);
 
     if (kind == c.S_IFDIR) {
         try copyDirectory(input, output, buf, depth + 1);
     } else {
         while (true) {
-            const n = c.read(input, buf.ptr, buf.len);
+            const n = sys.count(linux.read(input, buf.ptr, buf.len));
 
             if (n < 0 and std.c._errno().* == c.EINTR) continue;
 
@@ -122,7 +109,7 @@ fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usiz
             var offset: usize = 0;
 
             while (offset < n) {
-                const count = c.write(output, buf[offset..].ptr, @as(usize, @intCast(n)) - offset);
+                const count = sys.count(linux.write(output, buf[offset..].ptr, @as(usize, @intCast(n)) - offset));
 
                 if (count < 0 and std.c._errno().* == c.EINTR) continue;
 
@@ -132,6 +119,6 @@ fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usiz
         }
     }
 
-    if (c.fchown(output, st.st_uid, st.st_gid) != 0 or c.fchmod(output, st.st_mode & 0o7777) != 0)
+    if (sys.result(linux.fchown(output, st.uid, st.gid)) != 0 or sys.result(linux.fchmod(output, st.mode & 0o7777)) != 0)
         return failed;
 }

@@ -4,6 +4,7 @@
 // plus state.zig and sync.zig. Requires init.prepare() and
 // process.execAfterStart() (see integration instructions).
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
 const ocispec = @import("ocispec");
 
 const logger = @import("logger.zig");
@@ -158,7 +159,7 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, li
     const path = rec.cgroup_path orelse return error.ManagedCgroupRequired;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
 
-    defer _ = c.close(fd);
+    defer _ = std.os.linux.close(fd);
 
     if (try rec.refresh())
         return error.ContainerNotRunning;
@@ -195,7 +196,7 @@ fn setPaused(allocator: std.mem.Allocator, root: []const u8, id: []const u8, pau
     const path = rec.cgroup_path orelse return error.RootlessCgroupUnsupported;
     const fd = try cgroup.openVerified(allocator, path, rec.id, rec.cgroup_inode, rec.pid);
 
-    defer _ = c.close(fd);
+    defer _ = std.os.linux.close(fd);
 
     if (try rec.refresh())
         return error.ContainerNotRunning;
@@ -364,10 +365,9 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
-    const linux = std.os.linux;
-    const opened = linux.pidfd_open(@intCast(rec.pid), 0);
+    const opened = std.os.linux.pidfd_open(@intCast(rec.pid), 0);
 
-    switch (linux.errno(opened)) {
+    switch (std.os.linux.errno(opened)) {
         .SUCCESS => {},
         .NOSYS => return error.PidfdUnavailable,
         .SRCH => return error.ProcessNotFound,
@@ -376,7 +376,7 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
 
     const pidfd: c_int = @intCast(opened);
 
-    defer _ = c.close(pidfd);
+    defer _ = std.os.linux.close(pidfd);
 
     // Revalidate identity after obtaining the stable handle.
     if (try rec.refresh()) {
@@ -385,9 +385,9 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
         return error.ProcessNotFound;
     }
 
-    const rc = linux.pidfd_send_signal(pidfd, @fromBackingInt(@intCast(signal_number)), null, 0);
+    const rc = std.os.linux.pidfd_send_signal(pidfd, @fromBackingInt(@intCast(signal_number)), null, 0);
 
-    switch (linux.errno(rc)) {
+    switch (std.os.linux.errno(rc)) {
         .SUCCESS => {},
         .NOSYS => return error.PidfdUnavailable,
         .SRCH => return error.ProcessNotFound,
@@ -396,8 +396,8 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
 
     if (wait) {
         // Detached init is not our child. Wait on the same verified pidfd.
-        var event = c.struct_pollfd{ .fd = pidfd, .events = c.POLLIN };
-        const result = c.poll(&event, 1, 5000);
+        var event = std.os.linux.pollfd{ .fd = pidfd, .events = c.POLLIN };
+        const result = sys.result(std.os.linux.poll(@ptrCast(&event), 1, 5000));
 
         if (result < 0)
             return errnoReported("poll pidfd", std.c._errno().*, error.SignalFailed);
@@ -487,10 +487,7 @@ pub fn collect(
 
     defer allocator.free(root_z);
 
-    const root_fd = c.open(
-        root_z.ptr,
-        c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC,
-    );
+    const root_fd = sys.result(std.os.linux.open(root_z.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (root_fd < 0) {
         const err = std.c._errno().*;
@@ -501,50 +498,22 @@ pub fn collect(
         return collectFailed("open state root", err, error.OpenStateFailed);
     }
 
-    // fdopendir() assumes ownership on success.
-    var own_fd = true;
-
-    defer {
-        if (own_fd)
-            _ = c.close(root_fd);
-    }
+    defer _ = std.os.linux.close(root_fd);
 
     // Match StateDir.open()'s private root ownership policy.
-    var root_stat: c.struct_stat = undefined;
+    var root_stat: sys.Stat = undefined;
 
-    if (c.fstat(root_fd, &root_stat) != 0)
+    if (sys.fstat(root_fd, &root_stat) != 0)
         return collectFailed("fstat state root", std.c._errno().*, error.OpenStateFailed);
 
-    if (root_stat.st_uid != c.geteuid() or
-        (root_stat.st_mode & 0o077) != 0)
+    if (root_stat.uid != std.os.linux.geteuid() or
+        (root_stat.mode & 0o077) != 0)
     {
         return error.InsecureStateDirectory;
     }
 
-    const stream = c.fdopendir(root_fd);
-
-    if (stream == null)
-        return collectFailed("fdopendir state root", std.c._errno().*, error.ReadDirectoryFailed);
-
-    own_fd = false;
-    defer _ = c.closedir(stream);
-
-    while (true) {
-        // readdir returns null on EOF or error; errno distinguishes them.
-        std.c._errno().* = 0;
-        const entry_or_null: ?*c.struct_dirent = c.readdir(stream);
-        const entry = entry_or_null orelse {
-            const err = std.c._errno().*;
-
-            if (err != 0)
-                return collectFailed("readdir state root", err, error.ReadDirectoryFailed);
-
-            break;
-        };
-
-        // The readdir buffer is borrowed until the next call. Each row
-        // duplicates the strings it needs before advancing the iterator.
-        const name_z: [*:0]const u8 = @ptrCast(&entry.d_name);
+    var entries: sys.DirIterator = .{ .fd = root_fd };
+    while (entries.next() catch return collectFailed("getdents64 state root", std.c._errno().*, error.ReadDirectoryFailed)) |name_z| {
         const id = std.mem.span(name_z);
 
         // Skip "." / ".." and any name that isn't a valid Thorcon ID.
@@ -552,9 +521,9 @@ pub fn collect(
 
         // Do not rely on d_type (which may be DT_UNKNOWN). Never follow
         // symlinks, and ignore ordinary files under the runtime root.
-        var info: c.struct_stat = undefined;
+        var info: sys.Stat = undefined;
 
-        if (c.fstatat(root_fd, name_z, &info, c.AT_SYMLINK_NOFOLLOW) != 0) {
+        if (sys.fstatat(root_fd, name_z, &info, c.AT_SYMLINK_NOFOLLOW) != 0) {
             const err = std.c._errno().*;
 
             if (err == c.ENOENT)
@@ -563,7 +532,7 @@ pub fn collect(
             return collectFailed("fstatat container directory", err, error.ReadDirectoryFailed);
         }
 
-        const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
+        const kind = info.mode & @as(c.mode_t, @intCast(c.S_IFMT));
 
         if (kind != @as(c.mode_t, @intCast(c.S_IFDIR)))
             continue;
@@ -649,7 +618,7 @@ fn validateLaunch(config: RuntimeConfig, mode: Mode) !Launch {
     try process.validatePreservedFds(config.preserve_fds);
     const launch = try validateConfig(config, mode);
 
-    if (!launch.ns.new_user and launch.ns.join.get(.User) == null and c.geteuid() != 0)
+    if (!launch.ns.new_user and launch.ns.join.get(.User) == null and std.os.linux.geteuid() != 0)
         return error.UserNamespaceRequired;
 
     return launch;
@@ -676,7 +645,7 @@ fn isVirtualMount(kind: []const u8, destination: []const u8) bool {
 }
 
 fn validateConfig(config: RuntimeConfig, mode: Mode) !Launch {
-    const uid = c.geteuid();
+    const uid = std.os.linux.geteuid();
 
     return validateConfigFor(config, mode, if (uid != 0) .unprivileged else if (try idmap.rootlessUid() != null) .mapped_root else .host_root);
 }
@@ -814,12 +783,12 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
     if (oci.linux) |linux| {
         if (ns.new_user) {
             if (linux.uidMappings) |entries| {
-                try idmap.validateRanges(entries, if (needs_mapping) c.geteuid() else null);
+                try idmap.validateRanges(entries, if (needs_mapping) std.os.linux.geteuid() else null);
                 ns.uid_map = entries;
             }
 
             if (linux.gidMappings) |entries| {
-                try idmap.validateRanges(entries, if (needs_mapping) c.getegid() else null);
+                try idmap.validateRanges(entries, if (needs_mapping) std.os.linux.getegid() else null);
                 ns.gid_map = entries;
             }
 
@@ -871,7 +840,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
 
     // Prevent host-only descriptors from accidentally occupying 0/1/2.
     for ([_]c_int{ 0, 1, 2 }) |fd| {
-        if (c.fcntl(fd, c.F_GETFD) < 0)
+        if (sys.result(std.os.linux.fcntl(fd, c.F_GETFD, 0)) < 0)
             return error.LogSetupFailed;
     }
 
@@ -1010,12 +979,12 @@ fn launchLocked(
         const cg = &cg_opt.?;
 
         rec.cgroup_path = cg.path;
-        const fd = c.openat(cg.parent_fd, cg.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        const fd = sys.result(std.os.linux.openat(cg.parent_fd, cg.container_id.ptr, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0));
 
         if (fd < 0)
             return error.CgroupCreationFailed;
 
-        defer _ = c.close(fd);
+        defer _ = std.os.linux.close(fd);
         rec.cgroup_inode = try cgroup.directoryInode(fd);
         try dir.save(&rec);
         cg.configureControls(limits) catch |err|
@@ -1039,7 +1008,7 @@ fn launchLocked(
     // MSG_NOSIGNAL avoids SIGPIPE if the child exits before release.
     var release: [2]c_int = undefined;
 
-    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release) != 0)
+    if (sys.result(std.os.linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &release)) != 0)
         return errnoReported("cgroup release socketpair", std.c._errno().*, error.PipeFailed);
 
     defer closeFd(&release[0]);
@@ -1055,12 +1024,12 @@ fn launchLocked(
     defer closeFd(&null_fd);
 
     if (mode != .foreground) {
-        log_fd = c.openat(dir.fd, log_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o600));
+        log_fd = sys.result(std.os.linux.openat(dir.fd, log_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600)));
 
         if (log_fd < 0)
             return errnoReported("open container log", std.c._errno().*, error.LogSetupFailed);
 
-        null_fd = c.open("/dev/null", c.O_RDONLY | c.O_CLOEXEC);
+        null_fd = sys.result(std.os.linux.open("/dev/null", .{ .CLOEXEC = true }, 0));
 
         if (null_fd < 0)
             return errnoReported("open /dev/null", std.c._errno().*, error.LogSetupFailed);
@@ -1084,7 +1053,7 @@ fn launchLocked(
         // Only the monitor retains the receiving end of this socketpair.
         var pair: [2]c_int = undefined;
 
-        if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair) != 0)
+        if (sys.result(std.os.linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &pair)) != 0)
             return error.SocketFailed;
 
         mon.?.handoff = pair[0];
@@ -1144,23 +1113,23 @@ fn launchLocked(
             dir.closeInChild();
             ready.childCloseParent();
 
-            if (cg_opt) |cg| _ = c.close(cg.parent_fd);
+            if (cg_opt) |cg| _ = std.os.linux.close(cg.parent_fd);
 
             // Preserve detached setup diagnostics in container.log.
             // init.prepare() will replace these descriptors with the PTY
             // slave if a console was requested.
             if (mode != .foreground) {
-                if (c.getsid(0) != c.getpid() and c.setsid() < 0)
+                if (sys.result(std.os.linux.getsid(0)) != std.os.linux.getpid() and sys.result(std.os.linux.setsid()) < 0)
                     childError(&ready, "setsid", 102);
 
                 // Keep explicit file redirection for create callers that
                 // collect workload output after the start command returns.
-                var stdout_stat: c.struct_stat = undefined;
-                const redirected = mode == .create and c.fstat(1, &stdout_stat) == 0 and
-                    stdout_stat.st_mode & c.S_IFMT == c.S_IFREG;
+                var stdout_stat: sys.Stat = undefined;
+                const redirected = mode == .create and sys.fstat(1, &stdout_stat) == 0 and
+                    stdout_stat.mode & c.S_IFMT == c.S_IFREG;
 
-                if (c.dup2(null_fd, 0) < 0 or (!redirected and c.dup2(log_fd, 1) < 0) or
-                    c.dup2(log_fd, 2) < 0)
+                if (sys.result(std.os.linux.dup2(null_fd, 0)) < 0 or (!redirected and sys.result(std.os.linux.dup2(log_fd, 1)) < 0) or
+                    sys.result(std.os.linux.dup2(log_fd, 2)) < 0)
                     childError(&ready, "redirect stdio", 103);
                 closeFd(&null_fd);
                 closeFd(&log_fd);
@@ -1175,7 +1144,7 @@ fn launchLocked(
                 if (!ns_config.new_mount)
                     container.invoke() catch childError(&ready, "createContainer", 106);
             } else if (runtime_hooks.enabled()) {
-                _ = ready.waitForHooks() catch c._exit(125);
+                _ = ready.waitForHooks() catch std.os.linux.exit_group(125);
             }
 
             if (expected_root) |root| {
@@ -1183,7 +1152,7 @@ fn launchLocked(
 
                 if (!sameNamespace(root, actual)) {
                     // A joined namespace may still expose the bundle under its original path.
-                    if (c.chroot(config.spec.rootfs_path) != 0 or c.chdir("/") != 0)
+                    if (sys.result(std.os.linux.chroot(config.spec.rootfs_path)) != 0 or sys.result(std.os.linux.chdir("/")) != 0)
                         childError(&ready, "select joined root", 105);
 
                     const selected = namespaceIdentity("/") catch childError(&ready, "verify joined root", 105);
@@ -1249,20 +1218,20 @@ fn launchLocked(
 
             input.pid = ready.readyAndWaitCommit(config.create_timeout_ms) catch |err| {
                 std.log.err("create commit failed: {s}", .{@errorName(err)});
-                c._exit(125);
+                std.os.linux.exit_group(125);
             };
             ready.deinit();
 
             var ticket = gate.waitForStart(null) catch |err| {
                 std.log.err("start gate failed: {s}", .{@errorName(err)});
-                c._exit(125);
+                std.os.linux.exit_group(125);
             };
 
             std.log.debug("Start command received", .{});
 
             const payload = init_config.process orelse {
-                ticket.reportMissingProcess() catch c._exit(125);
-                c._exit(125);
+                ticket.reportMissingProcess() catch std.os.linux.exit_group(125);
+                std.os.linux.exit_group(125);
             };
             const start_hooks: []const ocispec.runtime.Hook = if (spec.hooks) |h|
                 h.start_container orelse &.{}
@@ -1271,12 +1240,12 @@ fn launchLocked(
 
             if (start_hooks.len != 0) {
                 input.status = .created;
-                ticket.beginHooks() catch c._exit(125);
+                ticket.beginHooks() catch std.os.linux.exit_group(125);
                 hook_runner.startContainer(start_hooks, input) catch {
                     ticket.finishHooks(false) catch {};
-                    c._exit(125);
+                    std.os.linux.exit_group(125);
                 };
-                ticket.finishHooks(true) catch c._exit(125);
+                ticket.finishHooks(true) catch std.os.linux.exit_group(125);
             }
             process.execAfterStart(payload, &ticket);
         },
@@ -1384,7 +1353,7 @@ fn launchLocked(
                 try writePidFile(allocator, path, pid);
 
             errdefer if (pid_path) |path| {
-                _ = c.unlink(path.ptr);
+                _ = sys.result(std.os.linux.unlink(path.ptr));
             };
 
             if (mode != .create)
@@ -1400,18 +1369,18 @@ fn launchLocked(
 pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/oom_score_adj", .{pid}, 0);
-    const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+    const fd = sys.result(std.os.linux.open(path.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0));
 
     if (fd < 0)
         return errnoReported("open oom_score_adj", std.c._errno().*, error.OomScoreAdjFailed);
 
-    defer _ = c.close(fd);
+    defer _ = std.os.linux.close(fd);
 
     var buf: [16]u8 = undefined;
     const value = try std.fmt.bufPrint(&buf, "{d}", .{score});
 
     while (true) {
-        const n = c.write(fd, value.ptr, value.len);
+        const n = sys.count(std.os.linux.write(fd, value.ptr, value.len));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -1431,24 +1400,24 @@ pub fn setOomScoreAdj(pid: c_int, score: i32) !void {
 // Podman reuses the PID file on restart. Only replace a private, caller-owned
 // regular file containing a decimal PID that no longer exists.
 fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
-    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY);
+    const fd = sys.result(std.os.linux.open(path, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0));
 
     if (fd < 0)
         return error.PidFileAlreadyExists;
 
-    defer _ = c.close(fd);
+    defer _ = std.os.linux.close(fd);
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFREG or
-        info.st_uid != c.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077 != 0 or
-        info.st_size < 1 or info.st_size > 10 or c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0)
+    if (sys.fstat(fd, &info) != 0 or info.mode & c.S_IFMT != c.S_IFREG or
+        info.uid != std.os.linux.geteuid() or info.nlink != 1 or info.mode & 0o077 != 0 or
+        info.size < 1 or info.size > 10 or sys.result(std.os.linux.flock(fd, c.LOCK_EX | c.LOCK_NB)) != 0)
         return error.PidFileAlreadyExists;
 
     var buf: [11]u8 = undefined;
-    const n = c.read(fd, &buf, buf.len);
+    const n = sys.count(std.os.linux.read(fd, @ptrCast(&buf), buf.len));
 
-    if (n != info.st_size)
+    if (n != info.size)
         return error.PidFileAlreadyExists;
 
     const digits = buf[0..@intCast(n)];
@@ -1456,16 +1425,16 @@ fn replaceStalePidFile(tmp: [*:0]const u8, path: [*:0]const u8) !void {
     for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.PidFileAlreadyExists;
     const old_pid = std.fmt.parseInt(c.pid_t, digits, 10) catch return error.PidFileAlreadyExists;
 
-    if (old_pid <= 0 or c.kill(old_pid, 0) == 0 or std.c._errno().* != c.ESRCH)
+    if (old_pid <= 0 or sys.result(std.os.linux.kill(old_pid, @fromBackingInt(0))) == 0 or std.c._errno().* != c.ESRCH)
         return error.PidFileAlreadyExists;
 
     // Another publisher may have replaced the file before we acquired the lock.
-    var current: c.struct_stat = undefined;
+    var current: sys.Stat = undefined;
 
-    if (c.lstat(path, &current) != 0 or current.st_dev != info.st_dev or current.st_ino != info.st_ino)
+    if (sys.lstat(path, &current) != 0 or sys.device(current) != sys.device(info) or current.ino != info.ino)
         return error.PidFileAlreadyExists;
 
-    if (c.rename(tmp, path) != 0)
+    if (sys.result(std.os.linux.rename(tmp, path)) != 0)
         return errnoReported("replace PID file", std.c._errno().*, error.PidFileFailed);
 }
 
@@ -1475,17 +1444,17 @@ pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int
 
     defer allocator.free(tmp);
 
-    const fd = c.mkostemp(tmp.ptr, c.O_CLOEXEC);
+    const fd = sys.createTemp(tmp, .file);
 
     if (fd < 0)
         return errnoReported("create PID file", std.c._errno().*, error.PidFileFailed);
 
-    defer _ = c.unlink(tmp.ptr);
-    defer _ = c.close(fd);
+    defer _ = sys.result(std.os.linux.unlink(tmp.ptr));
+    defer _ = std.os.linux.close(fd);
 
     var buf: [16]u8 = undefined;
     const digits = try std.fmt.bufPrint(&buf, "{d}", .{pid});
-    const written = c.write(fd, digits.ptr, digits.len);
+    const written = sys.count(std.os.linux.write(fd, digits.ptr, digits.len));
 
     if (written < 0)
         return errnoReported("write PID file", std.c._errno().*, error.PidFileFailed);
@@ -1493,7 +1462,7 @@ pub fn writePidFile(allocator: std.mem.Allocator, path: [:0]const u8, pid: c_int
     if (written != digits.len)
         return error.PidFileFailed;
 
-    if (c.link(tmp.ptr, path.ptr) != 0) {
+    if (sys.result(std.os.linux.link(tmp.ptr, path.ptr)) != 0) {
         const err = std.c._errno().*;
 
         if (err == c.EEXIST) return replaceStalePidFile(tmp.ptr, path.ptr);
@@ -1517,7 +1486,7 @@ fn startLocked(
 
     // Persist an intent marker BEFORE attempting start. If acknowledgement
     // is lost or state saving fails after exec, do not allow a blind retry.
-    const intent = c.openat(dir.fd, pending_name, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+    const intent = sys.result(std.os.linux.openat(dir.fd, pending_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600)));
 
     if (intent < 0) {
         const err = std.c._errno().*;
@@ -1527,7 +1496,7 @@ fn startLocked(
 
         return errnoReported("create start intent", err, error.CleanupFailed);
     }
-    _ = c.close(intent);
+    _ = std.os.linux.close(intent);
 
     const outcome = sync.start(path, timeout_ms) catch |err| {
         if (err != error.StartOutcomeUnknown) {
@@ -1652,7 +1621,7 @@ fn deleteLocked(
     try unlinkKnown(dir.fd, "state.json");
 
     // Only remove the now-empty owned state directory. No recursive delete.
-    if (c.rmdir(dir.path.ptr) != 0) {
+    if (sys.result(std.os.linux.rmdir(dir.path.ptr)) != 0) {
         const err = std.c._errno().*;
         // Preserve a usable state record if an unexpected file remains.
         dir.save(rec) catch |save_err| {
@@ -1675,7 +1644,7 @@ fn removeCgroup(
 
     defer allocator.free(path_z);
 
-    const fd = c.open(path_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = sys.result(std.os.linux.open(path_z.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (fd < 0) {
         const err = std.c._errno().*;
@@ -1684,10 +1653,10 @@ fn removeCgroup(
 
         return errnoReported("open container cgroup", err, error.CleanupFailed);
     }
-    defer _ = c.close(fd);
+    defer _ = std.os.linux.close(fd);
     try cgroup.verifyIdentity(fd, path, id, inode);
 
-    if (c.rmdir(path_z.ptr) != 0) {
+    if (sys.result(std.os.linux.rmdir(path_z.ptr)) != 0) {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
@@ -1700,7 +1669,7 @@ fn removeCgroup(
 }
 
 fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
-    if (c.unlinkat(fd, name, 0) != 0) {
+    if (sys.result(std.os.linux.unlinkat(fd, name, 0)) != 0) {
         const err = std.c._errno().*;
 
         if (err != c.ENOENT)
@@ -1712,7 +1681,7 @@ fn unlinkKnown(fd: c_int, name: [*:0]const u8) !void {
 // waitpid says it is no longer our child.
 fn cancelChild(pid: c_int) bool {
     while (true) {
-        const rc = c.waitpid(pid, null, c.WNOHANG);
+        const rc = sys.result(sys.waitpid(pid, null, c.WNOHANG));
 
         if (rc == pid) return true;
 
@@ -1727,14 +1696,14 @@ fn cancelChild(pid: c_int) bool {
         return false;
     }
 
-    if (c.kill(pid, c.SIGKILL) != 0 and std.c._errno().* != c.ESRCH) {
+    if (sys.result(std.os.linux.kill(pid, .KILL)) != 0 and std.c._errno().* != c.ESRCH) {
         std.log.err("cancel child failed: errno={d}", .{std.c._errno().*});
 
         return false;
     }
 
     while (true) {
-        if (c.waitpid(pid, null, 0) == pid) return true;
+        if (sys.result(sys.waitpid(pid, null, 0)) == pid) return true;
         const err = std.c._errno().*;
 
         if (err == c.EINTR) continue;
@@ -1747,7 +1716,7 @@ fn releaseChild(fd: c_int) !void {
     const token: u8 = 1;
 
     while (true) {
-        const n = c.send(fd, &token, 1, c.MSG_NOSIGNAL);
+        const n = sys.count(std.os.linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0));
 
         if (n == 1) return;
 
@@ -1760,16 +1729,16 @@ fn releaseChild(fd: c_int) !void {
 fn childError(ready: *const sync.ReadyPair, stage: []const u8, code: i32) noreturn {
     std.log.err("child initialization failed: {s}", .{stage});
     ready.reportFailure(code) catch {};
-    c._exit(125);
+    std.os.linux.exit_group(125);
 }
 
 fn closeFd(fd: *c_int) void {
-    if (fd.* >= 0) _ = c.close(fd.*);
+    if (fd.* >= 0) _ = std.os.linux.close(fd.*);
     fd.* = -1;
 }
 
 fn lockDir(fd: c_int) !void {
-    while (c.flock(fd, c.LOCK_EX) != 0) {
+    while (sys.result(std.os.linux.flock(fd, c.LOCK_EX)) != 0) {
         const err = std.c._errno().*;
 
         if (err != c.EINTR)
@@ -1778,19 +1747,19 @@ fn lockDir(fd: c_int) !void {
 }
 
 fn unlockDir(fd: c_int) !void {
-    if (c.flock(fd, c.LOCK_UN) != 0)
+    if (sys.result(std.os.linux.flock(fd, c.LOCK_UN)) != 0)
         return errnoReported("unlock state directory", std.c._errno().*, error.CleanupFailed);
 }
 
 const NsIdentity = struct { device: u64, inode: u64 };
 
 fn namespaceIdentity(path: [*:0]const u8) !NsIdentity {
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
     // stat follows the procfs namespace magic link.
-    if (c.stat(path, &info) != 0)
+    if (sys.stat(path, &info) != 0)
         return errnoReported("stat namespace", std.c._errno().*, error.NamespaceCreationFailed);
 
-    return .{ .device = @intCast(info.st_dev), .inode = @intCast(info.st_ino) };
+    return .{ .device = @intCast(sys.device(info)), .inode = @intCast(info.ino) };
 }
 
 fn sameNamespace(a: NsIdentity, b: NsIdentity) bool {
@@ -1838,10 +1807,10 @@ fn errnoReported(operation: []const u8, err: c_int, result: RuntimeError) Runtim
 test "isolation check rejects a process in the runtime mount namespace" {
     const host = try namespaceIdentity("/proc/self/ns/mnt");
 
-    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{}));
+    try std.testing.expectError(error.MountNamespaceNotIsolated, verifyIsolation(std.os.linux.getpid(), host, .{}));
     try std.testing.expectError(error.NamespaceCreationFailed, verifyIsolation(0, host, .{}));
-    try std.testing.expectError(error.PidNamespaceNotIsolated, verifyIsolation(c.getpid(), host, .{ .new_mount = false }));
-    try verifyIsolation(c.getpid(), host, .{ .new_mount = false, .new_pid = false });
+    try std.testing.expectError(error.PidNamespaceNotIsolated, verifyIsolation(std.os.linux.getpid(), host, .{ .new_mount = false }));
+    try verifyIsolation(std.os.linux.getpid(), host, .{ .new_mount = false, .new_pid = false });
 }
 
 test "runtime validation requires isolation, timeouts and a detached console" {
@@ -2086,8 +2055,8 @@ test "rootless spec maps only the caller and rejects unsupported requests" {
     try std.testing.expect(ns.new_user and ns.new_mount and ns.new_pid);
     const linux = &cfg.spec.parsed.value.linux.?;
 
-    try std.testing.expectEqual(c.geteuid(), linux.uidMappings.?[0].hostID);
-    try std.testing.expectEqual(c.getegid(), linux.gidMappings.?[0].hostID);
+    try std.testing.expectEqual(std.os.linux.geteuid(), linux.uidMappings.?[0].hostID);
+    try std.testing.expectEqual(std.os.linux.getegid(), linux.gidMappings.?[0].hostID);
     linux.uidMappings.?[0].size = 2;
     try std.testing.expectError(error.UnsupportedIdMapping, validateConfigFor(cfg, .foreground, .unprivileged));
     linux.uidMappings.?[0].size = 1;
@@ -2219,14 +2188,14 @@ test "only forced deletion terminates a created init and removes its state" {
 
     defer a.free(root);
 
-    const pid = c.fork();
+    const pid = sys.result(std.os.linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
 
     if (pid == 0) {
-        _ = c.pause();
-        c._exit(1);
+        _ = std.os.linux.pause();
+        std.os.linux.exit_group(1);
     }
     defer _ = cancelChild(pid);
 
@@ -2246,7 +2215,7 @@ test "only forced deletion terminates a created init and removes its state" {
     try std.testing.expectError(error.ContainerNotFound, queryState(a, root, "demo"));
     var status: c_int = 0;
 
-    try std.testing.expectEqual(pid, c.waitpid(pid, &status, c.WNOHANG));
+    try std.testing.expectEqual(pid, sys.result(sys.waitpid(pid, &status, c.WNOHANG)));
     try std.testing.expectEqual(c.SIGKILL, status & 0x7f);
 }
 
@@ -2262,20 +2231,20 @@ test "PID file replaces a reaped PID but protects a live PID and symlinks" {
 
     defer a.free(file);
 
-    const child = c.fork();
+    const child = sys.result(std.os.linux.fork());
 
     if (child < 0)
         return error.ForkFailed;
 
-    if (child == 0) c._exit(0);
+    if (child == 0) std.os.linux.exit_group(0);
 
-    while (c.waitpid(child, null, 0) < 0) {
+    while (sys.result(sys.waitpid(child, null, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.WaitFailed;
     }
 
     try writePidFile(a, file, child);
-    try writePidFile(a, file, c.getpid());
+    try writePidFile(a, file, std.os.linux.getpid());
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
     const contents = try tmp.dir.readFileAlloc(std.testing.io, "init.pid", a, .limited(16));
 
@@ -2283,9 +2252,9 @@ test "PID file replaces a reaped PID but protects a live PID and symlinks" {
 
     var buf: [16]u8 = undefined;
 
-    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{c.getpid()}), contents);
-    try std.testing.expectEqual(0, c.unlink(file.ptr));
-    try std.testing.expectEqual(0, c.symlink("missing", file.ptr));
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{std.os.linux.getpid()}), contents);
+    try std.testing.expectEqual(0, sys.result(std.os.linux.unlink(file.ptr)));
+    try std.testing.expectEqual(0, sys.result(std.os.linux.symlink("missing", file.ptr)));
     try std.testing.expectError(error.PidFileAlreadyExists, writePidFile(a, file, 67890));
 }
 

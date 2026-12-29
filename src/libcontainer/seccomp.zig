@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 const sc = linux.SECCOMP;
 const c = @import("linux_c");
@@ -198,32 +199,32 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
 
     defer saved.deinit();
     try std.testing.expectEqualSlices(u64, program.instructions, saved.value.instructions);
-    const pid = c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
 
     if (pid == 0) {
-        if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
-            c._exit(1);
+        if (sys.result(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0)
+            linux.exit_group(1);
 
-        saved.value.install() catch c._exit(2);
+        saved.value.install() catch linux.exit_group(2);
 
         if (@as(isize, @bitCast(linux.syscall0(.getppid))) != -42)
-            c._exit(3);
+            linux.exit_group(3);
 
         if (@as(isize, @bitCast(linux.syscall1(.getpgid, 263))) != -43)
-            c._exit(4);
+            linux.exit_group(4);
 
         if (@as(isize, @bitCast(linux.syscall1(.getpgid, 0))) < 0)
-            c._exit(5);
+            linux.exit_group(5);
 
-        c._exit(0);
+        linux.exit_group(0);
     }
 
     var status: c_int = undefined;
 
-    while (c.waitpid(pid, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.WaitFailed;
     }
@@ -248,17 +249,17 @@ test "unsupported and invalid filters fail closed" {
 
 // Older distribution headers expose only the descriptor-based export API.
 fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32) !Program {
-    const fd = c.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC);
+    const fd = sys.result(linux.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC));
 
     if (fd < 0)
         return error.SeccompExportFailed;
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     if (c.seccomp_export_bpf(ctx, fd) != 0)
         return error.SeccompExportFailed;
 
-    const size = c.lseek(fd, 0, c.SEEK_END);
+    const size = sys.count(linux.lseek(fd, 0, c.SEEK_END));
 
     if (size <= 0 or @rem(size, 8) != 0 or size > 4096 * 8)
         return error.InvalidSeccompProgram;
@@ -271,7 +272,7 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
     var offset: usize = 0;
 
     while (offset < data.len) {
-        const n = c.pread(fd, data[offset..].ptr, data.len - offset, @intCast(offset));
+        const n = sys.count(linux.pread(fd, data[offset..].ptr, data.len - offset, @intCast(offset)));
 
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
 

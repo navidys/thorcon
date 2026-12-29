@@ -1,11 +1,11 @@
-// Linux calls without matching typed wrappers in Zig 0.17.1.
-// Return the raw result for linux.errno(), including on failure.
+// Linux syscall helpers shared by the container runtime.
 const linux = @import("std").os.linux;
 const c = @import("linux_c");
 
 // Use the target headers for the kernel's filesystem statistics layout.
 pub const Statfs = c.struct_statfs;
 
+// These wrappers return raw syscall results for linux.errno().
 pub fn fstatfs(fd: linux.fd_t, stats: *Statfs) usize {
     return linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(stats));
 }
@@ -38,4 +38,107 @@ pub fn mountSetattr(dir: c_int, path: [*:0]const u8, flags: c_uint, attr: *const
         @intFromPtr(attr),
         @sizeOf(c.struct_mount_attr),
     );
+}
+
+// Preserve errno for callers that share error handling with libc operations.
+pub fn count(rc: usize) isize {
+    const err = linux.errno(rc);
+    if (err == .SUCCESS) return @bitCast(rc);
+    @import("std").c._errno().* = @backingInt(err);
+    return -1;
+}
+
+pub fn result(rc: usize) c_int {
+    return @intCast(count(rc));
+}
+
+pub fn waitpid(pid: linux.pid_t, status: ?*i32, flags: u32) usize {
+    var ignored: i32 = undefined;
+    return linux.waitpid(pid, status orelse &ignored, flags);
+}
+
+pub fn isatty(fd: linux.fd_t) bool {
+    var term: linux.termios = undefined;
+    return result(linux.tcgetattr(fd, &term)) == 0;
+}
+
+pub const Stat = linux.Statx;
+
+pub fn fstatat(dir: linux.fd_t, path: [*:0]const u8, info: *Stat, flags: u32) c_int {
+    return result(linux.statx(dir, path, flags | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, info));
+}
+
+pub fn fstat(fd: linux.fd_t, info: *Stat) c_int {
+    return fstatat(fd, "", info, linux.AT.EMPTY_PATH);
+}
+
+pub fn stat(path: [*:0]const u8, info: *Stat) c_int {
+    return fstatat(linux.AT.FDCWD, path, info, 0);
+}
+
+pub fn lstat(path: [*:0]const u8, info: *Stat) c_int {
+    return fstatat(linux.AT.FDCWD, path, info, linux.AT.SYMLINK_NOFOLLOW);
+}
+
+// Linux dev_t encoding, including the high bits used by userspace.
+pub fn makeDev(major: u64, minor: u64) u64 {
+    return (minor & 0xff) | ((major & 0xfff) << 8) |
+        ((minor & 0xffffff00) << 12) | ((major & 0xfffff000) << 32);
+}
+
+pub fn device(info: Stat) u64 {
+    return makeDev(info.dev_major, info.dev_minor);
+}
+
+/// Borrows the directory descriptor. Names are valid until the next call.
+pub const DirIterator = struct {
+    fd: linux.fd_t,
+    buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined,
+    pos: usize = 0,
+    end: usize = 0,
+
+    pub fn next(self: *DirIterator) error{ReadDirectoryFailed}!?[*:0]const u8 {
+        while (self.pos == self.end) {
+            const rc = linux.getdents64(self.fd, &self.buf, self.buf.len);
+            switch (linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => if (rc == 0) return null,
+                else => {
+                    _ = result(rc);
+                    return error.ReadDirectoryFailed;
+                },
+            }
+            self.pos = 0;
+            self.end = rc;
+        }
+        const entry: *const linux.dirent64 = @ptrCast(@alignCast(&self.buf[self.pos]));
+        self.pos += entry.reclen;
+        return @ptrCast(&entry.name);
+    }
+};
+
+/// Replace the final six Xs and create the entry exclusively. Returns the
+/// file descriptor for a file, zero for a directory, or -1 with errno set.
+pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) c_int {
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    const suffix = template[template.len - 6 ..];
+    for (0..100) |_| {
+        var filled: usize = 0;
+        while (filled < suffix.len) {
+            const rc = linux.getrandom(suffix[filled..].ptr, suffix.len - filled, 0);
+            switch (linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => filled += rc,
+                else => return result(rc),
+            }
+        }
+        for (suffix) |*byte| byte.* = alphabet[byte.* & 63];
+        const rc = switch (kind) {
+            .file => linux.open(template.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600),
+            .directory => linux.mkdir(template.ptr, 0o700),
+        };
+        if (linux.errno(rc) != .EXIST) return result(rc);
+    }
+    @import("std").c._errno().* = c.EEXIST;
+    return -1;
 }

@@ -24,7 +24,7 @@ jobs:
         with:
           check_filenames: true
           skip: ./tests/oci-runtime-tests,./.git,./zig-out,./zig-pkg,tutorial
-          ignore_words_list: ACCES
+          ignore_words_list: ACCES,WRONLY
 
   build:
     runs-on: ubuntu-latest

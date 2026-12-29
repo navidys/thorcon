@@ -2,6 +2,8 @@
 // workload. The manager removes the scope when its last process exits.
 const membership = @import("cgroup.zig").membership;
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 const c = @import("linux_c");
 
 pub const Bus = enum { system, user };
@@ -63,22 +65,22 @@ fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: c.pid_t)
         number.ptr,
         "0",
     };
-    const child = c.fork();
+    const child = sys.result(linux.fork());
 
     if (child < 0)
         return error.ScopeHelperForkFailed;
 
     if (child == 0) {
         if (@import("process.zig").protectDescriptors(0) != 0)
-            c._exit(125);
+            linux.exit_group(125);
 
-        _ = c.execv(argv[0].?, @ptrCast(&argv));
-        c._exit(127);
+        _ = sys.result(linux.execve(argv[0].?, @ptrCast(&argv), @ptrCast(std.c.environ)));
+        linux.exit_group(127);
     }
 
     var status: c_int = undefined;
 
-    while (c.waitpid(child, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(child, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.ScopeHelperWaitFailed;
     }
@@ -132,12 +134,12 @@ pub fn delegate(bus: Bus, pid: c.pid_t, requested: ?Scope, buffer: []u8) ![:0]co
             const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
             var info: c.struct_statfs = undefined;
 
-            if (c.statfs(dir.ptr, &info) != 0 or info.f_type != 0x63677270)
+            if (sys.result(linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&info))) != 0 or info.f_type != 0x63677270)
                 return error.CgroupV2Required;
 
-            if (c.access(dir.ptr, c.W_OK) == 0) return dir;
+            if (sys.result(linux.access(dir.ptr, c.W_OK)) == 0) return dir;
         }
-        _ = c.usleep(10_000);
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10_000_000 }, null);
     }
 
     return error.ScopeDelegationTimeout;

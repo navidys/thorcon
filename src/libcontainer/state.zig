@@ -1,6 +1,8 @@
 // Thorcon: persistent host-side OCI container state.
 // Linux, Zig 0.17.1, link libc (-lc).
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 
 const c = @import("linux_c");
 
@@ -207,13 +209,13 @@ pub const StateDir = struct {
         try validateId(id);
         const root_fd = try openRoot(allocator, root, true);
 
-        defer _ = c.close(root_fd);
+        defer _ = linux.close(root_fd);
 
         const id_z = try allocator.dupeSentinel(u8, id, 0);
 
         defer allocator.free(id_z);
 
-        if (c.mkdirat(root_fd, id_z.ptr, 0o700) != 0) {
+        if (sys.result(linux.mkdirat(root_fd, id_z.ptr, 0o700)) != 0) {
             const err = std.c._errno().*;
 
             if (err == c.EEXIST)
@@ -221,7 +223,7 @@ pub const StateDir = struct {
 
             return fail("mkdirat state", err, error.CreateStateFailed);
         }
-        errdefer _ = c.unlinkat(root_fd, id_z.ptr, c.AT_REMOVEDIR);
+        errdefer _ = sys.result(linux.unlinkat(root_fd, id_z.ptr, c.AT_REMOVEDIR));
 
         return openAt(allocator, root_fd, root, id);
     }
@@ -234,7 +236,7 @@ pub const StateDir = struct {
         try validateId(id);
         const root_fd = try openRoot(allocator, root, false);
 
-        defer _ = c.close(root_fd);
+        defer _ = linux.close(root_fd);
 
         return openAt(allocator, root_fd, root, id);
     }
@@ -257,7 +259,7 @@ pub const StateDir = struct {
 
         errdefer allocator.free(path_z);
 
-        const fd = c.openat(root_fd, id_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        const fd = sys.result(linux.openat(root_fd, id_z.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
         if (fd < 0) {
             const err = std.c._errno().*;
@@ -267,7 +269,7 @@ pub const StateDir = struct {
 
             return fail("open state directory", err, error.OpenStateFailed);
         }
-        errdefer _ = c.close(fd);
+        errdefer _ = linux.close(fd);
         try checkPrivateDir(fd);
         try lockDir(fd);
 
@@ -277,12 +279,12 @@ pub const StateDir = struct {
     // In the cloned child, close ONLY this inherited copy. Do not call
     // flock(LOCK_UN): it would also release the parent's shared OFD lock.
     pub fn closeInChild(self: *StateDir) void {
-        _ = c.close(self.fd);
+        _ = linux.close(self.fd);
         self.fd = -1;
     }
 
     pub fn deinit(self: *StateDir) void {
-        if (self.fd >= 0) _ = c.close(self.fd);
+        if (self.fd >= 0) _ = linux.close(self.fd);
         self.allocator.free(self.id);
         self.allocator.free(self.path);
         self.* = undefined;
@@ -317,30 +319,30 @@ pub const StateDir = struct {
             return error.StateTooLarge;
 
         // Remove a temporary file left by an interrupted writer.
-        if (c.unlinkat(self.fd, "state.json.tmp", 0) != 0) {
+        if (sys.result(linux.unlinkat(self.fd, "state.json.tmp", 0)) != 0) {
             const err = std.c._errno().*;
 
             if (err != c.ENOENT)
                 return fail("unlink state temp", err, error.WriteStateFailed);
         }
 
-        const fd = c.openat(self.fd, "state.json.tmp", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+        const fd = sys.result(linux.openat(self.fd, "state.json.tmp", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600)));
 
         if (fd < 0)
             return fail("open state temp", std.c._errno().*, error.WriteStateFailed);
 
-        defer _ = c.close(fd);
+        defer _ = linux.close(fd);
 
         var renamed = false;
 
         defer {
-            if (!renamed) _ = c.unlinkat(self.fd, "state.json.tmp", 0);
+            if (!renamed) _ = sys.result(linux.unlinkat(self.fd, "state.json.tmp", 0));
         }
 
         try writeAll(fd, bytes);
         try syncFd(fd);
 
-        if (c.renameat(self.fd, "state.json.tmp", self.fd, "state.json") != 0)
+        if (sys.result(linux.renameat(self.fd, "state.json.tmp", self.fd, "state.json")) != 0)
             return fail("rename state", std.c._errno().*, error.WriteStateFailed);
 
         renamed = true;
@@ -351,7 +353,7 @@ pub const StateDir = struct {
     // Caller must call parsed.deinit(). The input buffer is freed before
     // returning, so allocate all parsed strings independently.
     pub fn load(self: *const StateDir) !std.json.Parsed(Record) {
-        const fd = c.openat(self.fd, "state.json", c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+        const fd = sys.result(linux.openat(self.fd, "state.json", .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0));
 
         if (fd < 0) {
             const err = std.c._errno().*;
@@ -361,17 +363,17 @@ pub const StateDir = struct {
 
             return fail("open state.json", err, error.ReadStateFailed);
         }
-        defer _ = c.close(fd);
+        defer _ = linux.close(fd);
 
-        var info: c.struct_stat = undefined;
+        var info: sys.Stat = undefined;
 
-        if (c.fstat(fd, &info) != 0)
+        if (sys.fstat(fd, &info) != 0)
             return fail("fstat state.json", std.c._errno().*, error.ReadStateFailed);
 
-        const kind = info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT));
+        const kind = info.mode & @as(c.mode_t, @intCast(c.S_IFMT));
 
         if (kind != @as(c.mode_t, @intCast(c.S_IFREG)) or
-            info.st_uid != c.geteuid() or (info.st_mode & 0o077) != 0)
+            info.uid != linux.geteuid() or (info.mode & 0o077) != 0)
             return error.InvalidStateFile;
 
         const buffer = try self.allocator.alloc(u8, max_state_bytes + 1);
@@ -424,14 +426,14 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
 
     defer allocator.free(root_z);
 
-    if (create and c.mkdir(root_z.ptr, 0o700) != 0) {
+    if (create and sys.result(linux.mkdir(root_z.ptr, 0o700)) != 0) {
         const err = std.c._errno().*;
 
         if (err != c.EEXIST)
             return fail("mkdir state root", err, error.CreateStateFailed);
     }
 
-    const fd = c.open(root_z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = sys.result(linux.open(root_z.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (fd < 0) {
         const err = std.c._errno().*;
@@ -441,24 +443,24 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
 
         return fail("open state root", err, error.OpenStateFailed);
     }
-    errdefer _ = c.close(fd);
+    errdefer _ = linux.close(fd);
     try checkPrivateDir(fd);
 
     return fd;
 }
 
 fn checkPrivateDir(fd: c_int) !void {
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.fstat(fd, &info) != 0)
+    if (sys.fstat(fd, &info) != 0)
         return fail("fstat state directory", std.c._errno().*, error.OpenStateFailed);
 
-    if (info.st_uid != c.geteuid() or (info.st_mode & 0o077) != 0)
+    if (info.uid != linux.geteuid() or (info.mode & 0o077) != 0)
         return error.InsecureStateDirectory;
 }
 
 fn lockDir(fd: c_int) !void {
-    while (c.flock(fd, c.LOCK_EX) != 0) {
+    while (sys.result(linux.flock(fd, c.LOCK_EX)) != 0) {
         const err = std.c._errno().*;
 
         if (err != c.EINTR)
@@ -523,7 +525,7 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
 
     var path_buffer: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0);
-    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    const fd = sys.result(linux.open(path.ptr, .{ .CLOEXEC = true }, 0));
 
     if (fd < 0) {
         const err = std.c._errno().*;
@@ -532,13 +534,13 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
 
         return fail("open proc stat", err, error.ReadProcFailed);
     }
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var buffer: [4096]u8 = undefined;
     var offset: usize = 0;
 
     while (offset < buffer.len) {
-        const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
+        const n = sys.count(linux.read(fd, buffer[offset..].ptr, buffer.len - offset));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -566,7 +568,7 @@ fn readInto(fd: c_int, buffer: []u8) ![]u8 {
     var offset: usize = 0;
 
     while (offset < buffer.len) {
-        const n = c.read(fd, buffer[offset..].ptr, buffer.len - offset);
+        const n = sys.count(linux.read(fd, buffer[offset..].ptr, buffer.len - offset));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -587,7 +589,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     var offset: usize = 0;
 
     while (offset < bytes.len) {
-        const n = c.write(fd, bytes[offset..].ptr, bytes.len - offset);
+        const n = sys.count(linux.write(fd, bytes[offset..].ptr, bytes.len - offset));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -605,7 +607,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 }
 
 fn syncFd(fd: c_int) !void {
-    while (c.fsync(fd) != 0) {
+    while (sys.result(linux.fsync(fd)) != 0) {
         const err = std.c._errno().*;
 
         if (err != c.EINTR)
@@ -614,12 +616,12 @@ fn syncFd(fd: c_int) !void {
 }
 
 fn creationTimeNow() !i64 {
-    var now: c.struct_timespec = undefined;
+    var now: linux.timespec = undefined;
 
-    if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0)
+    if (sys.result(linux.clock_gettime(.REALTIME, &now)) != 0)
         return fail("clock_gettime(CLOCK_REALTIME)", std.c._errno().*, error.ClockFailed);
 
-    const timestamp = std.math.cast(i64, now.tv_sec) orelse
+    const timestamp = std.math.cast(i64, now.sec) orelse
         return error.InvalidCreatedAt;
 
     if (!validCreatedAt(timestamp))
@@ -644,24 +646,14 @@ pub fn formatCreatedAt(timestamp: ?i64, buffer: []u8) ![]const u8 {
     if (buffer.len < created_at_buffer_size)
         return error.BufferTooSmall;
 
-    const seconds = std.math.cast(c.time_t, value) orelse
-        return error.InvalidCreatedAt;
-    var calendar: c.struct_tm = undefined;
-
-    if (c.gmtime_r(&seconds, &calendar) == null)
-        return error.InvalidCreatedAt;
-
-    const n = c.strftime(
-        buffer.ptr,
-        buffer.len,
-        "%Y-%m-%dT%H:%M:%SZ",
-        &calendar,
-    );
-
-    if (n != created_at_display_width)
-        return error.InvalidCreatedAt;
-
-    return buffer[0..n];
+    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(value) };
+    const year = epoch.getEpochDay().calculateYearDay();
+    const date = year.calculateMonthDay();
+    const day = epoch.getDaySeconds();
+    return try std.fmt.bufPrintSentinel(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year.year,             date.month.numeric(),     date.day_index + 1,
+        day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(),
+    }, 0);
 }
 
 fn fail(operation: []const u8, err: c_int, result: anyerror) anyerror {
@@ -688,7 +680,7 @@ test "proc stat with spaces and parentheses in comm" {
 }
 
 test "live host process identity" {
-    const identity = (try readProcIdentity(@intCast(c.getpid()))) orelse
+    const identity = (try readProcIdentity(@intCast(linux.getpid()))) orelse
         return error.ProcessNotFound;
     try std.testing.expect(identity.alive());
 }
@@ -697,7 +689,7 @@ test "record transitions and OCI JSON" {
     var record = try Record.init("cnt01", "/tmp/bundle");
 
     try std.testing.expectError(error.InvalidTransition, record.markRunning());
-    try record.markCreated(c.getpid());
+    try record.markCreated(linux.getpid());
     try record.markRunning();
     try std.testing.expectEqual(Status.running, record.status);
     try std.testing.expect(!(try record.refresh()));
@@ -724,7 +716,7 @@ test "record transitions and OCI JSON" {
 test "stale PID identity is stopped" {
     var record = try Record.init("cnt01", "/tmp/bundle");
 
-    try record.markCreated(c.getpid());
+    try record.markCreated(linux.getpid());
     record.pid_start_time = record.pid_start_time.? ^ 1;
     try std.testing.expect(try record.refresh());
     try std.testing.expectEqual(Status.stopped, record.status);

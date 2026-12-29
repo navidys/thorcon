@@ -5,31 +5,10 @@
 // Create the start listener in the host BEFORE clone3/pivot_root.
 // Its inherited descriptor remains usable after the child's rootfs switch.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 
 const c = @import("linux_c");
-
-// Explicit ABI-equivalent declarations avoid differences in translated
-// glibc sockaddr argument unions. These pointers have the same C ABI.
-const libc = struct {
-    extern "c" fn bind(
-        c_int,
-        *const c.struct_sockaddr_un,
-        c.socklen_t,
-    ) c_int;
-
-    extern "c" fn connect(
-        c_int,
-        *const c.struct_sockaddr_un,
-        c.socklen_t,
-    ) c_int;
-
-    extern "c" fn accept4(
-        c_int,
-        ?*c.struct_sockaddr,
-        ?*c.socklen_t,
-        c_int,
-    ) c_int;
-};
 
 pub const socket_name = "start.sock";
 pub const default_create_timeout_ms: u32 = 30_000;
@@ -116,17 +95,17 @@ const Deadline = struct {
 };
 
 fn nowMs() SyncError!u64 {
-    var ts: c.struct_timespec = undefined;
+    var ts: linux.timespec = undefined;
 
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0)
+    if (sys.result(linux.clock_gettime(.MONOTONIC, &ts)) != 0)
         return fail("clock_gettime", std.c._errno().*, error.ClockFailed);
 
-    return @as(u64, @intCast(ts.tv_sec)) * 1000 +
-        @as(u64, @intCast(ts.tv_nsec)) / 1_000_000;
+    return @as(u64, @intCast(ts.sec)) * 1000 +
+        @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
 fn closeFd(fd: *c_int) void {
-    if (fd.* >= 0) _ = c.close(fd.*);
+    if (fd.* >= 0) _ = linux.close(fd.*);
     fd.* = -1;
 }
 
@@ -139,13 +118,13 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
         return error.InvalidDescriptor;
 
     while (true) {
-        var pfd: c.struct_pollfd = .{ .fd = fd, .events = events, .revents = 0 };
+        var pfd: linux.pollfd = .{ .fd = fd, .events = events, .revents = 0 };
         const timeout = try deadline.remaining();
 
         if (timeout == 0)
             return error.Timeout;
 
-        const rc = c.poll(&pfd, 1, timeout);
+        const rc = sys.result(linux.poll(@ptrCast(&pfd), 1, timeout));
 
         if (rc < 0) {
             const err = std.c._errno().*;
@@ -174,7 +153,7 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
 
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
-        const n = c.send(fd, &bytes, bytes.len, c.MSG_NOSIGNAL);
+        const n = sys.count(linux.sendto(fd, @ptrCast(&bytes), bytes.len, c.MSG_NOSIGNAL, null, 0));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -201,7 +180,7 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLIN), deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
-        const n = c.recv(fd, &bytes, bytes.len, c.MSG_TRUNC);
+        const n = sys.count(linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, c.MSG_TRUNC, null, null));
 
         if (n < 0) {
             const err = std.c._errno().*;
@@ -262,7 +241,7 @@ pub const ReadyPair = struct {
     pub fn init() SyncError!ReadyPair {
         var fds: [2]c_int = undefined;
 
-        if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds) != 0)
+        if (sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds)) != 0)
             return fail("socketpair readiness", std.c._errno().*, error.SocketFailed);
 
         return .{ .parent_fd = fds[0], .child_fd = fds[1] };
@@ -417,9 +396,9 @@ pub const StartGate = struct {
         const addr = try makeAddress(path);
         const fd = try makeSocket();
 
-        errdefer _ = c.close(fd);
+        errdefer _ = linux.close(fd);
 
-        if (libc.bind(fd, &addr, addressLength()) != 0) {
+        if (sys.result(linux.bind(fd, @ptrCast(&addr), addressLength())) != 0) {
             const err = std.c._errno().*;
 
             if (err == c.EADDRINUSE)
@@ -431,7 +410,7 @@ pub const StartGate = struct {
         // Only remove our own, newly bound socket on a listen failure.
         errdefer removeSocket(path) catch {};
 
-        if (c.listen(fd, 8) != 0)
+        if (sys.result(linux.listen(fd, 8)) != 0)
             return fail("listen start socket", std.c._errno().*, error.ListenFailed);
 
         return .{ .fd = fd };
@@ -455,12 +434,7 @@ pub const StartGate = struct {
 
         while (true) {
             try waitEvent(self.fd, @as(c_short, c.POLLIN), deadline);
-            const peer = libc.accept4(
-                self.fd,
-                null,
-                null,
-                c.SOCK_CLOEXEC | c.SOCK_NONBLOCK,
-            );
+            const peer = sys.result(linux.accept4(self.fd, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK));
 
             if (peer < 0) {
                 const err = std.c._errno().*;
@@ -474,7 +448,7 @@ pub const StartGate = struct {
             var keep_peer = false;
 
             defer {
-                if (!keep_peer) _ = c.close(peer);
+                if (!keep_peer) _ = linux.close(peer);
             }
 
             const peer_deadline = try deadline.limit(peer_timeout_ms);
@@ -511,7 +485,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
     const addr = try makeAddress(path);
     const fd = try makeSocket();
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     try connectSocket(fd, &addr, deadline);
     try sendPacket(fd, .{ .kind = .start }, deadline);
@@ -558,7 +532,7 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
 }
 
 fn makeSocket() SyncError!c_int {
-    const fd = c.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
+    const fd = sys.result(linux.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0));
 
     if (fd < 0)
         return fail("socket", std.c._errno().*, error.SocketFailed);
@@ -588,7 +562,7 @@ fn addressLength() c.socklen_t {
 }
 
 fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadline) SyncError!void {
-    if (libc.connect(fd, addr, addressLength()) == 0) return;
+    if (sys.result(linux.connect(fd, @ptrCast(addr), addressLength())) == 0) return;
     const err = std.c._errno().*;
     switch (err) {
         c.ENOENT, c.ECONNREFUSED => return error.StartUnavailable,
@@ -601,7 +575,7 @@ fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadlin
     var socket_err: c_int = 0;
     var len: c.socklen_t = @intCast(@sizeOf(c_int));
 
-    if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, &socket_err, &len) != 0)
+    if (sys.result(linux.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, @ptrCast(&socket_err), &len)) != 0)
         return fail("getsockopt SO_ERROR", std.c._errno().*, error.ConnectFailed);
 
     switch (socket_err) {
@@ -622,9 +596,9 @@ pub fn removeSocket(path: []const u8) SyncError!void {
     const path_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0) catch
         return error.PathTooLong;
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.lstat(path_z.ptr, &info) != 0) {
+    if (sys.lstat(path_z.ptr, &info) != 0) {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
@@ -632,11 +606,11 @@ pub fn removeSocket(path: []const u8) SyncError!void {
         return fail("lstat start socket", err, error.RemoveFailed);
     }
 
-    if ((info.st_mode & @as(c.mode_t, @intCast(c.S_IFMT))) !=
+    if ((info.mode & @as(c.mode_t, @intCast(c.S_IFMT))) !=
         @as(c.mode_t, @intCast(c.S_IFSOCK)))
         return error.NotSocket;
 
-    if (c.unlink(path_z.ptr) != 0) {
+    if (sys.result(linux.unlink(path_z.ptr)) != 0) {
         const err = std.c._errno().*;
 
         if (err == c.ENOENT) return;
@@ -712,13 +686,12 @@ test "readiness timeout" {
 }
 
 fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
-    // mkdtemp creates a private directory, avoiding global socket collisions.
     var dir = "/tmp/thorcon-sync-XXXXXX".*;
 
-    if (c.mkdtemp(&dir) == null)
+    if (sys.createTemp(&dir, .directory) < 0)
         return error.TestDirectoryFailed;
 
-    defer _ = c.rmdir(&dir);
+    defer _ = sys.result(linux.rmdir(&dir));
 
     var buf: [108]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/start.sock", .{dir[0..dir.len]}, 0);
@@ -727,23 +700,23 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     defer gate.deinit();
     defer removeSocket(path) catch {};
 
-    const pid = c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
 
     if (pid == 0) {
-        var ticket = gate.waitForStart(3000) catch c._exit(1);
+        var ticket = gate.waitForStart(3000) catch linux.exit_group(1);
 
         if (expected == .missing_process) {
-            ticket.reportMissingProcess() catch c._exit(2);
-            c._exit(0);
+            ticket.reportMissingProcess() catch linux.exit_group(2);
+            linux.exit_group(0);
         }
 
         if (expected == .start_hooks_failed) {
-            ticket.beginHooks() catch c._exit(2);
-            ticket.finishHooks(false) catch c._exit(2);
-            c._exit(0);
+            ticket.beginHooks() catch linux.exit_group(2);
+            ticket.finishHooks(false) catch linux.exit_group(2);
+            linux.exit_group(0);
         }
 
         if (expected == .exec_channel_closed) {
@@ -751,13 +724,13 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
             var arg0 = "/bin/true".*;
             var argv = [_:null]?[*:0]u8{&arg0};
 
-            _ = c.execv("/bin/true", @ptrCast(&argv));
+            _ = sys.result(linux.execve("/bin/true", @ptrCast(&argv), @ptrCast(std.c.environ)));
             const err = std.c._errno().*;
-            ticket.reportExecFailure(err) catch c._exit(2);
-            c._exit(3);
+            ticket.reportExecFailure(err) catch linux.exit_group(2);
+            linux.exit_group(3);
         }
-        ticket.reportExecFailure(c.ENOENT) catch c._exit(2);
-        c._exit(0);
+        ticket.reportExecFailure(c.ENOENT) catch linux.exit_group(2);
+        linux.exit_group(0);
     }
 
     gate.deinit();
@@ -765,9 +738,9 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
 
     defer {
         if (!reaped) {
-            _ = c.kill(pid, c.SIGKILL);
+            _ = sys.result(linux.kill(pid, .KILL));
 
-            while (c.waitpid(pid, null, 0) < 0 and std.c._errno().* == c.EINTR) {}
+            while (sys.result(sys.waitpid(pid, null, 0)) < 0 and std.c._errno().* == c.EINTR) {}
         }
     }
 
@@ -784,7 +757,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     var status: c_int = 0;
 
     while (true) {
-        if (c.waitpid(pid, &status, 0) == pid) break;
+        if (sys.result(sys.waitpid(pid, &status, 0)) == pid) break;
 
         if (std.c._errno().* != c.EINTR)
             return error.WaitFailed;
