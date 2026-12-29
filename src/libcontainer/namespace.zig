@@ -168,6 +168,7 @@ fn groupsLocked() !bool {
 }
 
 pub const NamespaceConfig = struct {
+    host_env: std.process.Environ = .empty,
     join: Paths = Paths.initFill(null),
     time: ?TimeNamespace = null,
     new_user: bool = false,
@@ -417,10 +418,10 @@ fn installMappings(config: NamespaceConfig, pid: linux.pid_t, fd: linux.fd_t) !v
     }
 
     if (config.uid_map.len > 1)
-        try idmap.install("/usr/bin/newuidmap", pid, config.uid_map);
+        try idmap.installWithEnv("/usr/bin/newuidmap", pid, config.uid_map, config.host_env);
 
     if (config.gid_map.len > 1)
-        try idmap.install("/usr/bin/newgidmap", pid, config.gid_map);
+        try idmap.installWithEnv("/usr/bin/newgidmap", pid, config.gid_map, config.host_env);
 
     try signalMapping(fd);
 }

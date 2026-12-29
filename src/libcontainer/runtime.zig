@@ -24,6 +24,8 @@ const terminal = @import("terminal.zig");
 const exec_process = @import("exec.zig");
 
 pub const RuntimeConfig = struct {
+    /// Borrowed by helpers and hooks only. Never saved in container state.
+    host_env: std.process.Environ = .empty,
     preserve_fds: u32 = 0,
     // Host path relative to the caller, independent of the OCI bundle.
     pid_file: ?[]const u8 = null,
@@ -229,6 +231,25 @@ pub fn startAt(
     container_id: []const u8,
     timeout_ms: u32,
 ) !void {
+    return startAtWithEnv(allocator, state_root, container_id, timeout_ms, .empty);
+}
+
+pub fn startWithEnv(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    host_env: std.process.Environ,
+) !void {
+    return startAtWithEnv(allocator, state_root, container_id, sync.default_start_timeout_ms, host_env);
+}
+
+pub fn startAtWithEnv(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    timeout_ms: u32,
+    host_env: std.process.Environ,
+) !void {
     logger.lifecycle("start", container_id);
 
     var dir = try state.StateDir.open(allocator, state_root, container_id);
@@ -238,7 +259,7 @@ pub fn startAt(
     var parsed = try dir.loadFresh();
 
     defer parsed.deinit();
-    try startLocked(allocator, &dir, &parsed.value, timeout_ms);
+    try startLocked(allocator, &dir, &parsed.value, timeout_ms, host_env);
 }
 
 pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
@@ -273,7 +294,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     defer {
         if (!reaped) {
             if (cancelChild(pid)) {
-                finishForeground(allocator, &dir, null, false) catch |err| {
+                finishForeground(allocator, &dir, null, false, config.host_env) catch |err| {
                     std.log.err("foreground rollback failed: {s}", .{@errorName(err)});
                 };
             }
@@ -296,7 +317,7 @@ pub fn run(allocator: std.mem.Allocator, config: RuntimeConfig) !u8 {
     };
     reaped = true;
 
-    finishForeground(allocator, &dir, code, config.keep) catch |err| {
+    finishForeground(allocator, &dir, code, config.keep, config.host_env) catch |err| {
         // Do not replace the workload's exit code with a cleanup error.
         // If cleanup failed, stopped state is retained for delete.
         std.log.err("container cleanup failed: {s}", .{@errorName(err)});
@@ -427,6 +448,16 @@ pub fn deleteWithForce(
     container_id: []const u8,
     force: bool,
 ) !void {
+    return deleteWithEnv(allocator, state_root, container_id, force, .empty);
+}
+
+pub fn deleteWithEnv(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    container_id: []const u8,
+    force: bool,
+    host_env: std.process.Environ,
+) !void {
     logger.lifecycle("delete", container_id);
 
     var dir = state.StateDir.open(allocator, state_root, container_id) catch |err| {
@@ -451,7 +482,7 @@ pub fn deleteWithForce(
             try dir.save(&parsed.value);
     }
 
-    try deleteLocked(allocator, &dir, &parsed.value);
+    try deleteLocked(allocator, &dir, &parsed.value, host_env);
 }
 
 pub fn freeRows(allocator: std.mem.Allocator, rows: []ContainerInfo) void {
@@ -678,6 +709,7 @@ fn validateConfigFor(config: RuntimeConfig, mode: Mode, caller: Caller) !Launch 
         return error.MissingProcess;
 
     var ns = namespace.NamespaceConfig{
+        .host_env = config.host_env,
         .new_uts = false,
         .new_ipc = false,
         .new_mount = false,
@@ -859,6 +891,7 @@ fn launchLocked(
 
     const spec = config.spec.spec();
     const runtime_hooks: hook_runner.RuntimeCreate = if (spec.hooks) |h| .{
+        .host_env = config.host_env,
         .prestart = h.prestart orelse &.{},
         .create_runtime = h.create_runtime orelse &.{},
     } else .{};
@@ -923,7 +956,7 @@ fn launchLocked(
                 };
 
                 if (rec.cgroup_path == null) {
-                    deleteLocked(allocator, dir, &rec) catch |err| {
+                    deleteLocked(allocator, dir, &rec, config.host_env) catch |err| {
                         std.log.err("state rollback failed: {s}", .{@errorName(err)});
                     };
                 }
@@ -1081,6 +1114,7 @@ fn launchLocked(
         .files = files,
         .input = input,
         .ready = &ready,
+        .host_env = config.host_env,
     };
 
     const settings = if (spec.linux) |linux| linux.sysctl else null;
@@ -1258,7 +1292,7 @@ fn launchLocked(
                 else
                     .system;
 
-                const scope = systemd.delegate(bus, pid, launch.scope, &buf) catch |err| fallback: {
+                const scope = systemd.delegateWithEnv(bus, pid, launch.scope, &buf, config.host_env) catch |err| fallback: {
                     // Never discard an explicit request or limits. After
                     // placement, any setup failure rolls back the launch.
                     if (err != error.UserManagerUnavailable or !launch.canInheritCgroup(config.cgroup_manager))
@@ -1342,7 +1376,7 @@ fn launchLocked(
             };
 
             if (mode != .create)
-                try startLocked(allocator, dir, &rec, config.start_timeout_ms);
+                try startLocked(allocator, dir, &rec, config.start_timeout_ms, config.host_env);
 
             keep = true;
 
@@ -1458,6 +1492,7 @@ fn startLocked(
     dir: *state.StateDir,
     rec: *state.Record,
     timeout_ms: u32,
+    host_env: std.process.Environ,
 ) !void {
     if (rec.status != .created)
         return error.InvalidContainerState;
@@ -1508,7 +1543,7 @@ fn startLocked(
             if (poststart.len != 0) {
                 // A runtime hook may query this container through thorcon state.
                 try unlockDir(dir.fd);
-                const result = hook_runner.poststart(allocator, poststart, input);
+                const result = hook_runner.poststartWithEnv(allocator, poststart, input, host_env);
 
                 try lockDir(dir.fd);
                 result catch |err| {
@@ -1557,6 +1592,7 @@ fn finishForeground(
     dir: *state.StateDir,
     exit_code: ?u8,
     keep: bool,
+    host_env: std.process.Environ,
 ) !void {
     try lockDir(dir.fd);
     defer unlockDir(dir.fd) catch {};
@@ -1572,13 +1608,14 @@ fn finishForeground(
     try dir.save(&parsed.value);
 
     if (!keep)
-        try deleteLocked(allocator, dir, &parsed.value);
+        try deleteLocked(allocator, dir, &parsed.value, host_env);
 }
 
 fn deleteLocked(
     allocator: std.mem.Allocator,
     dir: *state.StateDir,
     rec: *state.Record,
+    host_env: std.process.Environ,
 ) !void {
     if (rec.status != .stopped)
         return error.InvalidContainerState;
@@ -1611,7 +1648,7 @@ fn deleteLocked(
         return errnoReported("remove state directory", err, error.CleanupFailed);
     }
 
-    hook_runner.poststop(allocator, rec.poststop, rec.ociState());
+    hook_runner.poststopWithEnv(allocator, rec.poststop, rec.ociState(), host_env);
 }
 
 fn removeCgroup(

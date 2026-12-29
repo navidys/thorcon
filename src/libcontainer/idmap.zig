@@ -187,6 +187,15 @@ fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
 // Run in the host user namespace while the intermediate waits. No shell
 // or PATH lookup. A failed helper must never fall back to a smaller map.
 pub fn install(helper: [*:0]const u8, pid: linux.pid_t, entries: []const Entry) !void {
+    return installWithEnv(helper, pid, entries, .empty);
+}
+
+pub fn installWithEnv(
+    helper: [*:0]const u8,
+    pid: linux.pid_t,
+    entries: []const Entry,
+    host_env: std.process.Environ,
+) !void {
     if (entries.len == 0 or entries.len > max_entries)
         return error.UnsupportedIdMapping;
 
@@ -213,7 +222,7 @@ pub fn install(helper: [*:0]const u8, pid: linux.pid_t, entries: []const Entry) 
         if (@import("process.zig").protectDescriptors(0) != .SUCCESS)
             linux.exit_group(125);
 
-        _ = linux.execve(helper, @ptrCast(&argv), @ptrCast(std.c.environ));
+        _ = linux.execve(helper, @ptrCast(&argv), host_env.block.slice.ptr);
         linux.exit_group(127);
     }
 

@@ -51,6 +51,7 @@ pub fn loadConfig(init: std.process.Init, main_args: anytype, res: anytype, mana
     const bundle = try std.Io.Dir.cwd().realPathFileAlloc(init.io, res.args.bundle orelse ".", arena);
 
     return .{
+        .host_env = init.minimal.environ,
         .preserve_fds = res.args.@"preserve-fds" orelse 0,
         .container_id = id,
         .cgroup_manager = manager,
@@ -72,7 +73,7 @@ fn usage(io: std.Io) !void {
         \\      --console-socket=SOCK    path to a socket that will receive the ptmx end of the tty
         \\      --no-pivot               do not use pivot_root
         \\      --pid-file=FILE          where to write the PID of the container
-        \\      --pidfd-socket=SOCK    send the process pidfd to an absolute Unix socket path
+        \\      --pidfd-socket=SOCK      send the process pidfd to an absolute Unix socket path
         \\      --preserve-fds=N         pass additional FDs to the container
         \\  -h, --help                   display help and exit
         \\
