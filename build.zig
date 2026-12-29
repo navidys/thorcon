@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const MIN_ZIG_VERSION = "0.17.1";
+const Identity = enum { native, libc };
 const LinuxAbi = enum { gnu, musl };
 
 // Although this function looks imperative, note that its job is to
@@ -10,6 +11,7 @@ pub fn build(b: *std.Build) void {
     if (comptime !checkVersion())
         @compileError("Please! Update zig toolchain >= " ++ MIN_ZIG_VERSION ++ "!");
 
+    const identity = b.option(Identity, "identity", "Username lookup for subordinate IDs (native by default)") orelse .native;
     const system_seccomp = b.option(bool, "system-seccomp", "Use the distribution libseccomp (native Linux GNU only)") orelse false;
     const cpu_arch = b.option(std.Target.Cpu.Arch, "cpu_arch", "Linux CPU architecture (defaults to the host architecture)");
     const abi = b.option(LinuxAbi, "abi", "Linux C ABI (musl by default, gnu with system-seccomp)");
@@ -120,20 +122,10 @@ pub fn build(b: *std.Build) void {
 
     libcontainer_unit_tests.root_module.addImport("ocispec", ocispec.module("ocispec"));
 
-    // Keep the fallback in sync with Statfs in linux_syscalls.zig.
-    const arch_tag = target.result.cpu.arch;
-
-    if (target.result.ptrBitWidth() != 64 or (arch_tag != .x86_64 and arch_tag != .aarch64)) {
-        const fallback = b.addTranslateC(.{
-            .root_source_file = b.path("src/linux.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        const linux_c = fallback.createModule();
-
-        lib_mod.addImport("linux_c", linux_c);
-        libcontainer_unit_tests.root_module.addImport("linux_c", linux_c);
-    }
+    const identity_options = b.addOptions();
+    identity_options.addOption(bool, "use_libc", identity == .libc);
+    lib_mod.addOptions("identity_options", identity_options);
+    libcontainer_unit_tests.root_module.addOptions("identity_options", identity_options);
 
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/libseccomp.h"),

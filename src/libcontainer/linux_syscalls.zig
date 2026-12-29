@@ -44,26 +44,49 @@ comptime {
         @compileError("Unexpected sock_fprog layout");
 }
 
-// These LP64 targets use the Linux asm-generic/statfs.h layout.
-// Keep the target headers for other ABIs, including 32-bit variants.
-pub const Statfs = if (@sizeOf(usize) == 8 and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64))
-    StatfsLP64
-else
-    @import("linux_c").struct_statfs;
+// Match the raw syscall ABI. Some 32-bit targets only expose statfs64,
+// while x32 uses the same statfs syscall as x86_64.
+const use_statfs64 = !@hasField(linux.SYS, "statfs");
+const StatfsWord = if (builtin.cpu.arch == .x86_64 or @sizeOf(usize) == 8) i64 else u32;
 
-const StatfsLP64 = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: i64,
-    f_bfree: i64,
-    f_bavail: i64,
-    f_files: i64,
-    f_ffree: i64,
+pub const Statfs = if (builtin.cpu.arch.isMips())
+    MipsStatfs
+else if (builtin.cpu.arch == .s390x)
+    GenericStatfs(u32, u64, 5)
+else
+    GenericStatfs(StatfsWord, if (use_statfs64) u64 else StatfsWord, 4);
+
+fn GenericStatfs(comptime Word: type, comptime Count: type, comptime spare: usize) type {
+    return extern struct {
+        f_type: Word,
+        f_bsize: Word,
+        f_blocks: Count,
+        f_bfree: Count,
+        f_bavail: Count,
+        f_files: Count,
+        f_ffree: Count,
+        f_fsid: [2]i32,
+        f_namelen: Word,
+        f_frsize: Word,
+        f_flags: Word,
+        f_spare: [spare]Word,
+    };
+}
+
+// MIPS places f_frsize before the counters and f_bavail after f_ffree.
+const MipsStatfs = extern struct {
+    f_type: c_long,
+    f_bsize: c_long,
+    f_frsize: c_long,
+    f_blocks: c_long,
+    f_bfree: c_long,
+    f_files: c_long,
+    f_ffree: c_long,
+    f_bavail: c_long,
     f_fsid: [2]i32,
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
+    f_namelen: c_long,
+    f_flags: c_long,
+    f_spare: [5]c_long,
 };
 
 /// Linux mount_setattr(2) version 0. Unspecified fields must be zero.
@@ -131,11 +154,19 @@ pub const clone_tree_flags = OPEN_TREE_CLONE | openBits(.{ .CLOEXEC = true });
 
 // These wrappers return raw syscall results for linux.errno().
 pub fn statfs(path: [*:0]const u8, stats: *Statfs) usize {
+    if (use_statfs64)
+        return linux.syscall3(.statfs64, @intFromPtr(path), @sizeOf(Statfs), @intFromPtr(stats));
+
     return linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(stats));
 }
 
 pub fn fstatfs(fd: linux.fd_t, stats: *Statfs) usize {
-    return linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(stats));
+    const descriptor: usize = @bitCast(@as(isize, fd));
+
+    if (use_statfs64)
+        return linux.syscall3(.fstatfs64, descriptor, @sizeOf(Statfs), @intFromPtr(stats));
+
+    return linux.syscall2(.fstatfs, descriptor, @intFromPtr(stats));
 }
 
 pub fn openat2(dir: linux.fd_t, path: [*:0]const u8, how: *const OpenHow) usize {
@@ -312,12 +343,22 @@ test "statfs and fstatfs agree on procfs type and mount flags" {
     try std.testing.expectEqual(linux.E.BADF, linux.errno(fstatfs(-1, &fd_info)));
 }
 
-test "Linux LP64 statfs layout" {
+test "Linux statfs layouts match kernel sizes and flag offsets" {
     const std = @import("std");
-    try std.testing.expectEqual(120, @sizeOf(StatfsLP64));
-    try std.testing.expectEqual(56, @offsetOf(StatfsLP64, "f_fsid"));
-    try std.testing.expectEqual(80, @offsetOf(StatfsLP64, "f_flags"));
-    try std.testing.expectEqual(88, @offsetOf(StatfsLP64, "f_spare"));
+
+    inline for (.{
+        .{ GenericStatfs(i64, i64, 4), 120, 56, 80 },
+        .{ GenericStatfs(u32, u32, 4), 64, 28, 44 },
+        .{ GenericStatfs(u32, u64, 4), std.mem.alignForward(usize, 84, @alignOf(u64)), 48, 64 },
+        .{ GenericStatfs(u32, u64, 5), 88, 48, 64 },
+        .{ MipsStatfs, 15 * @sizeOf(c_long) + 8, 8 * @sizeOf(c_long), 9 * @sizeOf(c_long) + 8 },
+    }) |layout| {
+        const T = layout[0];
+
+        try std.testing.expectEqual(layout[1], @sizeOf(T));
+        try std.testing.expectEqual(layout[2], @offsetOf(T, "f_fsid"));
+        try std.testing.expectEqual(layout[3], @offsetOf(T, "f_flags"));
+    }
 }
 
 test "openat2 version 0 layout and defaults" {

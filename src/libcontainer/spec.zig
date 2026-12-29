@@ -1,4 +1,5 @@
 const std = @import("std");
+const identity = @import("identity.zig");
 const idmap = @import("idmap.zig");
 const config = @import("config.zig");
 const ocispec = @import("ocispec");
@@ -83,8 +84,15 @@ pub fn generateWithMappings(io: std.Io, allocator: Allocator, bundle_dir: []cons
     gid_map[0] = .{ .containerID = 0, .hostID = std.os.linux.getegid(), .size = 1 };
 
     if (subids) {
-        uid_map[1] = try idmap.subordinate(io, allocator, "/etc/subuid");
-        gid_map[1] = try idmap.subordinate(io, allocator, "/etc/subgid");
+        // Both subordinate files are keyed by the caller's UID or username.
+        const uid = uid_map[0].hostID;
+        const name = try identity.usernameForUid(io, allocator, uid);
+
+        defer if (name) |value| allocator.free(value);
+
+        uid_map[1] = try idmap.subordinateFor(io, allocator, "/etc/subuid", uid, name);
+        gid_map[1] = try idmap.subordinateFor(io, allocator, "/etc/subgid", uid, name);
+
         try idmap.validate(&uid_map, uid_map[0].hostID);
         try idmap.validate(&gid_map, gid_map[0].hostID);
     }
