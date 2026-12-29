@@ -3,6 +3,13 @@
 const linux = @import("std").os.linux;
 const c = @import("linux_c");
 
+// Use the target headers for the kernel's filesystem statistics layout.
+pub const Statfs = c.struct_statfs;
+
+pub fn fstatfs(fd: linux.fd_t, stats: *Statfs) usize {
+    return linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(stats));
+}
+
 pub fn openat2(dir: c_int, path: [*:0]const u8, how: *const c.struct_open_how) usize {
     return linux.syscall4(
         .openat2,

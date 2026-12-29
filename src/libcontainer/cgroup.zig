@@ -2,7 +2,12 @@ const oci = @import("ocispec").runtime;
 const resource = @import("resources.zig");
 const std = @import("std");
 
-const c = @import("linux_c");
+const linux = std.os.linux;
+const sys = @import("linux_syscalls.zig");
+
+const directory_flags: linux.O = .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
+const read_flags: linux.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
+const write_flags: linux.O = .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true };
 
 const max_path = 4096;
 
@@ -183,7 +188,7 @@ pub const Update = struct {
         return std.fmt.allocPrint(a, "{s} {s}", .{ new_quota, new_period });
     }
 
-    pub fn apply(self: Update, allocator: std.mem.Allocator, fd: c_int) !void {
+    pub fn apply(self: Update, allocator: std.mem.Allocator, fd: linux.fd_t) !void {
         try self.validate();
         var arena = std.heap.ArenaAllocator.init(allocator);
 
@@ -230,7 +235,7 @@ pub const Update = struct {
         for (plan.keys()) |key| {
             const name = try a.dupeSentinel(u8, key, 0);
 
-            if (c.faccessat(fd, name.ptr, c.F_OK, 0) != 0)
+            if (linux.faccessat(fd, name.ptr, linux.F_OK, 0) != 0)
                 try missing.map.put(a, key, "");
         }
 
@@ -266,8 +271,8 @@ pub const Update = struct {
         }
 
         if (self.weight) |n| {
-            if (c.faccessat(fd, "io.bfq.weight", c.F_OK, 0) == 0) {
-                if (c.faccessat(fd, "io.weight", c.F_OK, 0) != 0)
+            if (linux.faccessat(fd, "io.bfq.weight", linux.F_OK, 0) == 0) {
+                if (linux.faccessat(fd, "io.weight", linux.F_OK, 0) != 0)
                     _ = plan.orderedRemove("io.weight");
 
                 // Keep memory.max last since lowering it may trigger OOM.
@@ -353,14 +358,14 @@ pub const Cgroup = struct {
     allocator: std.mem.Allocator,
     path: [:0]u8,
     container_id: [:0]u8,
-    parent_fd: c_int,
+    parent_fd: linux.fd_t,
 
     const Self = @This();
 
     // Release allocated memory.
     // Does not remove the cgroup directory.
     pub fn deinit(self: *Cgroup) void {
-        _ = c.close(self.parent_fd);
+        _ = linux.close(self.parent_fd);
 
         self.allocator.free(self.container_id);
         self.allocator.free(self.path);
@@ -526,12 +531,9 @@ pub const Cgroup = struct {
     pub fn configureDevicesWithFallback(self: *Self, rules: []const oci.LinuxDeviceCgroup, rootless: bool) CgroupError!void {
         if (rules.len == 0) return;
 
-        const fd = c.openat(self.parent_fd, self.container_id.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        const fd = try openAt(self.parent_fd, self.container_id.ptr, directory_flags);
 
-        if (fd < 0)
-            return error.OpenFailed;
-
-        defer _ = c.close(fd);
+        defer _ = linux.close(fd);
 
         const devices = @import("devices.zig");
         devices.attach(fd, rules) catch |err| {
@@ -606,11 +608,11 @@ pub const Cgroup = struct {
         var path: [max_path]u8 = undefined;
         const target = std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ self.path, name }, 0) catch return error.PathTooLong;
 
-        if (c.access(target.ptr, c.F_OK) == 0) return true;
-
-        if (std.c._errno().* == c.ENOENT) return false;
-
-        return error.OpenFailed;
+        return switch (linux.errno(linux.access(target.ptr, linux.F_OK))) {
+            .SUCCESS => true,
+            .NOENT => false,
+            else => error.OpenFailed,
+        };
     }
 
     fn configureHugepage(self: *Self, page: oci.LinuxHugepageLimit) CgroupError!void {
@@ -629,7 +631,7 @@ pub const Cgroup = struct {
     // Attach a process using its host PID.
     pub fn attach(
         self: *Self,
-        pid: c.pid_t,
+        pid: linux.pid_t,
     ) CgroupError!void {
         if (pid <= 0)
             return error.AttachFailed;
@@ -696,27 +698,24 @@ pub const Cgroup = struct {
             .{ self.path, self.parent_fd },
         );
 
-        const rc = c.unlinkat(
+        const rc = linux.unlinkat(
             self.parent_fd,
             self.container_id.ptr,
-            c.AT_REMOVEDIR,
+            linux.AT.REMOVEDIR,
         );
 
-        if (rc != 0) {
-            const err = std.c._errno().*;
+        const err = linux.errno(rc);
 
-            // systemd may already have collected the empty scope.
-            if (err == c.ENOENT) return;
-            std.log.err(
-                "unlinkat({s}) failed: errno={d}",
-                .{ self.path, err },
-            );
+        // systemd may already have collected the empty scope.
+        if (err == .NOENT) return;
 
-            switch (err) {
-                c.EBUSY, c.ENOTEMPTY => return error.CgroupBusy,
+        if (err != .SUCCESS) {
+            std.log.err("unlinkat({s}) failed: errno={t}", .{ self.path, err });
 
-                else => return error.DestroyFailed,
-            }
+            return switch (err) {
+                .BUSY, .NOTEMPTY => error.CgroupBusy,
+                else => error.DestroyFailed,
+            };
         }
 
         std.log.debug(
@@ -782,23 +781,9 @@ pub fn create(
     const parent_z = std.fmt.bufPrintSentinel(&parent_buffer, "{s}", .{clean_parent}, 0) catch return error.PathTooLong;
 
     // Open the parent cgroup directory.
-    const parent_fd = c.open(
-        parent_z.ptr,
-        c.O_RDONLY |
-            c.O_DIRECTORY |
-            c.O_CLOEXEC,
-    );
+    const parent_fd = try openLogged(parent_z.ptr, .{ .DIRECTORY = true, .CLOEXEC = true });
 
-    if (parent_fd < 0) {
-        std.log.err(
-            "open parent {s} failed: errno={d}",
-            .{ parent_z, std.c._errno().* },
-        );
-
-        return error.OpenFailed;
-    }
-
-    errdefer _ = c.close(parent_fd);
+    errdefer _ = linux.close(parent_fd);
 
     const id_z = allocator.dupeSentinel(u8, container_id, 0) catch return error.CreateFailed;
 
@@ -817,11 +802,10 @@ pub fn create(
     errdefer allocator.free(owned_path);
 
     // Create relative to the parent descriptor.
-    if (c.mkdirat(parent_fd, id_z.ptr, 0o755) != 0) {
-        std.log.err(
-            "mkdirat({s}) failed: errno={d}",
-            .{ owned_path, std.c._errno().* },
-        );
+    const mkdir_err = linux.errno(linux.mkdirat(parent_fd, id_z.ptr, 0o755));
+
+    if (mkdir_err != .SUCCESS) {
+        std.log.err("mkdirat({s}) failed: errno={t}", .{ owned_path, mkdir_err });
 
         return error.CreateFailed;
     }
@@ -841,22 +825,41 @@ pub fn create(
 
 const mount_root = "/sys/fs/cgroup";
 
-pub fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
+fn openLogged(path: [*:0]const u8, flags: linux.O) CgroupError!linux.fd_t {
+    const rc = linux.open(path, flags, 0);
+    const err = linux.errno(rc);
+
+    if (err != .SUCCESS) {
+        std.log.err("open({s}) failed: errno={t}", .{ path, err });
+
+        return error.OpenFailed;
+    }
+
+    return @intCast(rc);
+}
+
+fn openAt(dir: linux.fd_t, path: [*:0]const u8, flags: linux.O) CgroupError!linux.fd_t {
+    const rc = linux.openat(dir, path, flags, 0);
+
+    if (linux.errno(rc) != .SUCCESS)
+        return error.OpenFailed;
+
+    return @intCast(rc);
+}
+
+pub fn membership(pid: linux.pid_t, buf: []u8) ![]const u8 {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cgroup", .{pid}, 0);
-    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    const fd = openAt(linux.AT.FDCWD, path.ptr, .{ .CLOEXEC = true }) catch return error.ReadMembershipFailed;
 
-    if (fd < 0)
+    defer _ = linux.close(fd);
+
+    const n = linux.read(fd, buf.ptr, buf.len);
+
+    if (linux.errno(n) != .SUCCESS or n == 0 or n == buf.len)
         return error.ReadMembershipFailed;
 
-    defer _ = c.close(fd);
-
-    const n = c.read(fd, buf.ptr, buf.len);
-
-    if (n <= 0 or n == buf.len)
-        return error.ReadMembershipFailed;
-
-    var lines = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
+    var lines = std.mem.tokenizeScalar(u8, buf[0..n], '\n');
 
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "0::/")) return line[3..];
@@ -870,7 +873,7 @@ pub fn membership(pid: c.pid_t, buf: []u8) ![]const u8 {
 // no-internal-process rule). Look for the nearest empty delegated ancestor.
 pub fn delegatedParent(buf: []u8, limits: ResourceConfig) ![]const u8 {
     var raw: [max_path]u8 = undefined;
-    const member = try membership(c.getpid(), &raw);
+    const member = try membership(linux.getpid(), &raw);
 
     if (!validMembership(member))
         return error.InvalidCgroupPath;
@@ -880,36 +883,31 @@ pub fn delegatedParent(buf: []u8, limits: ResourceConfig) ![]const u8 {
     while (true) {
         var storage: [max_path]u8 = undefined;
         const z = try std.fmt.bufPrintSentinel(&storage, "{s}", .{path}, 0);
-        const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        const fd = openAt(linux.AT.FDCWD, z.ptr, directory_flags) catch return error.CgroupNotDelegated;
 
-        if (fd < 0)
-            return error.CgroupNotDelegated;
-
-        defer _ = c.close(fd);
+        defer _ = linux.close(fd);
         _ = try directoryInode(fd);
 
         for ([_][*:0]const u8{ ".", "cgroup.procs", "cgroup.subtree_control" }) |name| {
-            var st: c.struct_stat = undefined;
+            var st: linux.Statx = undefined;
+            const rc = linux.statx(fd, name, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .MODE = true }, &st);
 
-            if (c.fstatat(fd, name, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or
-                st.st_uid != c.geteuid() or st.st_mode & 0o200 == 0)
+            if (linux.errno(rc) != .SUCCESS or !st.mask.UID or !st.mask.MODE or
+                st.uid != linux.geteuid() or st.mode & 0o200 == 0)
                 return error.CgroupNotDelegated;
         }
 
         if (!limits.needsControllers() or path.len == mount_root.len)
             return path;
 
-        const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        const procs = try openAt(fd, "cgroup.procs", read_flags);
 
-        if (procs < 0)
-            return error.OpenFailed;
+        defer _ = linux.close(procs);
 
-        defer _ = c.close(procs);
+        var byte: [1]u8 = undefined;
+        const n = linux.read(procs, &byte, byte.len);
 
-        var byte: u8 = undefined;
-        const n = c.read(procs, &byte, 1);
-
-        if (n < 0)
+        if (linux.errno(n) != .SUCCESS)
             return error.ReadFailed;
 
         if (n == 0) return path;
@@ -1026,12 +1024,9 @@ pub fn prepareSubtree(base: []const u8, parent: []const u8, limits: ResourceConf
 
         var buffer: [max_path]u8 = undefined;
         const z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{current}, 0);
-        const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        const fd = try openAt(linux.AT.FDCWD, z.ptr, directory_flags);
 
-        if (fd < 0)
-            return error.OpenFailed;
-
-        defer _ = c.close(fd);
+        defer _ = linux.close(fd);
         _ = try directoryInode(fd);
         try enableControllers(current, limits);
 
@@ -1047,16 +1042,10 @@ pub fn createParent(
 
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}", .{parent}, 0) catch return error.PathTooLong;
 
-    if (c.mkdir(path.ptr, 0o755) != 0) {
-        const err = std.c._errno().*;
+    const err = linux.errno(linux.mkdir(path.ptr, 0o755));
 
-        if (err == c.EEXIST)
-            return;
-
-        std.log.err(
-            "mkdir({s}) failed: errno={d}",
-            .{ path, err },
-        );
+    if (err != .SUCCESS and err != .EXIST) {
+        std.log.err("mkdir({s}) failed: errno={t}", .{ path, err });
 
         return error.CreateFailed;
     }
@@ -1184,49 +1173,35 @@ fn writeFile(
 
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ directory, name }, 0) catch return error.PathTooLong;
 
-    const fd = c.open(
-        path.ptr,
-        c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW,
-    );
+    const fd = try openLogged(path.ptr, write_flags);
 
-    if (fd < 0) {
-        const err = std.c._errno().*;
-
-        std.log.err(
-            "open({s}) failed: errno={d}",
-            .{ path, err },
-        );
-
-        return error.OpenFailed;
-    }
-
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     while (true) {
-        const written = c.write(
+        const written = linux.write(
             fd,
             value.ptr,
             value.len,
         );
 
-        if (written < 0) {
-            const err = std.c._errno().*;
+        const err = linux.errno(written);
 
-            if (err == c.EINTR)
+        if (err != .SUCCESS) {
+            if (err == .INTR)
                 continue;
 
-            if (err == c.EOPNOTSUPP and (std.mem.eql(u8, name, "io.weight") or std.mem.eql(u8, name, "io.bfq.weight")))
+            if (err == .OPNOTSUPP and (std.mem.eql(u8, name, "io.weight") or std.mem.eql(u8, name, "io.bfq.weight")))
                 return error.IoWeightUnsupported;
 
             std.log.err(
-                "write({s}) failed: errno={d}",
+                "write({s}) failed: errno={t}",
                 .{ path, err },
             );
 
             return error.WriteFailed;
         }
 
-        if (@as(usize, @intCast(written)) != value.len)
+        if (written != value.len)
             return error.WriteFailed;
 
         break;
@@ -1243,41 +1218,27 @@ fn readFile(
 
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ directory, name }, 0) catch return error.PathTooLong;
 
-    const fd = c.open(
-        path.ptr,
-        c.O_RDONLY | c.O_CLOEXEC,
-    );
+    const fd = try openLogged(path.ptr, .{ .CLOEXEC = true });
 
-    if (fd < 0) {
-        const err = std.c._errno().*;
-
-        std.log.err(
-            "open({s}) failed: errno={d}",
-            .{ path, err },
-        );
-
-        return error.OpenFailed;
-    }
-
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var offset: usize = 0;
 
     while (offset < output.len) {
-        const count = c.read(
+        const count = linux.read(
             fd,
             output[offset..].ptr,
             output.len - offset,
         );
 
-        if (count < 0) {
-            const err = std.c._errno().*;
+        const err = linux.errno(count);
 
-            if (err == c.EINTR)
+        if (err != .SUCCESS) {
+            if (err == .INTR)
                 continue;
 
             std.log.err(
-                "read({s}) failed: errno={d}",
+                "read({s}) failed: errno={t}",
                 .{ path, err },
             );
 
@@ -1287,26 +1248,29 @@ fn readFile(
         if (count == 0)
             break;
 
-        offset += @intCast(count);
+        offset += count;
     }
 
     return output[0..offset];
 }
 
-pub fn directoryInode(fd: c_int) !u64 {
-    var fs: c.struct_statfs = undefined;
-    var stat: c.struct_stat = undefined;
+pub fn directoryInode(fd: linux.fd_t) !u64 {
+    const cgroup2_magic = 0x63677270;
+    var fs: sys.Statfs = undefined;
 
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x63677270)
+    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != cgroup2_magic)
         return error.InvalidFilesystem;
 
-    if (c.fstat(fd, &stat) != 0)
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st);
+
+    if (linux.errno(rc) != .SUCCESS or !st.mask.INO)
         return error.InvalidCgroupPath;
 
-    return stat.st_ino;
+    return st.ino;
 }
 
-pub fn verifyIdentity(fd: c_int, path: []const u8, id: []const u8, inode: ?u64) !void {
+pub fn verifyIdentity(fd: linux.fd_t, path: []const u8, id: []const u8, inode: ?u64) !void {
     const actual = try directoryInode(fd);
 
     if (inode) |expected| {
@@ -1319,66 +1283,79 @@ pub fn verifyIdentity(fd: c_int, path: []const u8, id: []const u8, inode: ?u64) 
 }
 
 // Pin the verified directory for the entire operation, including rollback.
-pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inode: ?u64, pid: u32) !c_int {
+pub fn openVerified(a: std.mem.Allocator, path: []const u8, id: []const u8, inode: ?u64, pid: u32) !linux.fd_t {
     const z = try a.dupeSentinel(u8, path, 0);
 
     defer a.free(z);
 
-    const fd = c.open(z.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = openAt(linux.AT.FDCWD, z.ptr, directory_flags) catch return error.OpenCgroupFailed;
 
-    if (fd < 0)
-        return error.OpenCgroupFailed;
-
-    errdefer _ = c.close(fd);
+    errdefer _ = linux.close(fd);
 
     try verifyIdentity(fd, path, id, inode);
 
-    const procs = c.openat(fd, "cgroup.procs", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const procs = try openAt(fd, "cgroup.procs", read_flags);
 
-    if (procs < 0)
-        return error.OpenFailed;
+    defer _ = linux.close(procs);
 
-    const stream = c.fdopen(procs, "r") orelse {
-        _ = c.close(procs);
+    if (!try containsPid(procs, pid))
+        return error.ContainerCgroupMismatch;
 
-        return error.OpenFailed;
-    };
-    defer _ = c.fclose(stream);
-
-    var line: [32]u8 = undefined;
-
-    while (c.fgets(&line, line.len, stream) != null) {
-        const member = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n"), 10);
-
-        if (member == pid) return fd;
-    }
-
-    if (c.ferror(stream) != 0)
-        return error.ReadFailed;
-
-    return error.ContainerCgroupMismatch;
+    return fd;
 }
 
-fn readAt(dir: c_int, name: [*:0]const u8, buf: []u8) ![]const u8 {
-    const fd = c.openat(dir, name, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
-
-    if (fd < 0)
-        return error.OpenFailed;
-
-    defer _ = c.close(fd);
+fn containsPid(procs: linux.fd_t, pid: u32) !bool {
+    var buf: [4096]u8 = undefined;
+    var used: usize = 0;
 
     while (true) {
-        const n = c.read(fd, buf.ptr, buf.len);
+        const n = linux.read(procs, buf[used..].ptr, buf.len - used);
 
-        if (n > 0) return buf[0..@intCast(n)];
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.ReadFailed,
+        }
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (n == 0)
+            return used != 0 and try std.fmt.parseInt(u32, buf[0..used], 10) == pid;
 
-        return error.ReadFailed;
+        var rest = buf[0 .. used + n];
+
+        while (std.mem.indexOfScalar(u8, rest, '\n')) |end| {
+            const member = try std.fmt.parseInt(u32, rest[0..end], 10);
+
+            if (member == pid) return true;
+
+            rest = rest[end + 1 ..];
+        }
+
+        // Preserve a PID split across reads. A decimal u32 has at most ten digits.
+        if (rest.len > 10)
+            return error.Overflow;
+
+        std.mem.copyForwards(u8, buf[0..rest.len], rest);
+        used = rest.len;
     }
 }
 
-pub fn freezeRequested(dir: c_int) !bool {
+fn readAt(dir: linux.fd_t, name: [*:0]const u8, buf: []u8) ![]const u8 {
+    const fd = try openAt(dir, name, read_flags);
+
+    defer _ = linux.close(fd);
+
+    while (true) {
+        const n = linux.read(fd, buf.ptr, buf.len);
+
+        switch (linux.errno(n)) {
+            .SUCCESS => return if (n == 0) error.ReadFailed else buf[0..n],
+            .INTR => continue,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
+pub fn freezeRequested(dir: linux.fd_t) !bool {
     var buf: [8]u8 = undefined;
     const value = std.mem.trimEnd(u8, try readAt(dir, "cgroup.freeze", &buf), "\n");
 
@@ -1389,23 +1366,24 @@ pub fn freezeRequested(dir: c_int) !bool {
     return error.InvalidEvents;
 }
 
-pub fn requestFreeze(dir: c_int, frozen: bool) !void {
-    const fd = c.openat(dir, "cgroup.freeze", c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW);
+pub fn requestFreeze(dir: linux.fd_t, frozen: bool) !void {
+    const fd = try openAt(dir, "cgroup.freeze", write_flags);
 
-    if (fd < 0)
-        return error.OpenFailed;
+    defer _ = linux.close(fd);
 
-    defer _ = c.close(fd);
+    const value = if (frozen) "1" else "0";
 
-    const byte: u8 = if (frozen) '1' else '0';
+    while (true) {
+        const written = linux.write(fd, value, 1);
 
-    while (c.write(fd, &byte, 1) != 1) {
-        if (std.c._errno().* != c.EINTR)
+        if (written == 1) return;
+
+        if (linux.errno(written) != .INTR)
             return error.WriteFailed;
     }
 }
 
-pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
+pub fn waitFrozen(dir: linux.fd_t, frozen: bool, timeout_ms: u32) !void {
     var remaining = timeout_ms;
 
     while (true) {
@@ -1426,9 +1404,84 @@ pub fn waitFrozen(dir: c_int, frozen: bool, timeout_ms: u32) !void {
 
         const delay: u32 = @min(remaining, 10);
 
-        _ = c.usleep(delay * 1000);
+        var duration: linux.timespec = .{ .sec = 0, .nsec = @intCast(delay * std.time.ns_per_ms) };
+        var rest: linux.timespec = undefined;
+
+        while (true) {
+            switch (linux.errno(linux.nanosleep(&duration, &rest))) {
+                .SUCCESS => break,
+                .INTR => duration = rest,
+                else => return error.FreezerSleepFailed,
+            }
+        }
+
         remaining -= delay;
     }
+}
+
+test "cgroup.procs matches complete PIDs across reads and at EOF" {
+    var tmp = std.testing.tmpDir(.{});
+
+    defer tmp.cleanup();
+
+    const dir = tmp.dir.handle;
+    var split: [4102]u8 = undefined;
+    for (0..2047) |i| @memcpy(split[i * 2 ..][0..2], "1\n");
+    @memcpy(split[4094..], "12345\n6\n");
+
+    const cases = [_]struct { data: []const u8, found: bool }{
+        .{ .data = "", .found = false },
+        .{ .data = "1234\n123456\n", .found = false },
+        .{ .data = "1\n12345", .found = true },
+        .{ .data = &split, .found = true },
+    };
+
+    for (cases) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.procs", .data = case.data });
+        const fd = try openAt(dir, "cgroup.procs", read_flags);
+
+        defer _ = linux.close(fd);
+
+        try std.testing.expectEqual(case.found, try containsPid(fd, 12345));
+    }
+
+    try std.testing.expectError(error.ReadFailed, containsPid(dir, 12345));
+}
+
+test "cgroup identity rejects ordinary directories" {
+    var tmp = std.testing.tmpDir(.{});
+
+    defer tmp.cleanup();
+
+    try std.testing.expectError(error.InvalidFilesystem, directoryInode(tmp.dir.handle));
+}
+
+test "cgroup v2 identity matches the inode of the mounted directory" {
+    if (linux.access(mount_root ++ "/cgroup.controllers", linux.F_OK) != 0)
+        return error.SkipZigTest;
+
+    const fd = try openAt(linux.AT.FDCWD, mount_root, directory_flags);
+
+    defer _ = linux.close(fd);
+
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, mount_root, .{});
+    try std.testing.expectEqual(stat.inode, try directoryInode(fd));
+}
+
+test "control reads distinguish missing files, empty files and failed reads" {
+    var tmp = std.testing.tmpDir(.{});
+
+    defer tmp.cleanup();
+
+    const fd = tmp.dir.handle;
+    var buf: [8]u8 = undefined;
+
+    try std.testing.expectError(error.OpenFailed, freezeRequested(fd));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cgroup.freeze", .data = "" });
+    try std.testing.expectError(error.ReadFailed, freezeRequested(fd));
+
+    // Opening a directory succeeds, but read returns EISDIR.
+    try std.testing.expectError(error.ReadFailed, readAt(fd, ".", &buf));
 }
 
 test "freezer waits for kernel confirmation independently of requested state" {
