@@ -1,13 +1,12 @@
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("linux_syscalls.zig");
 
 const rootfs = @import("rootfs.zig");
 const process = @import("process.zig");
 const rlimit = @import("rlimit.zig");
 const credentials = @import("credentials.zig");
 const terminal = @import("terminal.zig");
-
-const c = @import("linux_c");
 
 pub const InitConfig = struct {
     scheduler: ?@import("ocispec").runtime.Scheduler = null,
@@ -53,12 +52,12 @@ pub fn prepare(config: InitConfig) !void {
         if (config.inherit_mount and linux.errno(linux.chroot(config.rootfs_path)) != .SUCCESS)
             return error.ChrootFailed;
 
-        var fs: c.struct_statfs = undefined;
+        var fs: sys.Statfs = undefined;
 
         if (linux.errno(linux.chdir("/")) != .SUCCESS or linux.errno(linux.syscall2(.statfs, @intFromPtr("/"), @intFromPtr(&fs))) != .SUCCESS)
             return error.JoinedRootFailed;
 
-        if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0)
+        if (config.readonly and (fs.f_flags & sys.ST_RDONLY) == 0)
             return error.JoinedRootWritable;
     } else {
         try rootfs.setupWithOptions(config.rootfs_path, config.mounts, .{
@@ -86,7 +85,7 @@ pub fn prepare(config: InitConfig) !void {
 
     // 3. Switch to the OCI process credentials.
     if (config.no_new_privileges) {
-        if (linux.errno(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != .SUCCESS)
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS)
             return error.NoNewPrivilegesFailed;
     }
     // Without no_new_privs the kernel requires CAP_SYS_ADMIN to attach.

@@ -9,8 +9,6 @@ const sys = @import("linux_syscalls.zig");
 const sync = @import("sync.zig");
 const linux = std.os.linux;
 
-const c = @import("linux_c");
-
 // ABI-equivalent declaration. Keep Zig's sentinel pointer types rather
 // than casting away const or relying on translated char ** types.
 const libc = struct {
@@ -143,14 +141,14 @@ fn validate(config: ProcessConfig) ProcessError!void {
 /// Validate before opening state directories or internal sockets. A missing
 /// inherited FD must never be filled by a runtime descriptor.
 pub fn validatePreservedFds(count: u32) !void {
-    if (count > std.math.maxInt(c_int) - 2)
+    if (count > std.math.maxInt(linux.fd_t) - 2)
         return error.InvalidPreserveFds;
 
     for (0..count) |i| {
-        const fd: c_int = @intCast(3 + i);
-        const flags = linux.fcntl(fd, c.F_GETFD, 0);
+        const fd: linux.fd_t = @intCast(3 + i);
+        const flags = linux.fcntl(fd, linux.F.GETFD, 0);
 
-        if (linux.errno(flags) != .SUCCESS or flags & c.FD_CLOEXEC != 0)
+        if (linux.errno(flags) != .SUCCESS or flags & linux.FD_CLOEXEC != 0)
             return error.InvalidPreserveFds;
     }
 }
@@ -158,11 +156,11 @@ pub fn validatePreservedFds(count: u32) !void {
 /// Keep stdio and the requested inherited range. Protect everything above
 /// it, including the readiness socket and start ticket, until exec.
 pub fn protectDescriptors(count: u32) linux.E {
-    if (count > std.math.maxInt(c_int) - 2) return .INVAL;
+    if (count > std.math.maxInt(linux.fd_t) - 2) return .INVAL;
     const result = linux.syscall3(
         .close_range,
         3 + count,
-        @as(usize, std.math.maxInt(c_uint)),
+        @as(usize, std.math.maxInt(u32)),
         close_range_cloexec,
     );
     return linux.errno(result);
@@ -173,8 +171,8 @@ fn resetSignalDispositions() ProcessError!void {
     // Reset both categories, including inherited SIGPIPE/SIGCHLD ignores.
     var sig: c_int = 1;
 
-    while (sig < c.NSIG) : (sig += 1) {
-        if (sig == c.SIGKILL or sig == c.SIGSTOP)
+    while (sig < linux.NSIG) : (sig += 1) {
+        if (sig == @backingInt(linux.SIG.KILL) or sig == @backingInt(linux.SIG.STOP))
             continue;
 
         const action = linux.Sigaction{

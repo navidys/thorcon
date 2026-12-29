@@ -3,7 +3,6 @@ const sys = @import("linux_syscalls.zig");
 const state = @import("state.zig");
 const rootfs = @import("rootfs.zig");
 const Mount = @import("ocispec").runtime.Mount;
-const c = @import("linux_c");
 const linux = std.os.linux;
 
 pub const Action = enum { add, remove };
@@ -142,18 +141,18 @@ fn wait(pid: c_int) !void {
         return error.MountUpdateFailed;
 }
 
-fn join(proc: c_int, path: [*:0]const u8, kind: c_int) !void {
+fn join(proc: linux.fd_t, path: [*:0]const u8, kind: u32) !void {
     const fd_rc = linux.openat(proc, path, .{ .CLOEXEC = true }, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.OpenNamespaceFailed;
     const fd: linux.fd_t = @intCast(fd_rc);
 
     defer _ = linux.close(fd);
 
-    if (linux.errno(linux.setns(fd, @intCast(kind))) != .SUCCESS)
+    if (linux.errno(linux.setns(fd, kind)) != .SUCCESS)
         return error.JoinNamespaceFailed;
 }
 
-fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, action: Action) !void {
+fn apply(proc: linux.fd_t, ns: linux.fd_t, rootfd: linux.fd_t, items: []rootfs.MountConfig, action: Action) !void {
     // Resolve host sources before entering any container namespace.
     var needs_pid = false;
     var needs_ipc = false;
@@ -163,7 +162,7 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
     if (action == .add) {
         for (items) |*item| {
             // Live mounts cannot safely re-resolve a target after attachment.
-            if (item.copy_up or (item.filesystem != null and item.flags & c.MS_REMOUNT != 0))
+            if (item.copy_up or (item.filesystem != null and item.flags & linux.MS.REMOUNT != 0))
                 return error.UnsupportedLiveMountOption;
 
             if (item.propagation != 0)
@@ -183,19 +182,12 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
                 try rootfs.cloneBind(item);
                 // A clone of a shared host mount must not propagate later
                 // container mount changes back to its host peers.
-                var attr = std.mem.zeroes(c.struct_mount_attr);
+                var attr = std.mem.zeroes(sys.MountAttr);
 
-                attr.propagation = c.MS_PRIVATE;
-                const scope: c_uint = c.AT_EMPTY_PATH | c.AT_RECURSIVE;
+                attr.propagation = linux.MS.PRIVATE;
+                const scope: u32 = linux.AT.EMPTY_PATH | linux.AT.RECURSIVE;
 
-                const rc = linux.syscall5(
-                    .mount_setattr,
-                    @intCast(item.tree),
-                    @intFromPtr(""),
-                    scope,
-                    @intFromPtr(&attr),
-                    @sizeOf(c.struct_mount_attr),
-                );
+                const rc = sys.mountSetattr(item.tree, "", scope, &attr);
 
                 if (linux.errno(rc) != .SUCCESS)
                     return error.PrivateBindFailed;
@@ -210,20 +202,20 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
     defer _ = linux.close(host_proc);
 
     if (needs_ipc)
-        try join(proc, "ns/ipc", c.CLONE_NEWIPC);
+        try join(proc, "ns/ipc", linux.CLONE.NEWIPC);
 
     if (needs_net)
-        try join(proc, "ns/net", c.CLONE_NEWNET);
+        try join(proc, "ns/net", linux.CLONE.NEWNET);
 
     if (needs_cgroup)
-        try join(proc, "ns/cgroup", c.CLONE_NEWCGROUP);
+        try join(proc, "ns/cgroup", linux.CLONE.NEWCGROUP);
 
-    if (linux.errno(linux.setns(ns, @intCast(c.CLONE_NEWNS))) != .SUCCESS)
+    if (linux.errno(linux.setns(ns, linux.CLONE.NEWNS)) != .SUCCESS)
         return error.JoinNamespaceFailed;
 
     if (needs_pid) {
         // setns for a PID namespace takes effect in the next child.
-        try join(proc, "ns/pid", c.CLONE_NEWPID);
+        try join(proc, "ns/pid", linux.CLONE.NEWPID);
         const pid_rc = linux.fork();
         if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
         const pid: linux.pid_t = @intCast(pid_rc);
@@ -240,10 +232,10 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
     }
 }
 
-fn mountId(fd: c_int) !u64 {
+fn mountId(fd: linux.fd_t) !u64 {
     var st: linux.Statx = undefined;
 
-    if (linux.statx(fd, "", c.AT_EMPTY_PATH, .{ .MNT_ID = true }, &st) != 0 or
+    if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &st) != 0 or
         !st.mask.MNT_ID)
         return error.MountIdUnavailable;
     return st.mnt_id;
@@ -251,7 +243,7 @@ fn mountId(fd: c_int) !u64 {
 
 // Walk through pinned directories. Never follow container-controlled
 // symlinks or create missing entries inside an existing host bind.
-fn openEntry(parent: c_int, name: [*:0]const u8, create: bool, file: bool, root_id: u64) !c_int {
+fn openEntry(parent: linux.fd_t, name: [*:0]const u8, create: bool, file: bool, root_id: u64) !linux.fd_t {
     const flags: linux.O = .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true };
     var opened = linux.openat(parent, name, flags, 0);
 
@@ -260,7 +252,7 @@ fn openEntry(parent: c_int, name: [*:0]const u8, create: bool, file: bool, root_
             return error.MissingNestedMountPoint;
 
         if (file) {
-            const created_rc = linux.openat(parent, name, .{ .CREAT = true, .EXCL = true, .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o644));
+            const created_rc = linux.openat(parent, name, .{ .CREAT = true, .EXCL = true, .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(linux.mode_t, 0o644));
             if (linux.errno(created_rc) != .SUCCESS) return error.CreateMountPointFailed;
             const created: linux.fd_t = @intCast(created_rc);
 
@@ -276,13 +268,13 @@ fn openEntry(parent: c_int, name: [*:0]const u8, create: bool, file: bool, root_
 
     var st: sys.Stat = undefined;
 
-    if (sys.fstat(fd, &st) != .SUCCESS or st.mode & c.S_IFMT == c.S_IFLNK)
+    if (sys.fstat(fd, &st) != .SUCCESS or linux.S.ISLNK(st.mode))
         return error.InvalidMountPoint;
 
     return fd;
 }
 
-fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Action) !void {
+fn change(rootfd: linux.fd_t, host_proc: linux.fd_t, item: rootfs.MountConfig, action: Action) !void {
     const root_id = try mountId(rootfd);
     const parent_rc = linux.dup(rootfd);
     if (linux.errno(parent_rc) != .SUCCESS) return error.OpenRootFailed;
@@ -305,7 +297,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
     if (action == .remove) {
         // Normal unmount rejects busy mounts and non-mounts. Do not use a
         // lazy detach or follow a replacement symlink at the final component.
-        if (linux.errno(linux.fchdir(parent)) != .SUCCESS or linux.errno(linux.umount2(name.ptr, c.UMOUNT_NOFOLLOW)) != .SUCCESS)
+        if (linux.errno(linux.fchdir(parent)) != .SUCCESS or linux.errno(linux.umount2(name.ptr, linux.UMOUNT_NOFOLLOW)) != .SUCCESS)
             return error.UnmountFailed;
 
         return;
@@ -316,7 +308,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
     if (item.tree >= 0 and sys.fstat(item.tree, &source) != .SUCCESS)
         return error.BindSourceFailed;
 
-    const file = item.tree >= 0 and source.mode & c.S_IFMT != c.S_IFDIR;
+    const file = item.tree >= 0 and !linux.S.ISDIR(source.mode);
     const target = try openEntry(parent, name.ptr, true, file, root_id);
 
     defer _ = linux.close(target);
@@ -325,16 +317,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
         return error.AlreadyMounted;
 
     if (item.tree >= 0) {
-        const flags: c_uint = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
-
-        const rc = linux.syscall5(
-            .move_mount,
-            @intCast(item.tree),
-            @intFromPtr(""),
-            @intCast(target),
-            @intFromPtr(""),
-            flags,
-        );
+        const rc = linux.move_mount(item.tree, "", target, "", sys.move_between_fds);
 
         if (linux.errno(rc) != .SUCCESS)
             return error.BindMountFailed;
@@ -366,7 +349,7 @@ test "live mount files accept single, array and wrapped OCI entries" {
 
         try std.testing.expectEqual(1, mounts.len);
         try std.testing.expectEqualStrings("/bundle/assets", std.mem.span(mounts[0].source.?));
-        try std.testing.expect(mounts[0].flags & c.MS_RDONLY != 0);
+        try std.testing.expect(mounts[0].flags & linux.MS.RDONLY != 0);
     }
 }
 

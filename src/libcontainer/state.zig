@@ -4,8 +4,6 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
-const c = @import("linux_c");
-
 pub const default_root = "/run/thorcon";
 pub const oci_version = "1.1.0";
 const max_state_bytes = 192 * 1024;
@@ -194,7 +192,7 @@ pub const Record = struct {
 // Owns a locked host-side directory. This is not a container rootfs FD.
 // Keep it open across load/modify/save. All CLI operations must honor it.
 pub const StateDir = struct {
-    fd: c_int,
+    fd: linux.fd_t,
     allocator: std.mem.Allocator,
     id: [:0]u8,
     path: [:0]u8,
@@ -220,7 +218,7 @@ pub const StateDir = struct {
             .EXIST => return error.ContainerAlreadyExists,
             else => |err| return fail("mkdirat state", err, error.CreateStateFailed),
         }
-        errdefer _ = linux.unlinkat(root_fd, id_z.ptr, c.AT_REMOVEDIR);
+        errdefer _ = linux.unlinkat(root_fd, id_z.ptr, linux.AT.REMOVEDIR);
 
         return openAt(allocator, root_fd, root, id);
     }
@@ -240,7 +238,7 @@ pub const StateDir = struct {
 
     fn openAt(
         allocator: std.mem.Allocator,
-        root_fd: c_int,
+        root_fd: linux.fd_t,
         root: []const u8,
         id: []const u8,
     ) !StateDir {
@@ -319,7 +317,7 @@ pub const StateDir = struct {
             else => |err| return fail("unlink state temp", err, error.WriteStateFailed),
         }
 
-        const rc = linux.openat(self.fd, "state.json.tmp", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        const rc = linux.openat(self.fd, "state.json.tmp", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(linux.mode_t, 0o600));
         const open_err = linux.errno(rc);
         if (open_err != .SUCCESS) return fail("open state temp", open_err, error.WriteStateFailed);
         const fd: linux.fd_t = @intCast(rc);
@@ -361,9 +359,7 @@ pub const StateDir = struct {
         const code = linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &info));
         if (code != .SUCCESS) return fail("fstat state.json", code, error.ReadStateFailed);
 
-        const kind = info.mode & @as(c.mode_t, @intCast(c.S_IFMT));
-
-        if (kind != @as(c.mode_t, @intCast(c.S_IFREG)) or
+        if (!linux.S.ISREG(info.mode) or
             info.uid != linux.geteuid() or (info.mode & 0o077) != 0)
             return error.InvalidStateFile;
 
@@ -403,7 +399,7 @@ pub const StateDir = struct {
     }
 };
 
-fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int {
+fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !linux.fd_t {
     if (!validAbsolutePath(root) or std.mem.eql(u8, root, "/"))
         return error.InvalidStateRoot;
 
@@ -438,7 +434,7 @@ fn openRoot(allocator: std.mem.Allocator, root: []const u8, create: bool) !c_int
     return fd;
 }
 
-fn checkPrivateDir(fd: c_int) !void {
+fn checkPrivateDir(fd: linux.fd_t) !void {
     var info: sys.Stat = undefined;
 
     const code = linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &info));
@@ -448,8 +444,8 @@ fn checkPrivateDir(fd: c_int) !void {
         return error.InsecureStateDirectory;
 }
 
-fn lockDir(fd: c_int) !void {
-    while (true) switch (linux.errno(linux.flock(fd, c.LOCK_EX))) {
+fn lockDir(fd: linux.fd_t) !void {
+    while (true) switch (linux.errno(linux.flock(fd, std.posix.LOCK.EX))) {
         .SUCCESS => return,
         .INTR => continue,
         else => |err| return fail("flock state", err, error.LockStateFailed),
@@ -548,7 +544,7 @@ fn readProcIdentity(pid: u32) !?ProcIdentity {
     return try parseProcStat(buffer[0..offset]);
 }
 
-fn readInto(fd: c_int, buffer: []u8) ![]u8 {
+fn readInto(fd: linux.fd_t, buffer: []u8) ![]u8 {
     var offset: usize = 0;
 
     while (offset < buffer.len) {
@@ -567,7 +563,7 @@ fn readInto(fd: c_int, buffer: []u8) ![]u8 {
     return buffer[0..offset];
 }
 
-fn writeAll(fd: c_int, bytes: []const u8) !void {
+fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
     var offset: usize = 0;
 
     while (offset < bytes.len) {
@@ -586,7 +582,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     }
 }
 
-fn syncFd(fd: c_int) !void {
+fn syncFd(fd: linux.fd_t) !void {
     while (true) switch (linux.errno(linux.fsync(fd))) {
         .SUCCESS => return,
         .INTR => continue,

@@ -2,7 +2,7 @@ const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
 
-const c = @import("linux_c");
+const linux = std.os.linux;
 
 pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args: anytype) !void {
     const allocator = init.gpa;
@@ -57,51 +57,11 @@ fn usage(io: std.Io) !void {
     );
 }
 
-const Signal = struct {
-    name: []const u8,
-    number: c_int,
-};
-
 pub fn resolveSignal(
     signal_item: ?[]const u8,
 ) !c_int {
     return parseSignal(signal_item orelse "TERM");
 }
-
-const signals = [_]Signal{
-    .{ .name = "HUP", .number = c.SIGHUP },
-    .{ .name = "INT", .number = c.SIGINT },
-    .{ .name = "QUIT", .number = c.SIGQUIT },
-    .{ .name = "ILL", .number = c.SIGILL },
-    .{ .name = "TRAP", .number = c.SIGTRAP },
-    .{ .name = "ABRT", .number = c.SIGABRT },
-    .{ .name = "IOT", .number = c.SIGABRT },
-    .{ .name = "BUS", .number = c.SIGBUS },
-    .{ .name = "FPE", .number = c.SIGFPE },
-    .{ .name = "KILL", .number = c.SIGKILL },
-    .{ .name = "USR1", .number = c.SIGUSR1 },
-    .{ .name = "SEGV", .number = c.SIGSEGV },
-    .{ .name = "USR2", .number = c.SIGUSR2 },
-    .{ .name = "PIPE", .number = c.SIGPIPE },
-    .{ .name = "ALRM", .number = c.SIGALRM },
-    .{ .name = "TERM", .number = c.SIGTERM },
-    .{ .name = "CHLD", .number = c.SIGCHLD },
-    .{ .name = "CLD", .number = c.SIGCHLD },
-    .{ .name = "CONT", .number = c.SIGCONT },
-    .{ .name = "STOP", .number = c.SIGSTOP },
-    .{ .name = "TSTP", .number = c.SIGTSTP },
-    .{ .name = "TTIN", .number = c.SIGTTIN },
-    .{ .name = "TTOU", .number = c.SIGTTOU },
-    .{ .name = "URG", .number = c.SIGURG },
-    .{ .name = "XCPU", .number = c.SIGXCPU },
-    .{ .name = "XFSZ", .number = c.SIGXFSZ },
-    .{ .name = "VTALRM", .number = c.SIGVTALRM },
-    .{ .name = "PROF", .number = c.SIGPROF },
-    .{ .name = "WINCH", .number = c.SIGWINCH },
-    .{ .name = "IO", .number = c.SIGIO },
-    .{ .name = "POLL", .number = c.SIGIO },
-    .{ .name = "SYS", .number = c.SIGSYS },
-};
 
 /// Accept ordinary Linux names, with or without SIG, case-insensitively,
 /// and decimal numbers in the same range accepted by runtime.killAt().
@@ -119,7 +79,7 @@ pub fn parseSignal(value: []const u8) !c_int {
         const number = std.fmt.parseInt(c_int, value, 10) catch
             return error.InvalidSignal;
 
-        if (number <= 0 or number >= c.NSIG)
+        if (number <= 0 or number >= linux.NSIG)
             return error.InvalidSignal;
 
         return number;
@@ -131,33 +91,32 @@ pub fn parseSignal(value: []const u8) !c_int {
     else
         value;
 
-    for (signals) |signal| {
-        if (std.ascii.eqlIgnoreCase(name, signal.name))
-            return signal.number;
-    }
+    // Linux aliases are declarations, not enum fields.
+    if (std.ascii.eqlIgnoreCase(name, "IOT")) return @backingInt(linux.SIG.ABRT);
+    if (std.ascii.eqlIgnoreCase(name, "CLD")) return @backingInt(linux.SIG.CHLD);
+    if (std.ascii.eqlIgnoreCase(name, "POLL")) return @backingInt(linux.SIG.IO);
 
-    // These names are architecture-dependent; include them when the
-    // Linux headers expose them. Real-time signals use numeric form.
-    if (comptime @hasDecl(c, "SIGSTKFLT")) {
-        if (std.ascii.eqlIgnoreCase(name, "STKFLT"))
-            return c.SIGSTKFLT;
-    }
-    if (comptime @hasDecl(c, "SIGPWR")) {
-        if (std.ascii.eqlIgnoreCase(name, "PWR"))
-            return c.SIGPWR;
+    inline for (std.enums.values(linux.SIG)) |sig| {
+        const tag = @tagName(sig);
+        // Zig 0.17 names the MIPS file-size signal XFZ.
+        const spelling = if (comptime std.mem.eql(u8, tag, "XFZ")) "XFSZ" else tag;
+        if (std.ascii.eqlIgnoreCase(name, spelling)) return @intCast(@backingInt(sig));
     }
 
     return error.InvalidSignal;
 }
 
 test "signals accept defaults, aliases and numbers" {
-    try std.testing.expectEqual(c.SIGTERM, try resolveSignal(null));
-    try std.testing.expectEqual(c.SIGINT, try parseSignal("sigInt"));
-    try std.testing.expectEqual(c.SIGKILL, try parseSignal("9"));
-    try std.testing.expectEqual(c.SIGABRT, try parseSignal("iot"));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.TERM)), try resolveSignal(null));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.INT)), try parseSignal("sigInt"));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.KILL)), try parseSignal("9"));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.ABRT)), try parseSignal("iot"));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.CHLD)), try parseSignal("SIGCLD"));
+    try std.testing.expectEqual(@as(c_int, @backingInt(linux.SIG.IO)), try parseSignal("poll"));
+    try std.testing.expectEqual(linux.NSIG - 1, try parseSignal(std.fmt.comptimePrint("{d}", .{linux.NSIG - 1})));
 }
 
 test "reject malformed or out-of-range signals" {
-    for ([_][]const u8{ "", "0", "-1", "9x", "999999999999", "65", "SIGUNKNOWN" }) |value|
+    for ([_][]const u8{ "", "0", "-1", "9x", "999999999999", std.fmt.comptimePrint("{d}", .{linux.NSIG}), "SIGUNKNOWN" }) |value|
         try std.testing.expectError(error.InvalidSignal, parseSignal(value));
 }

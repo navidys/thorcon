@@ -1,8 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-const c = @import("linux_c");
-
 pub const CredentialsError = error{
     InvalidUID,
     InvalidGID,
@@ -73,9 +71,7 @@ fn setSupplementaryGroups(
     );
 }
 
-fn setGID(gid: u32) CredentialsError!void {
-    const id: c.gid_t = @intCast(gid);
-
+fn setGID(id: linux.gid_t) CredentialsError!void {
     const err = linux.errno(linux.setresgid(id, id, id));
     if (err != .SUCCESS) {
         logErrno("setresgid", err);
@@ -84,9 +80,7 @@ fn setGID(gid: u32) CredentialsError!void {
     }
 }
 
-fn setUID(uid: u32) CredentialsError!void {
-    const id: c.uid_t = @intCast(uid);
-
+fn setUID(id: linux.uid_t) CredentialsError!void {
     const err = linux.errno(linux.setresuid(id, id, id));
     if (err != .SUCCESS) {
         logErrno("setresuid", err);

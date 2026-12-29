@@ -113,20 +113,20 @@ pub fn fromProcess(a: std.mem.Allocator, id: []const u8, data: []const u8) !Exec
 }
 
 const Identity = struct {
-    uid: c.uid_t,
-    gid: c.gid_t,
-    groups: []c.gid_t,
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+    groups: []linux.gid_t,
 };
 
 const ExecUser = struct {
-    uid: c.uid_t,
-    gid: ?c.gid_t,
+    uid: linux.uid_t,
+    gid: ?linux.gid_t,
 
     fn parse(value: []const u8) !ExecUser {
         var parts = std.mem.splitScalar(u8, value, ':');
-        const uid = try parseId(c.uid_t, parts.first());
+        const uid = try parseId(linux.uid_t, parts.first());
         const gid = if (parts.next()) |part|
-            try parseId(c.gid_t, part)
+            try parseId(linux.gid_t, part)
         else
             null;
 
@@ -158,7 +158,7 @@ const ExecUser = struct {
 };
 
 test "exec user overrides numeric IDs and drops inherited supplementary groups" {
-    var groups = [_]c.gid_t{ 10, 20 };
+    var groups = [_]linux.gid_t{ 10, 20 };
     var id = Identity{ .uid = 0, .gid = 42, .groups = &groups };
     (try ExecUser.parse("1000")).apply(&id);
     try std.testing.expectEqual(1000, id.uid);
@@ -176,19 +176,19 @@ test "exec user rejects malformed, reserved and overflowing IDs" {
 }
 
 const Target = struct {
-    pidfd: c_int = -1,
-    procfd: c_int = -1,
-    rootfd: c_int = -1,
-    cgfd: c_int = -1,
+    pidfd: linux.fd_t = -1,
+    procfd: linux.fd_t = -1,
+    rootfd: linux.fd_t = -1,
+    cgfd: linux.fd_t = -1,
     no_new_privileges: bool,
     seccomp: ?@import("seccomp.zig").Program = null,
-    label_proc: c_int = -1,
+    label_proc: linux.fd_t = -1,
     apparmor_command: ?[]const u8 = null,
     mapped_user: bool = false,
     uid_map: []const idmap.Entry = &.{},
     gid_map: []const idmap.Entry = &.{},
     groups_locked: bool = false,
-    ns_flags: c_int = c.CLONE_NEWNS | c.CLONE_NEWPID | c.CLONE_NEWIPC,
+    ns_flags: u32 = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWIPC,
     identity: Identity = undefined,
     capabilities: @import("capabilities.zig").Sets = .{},
     rlimits: []const rlimit.Limit = &.{},
@@ -236,8 +236,8 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     else
         null;
 
-    for ([_]c_int{ 0, 1, 2 }) |fd| {
-        if (linux.errno(linux.fcntl(fd, c.F_GETFD, 0)) != .SUCCESS)
+    for ([_]linux.fd_t{ 0, 1, 2 }) |fd| {
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .SUCCESS)
             return error.InvalidStdio;
     }
 
@@ -257,9 +257,9 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         if (linux.errno(linux.statx(0, "", linux.AT.EMPTY_PATH | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &info)) != .SUCCESS)
             return error.InvalidStdio;
 
-        const kind = info.mode & c.S_IFMT;
+        const kind = info.mode & linux.S.IFMT;
 
-        if (kind != c.S_IFIFO and kind != c.S_IFREG)
+        if (kind != linux.S.IFIFO and kind != linux.S.IFREG)
             return error.ExecInputNotSupported;
     }
 
@@ -283,7 +283,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
     defer closePair(&output);
 
-    var errors: [2]c_int = if (config.detach)
+    var errors: [2]linux.fd_t = if (config.detach)
         .{ -1, -1 }
     else
         try makePipe();
@@ -296,14 +296,14 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     }
 
     // Socketpair avoids SIGPIPE if the stage dies before release.
-    var gate: [2]c_int = .{ -1, -1 };
+    var gate: [2]linux.fd_t = .{ -1, -1 };
 
-    _ = try checked(linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &gate), "exec release socketpair", error.PipeFailed);
+    _ = try checked(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &gate), "exec release socketpair", error.PipeFailed);
 
     defer closePair(&gate);
     // Internal fd handoff channel; not the container's primary console
     // socket. Each exec gets its own fresh master/slave pair.
-    var tty_channel: [2]c_int = .{ -1, -1 };
+    var tty_channel: [2]linux.fd_t = .{ -1, -1 };
 
     defer closePair(&tty_channel);
 
@@ -330,7 +330,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
 
         tty_channel[1] = console.fd;
     } else if (config.tty) {
-        _ = try checked(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel), "exec PTY socketpair", error.PipeFailed);
+        _ = try checked(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &tty_channel), "exec PTY socketpair", error.PipeFailed);
     }
     const host_pid = linux.getpid();
 
@@ -440,9 +440,9 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         if (config.publishPid()) {
             // The stage still sees host PIDs. Publish the final child's PID
             // before releasing it, so conmon can track even a short command.
-            var child: c.pid_t = 0;
+            var child: linux.pid_t = 0;
 
-            if (linux.recvfrom(gate[1], @ptrCast(&child), @sizeOf(c.pid_t), c.MSG_WAITALL, null, null) != @sizeOf(c.pid_t) or child <= 0)
+            if (linux.recvfrom(gate[1], @ptrCast(&child), @sizeOf(linux.pid_t), linux.MSG.WAITALL, null, null) != @sizeOf(linux.pid_t) or child <= 0)
                 return error.ExecChildFailed;
 
             if (config.pidfd_socket) |socket|
@@ -521,23 +521,23 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         const groups = try readProc(a, t.procfd, "setgroups");
 
         t.groups_locked = std.mem.eql(u8, std.mem.trim(u8, groups, "\n"), "deny");
-        t.ns_flags |= c.CLONE_NEWUSER;
+        t.ns_flags |= linux.CLONE.NEWUSER;
     }
     // Inherited namespaces belong to the host user namespace.
     if (!try sameNamespace(t.procfd, "ns/uts", "/proc/self/ns/uts"))
-        t.ns_flags |= c.CLONE_NEWUTS;
+        t.ns_flags |= linux.CLONE.NEWUTS;
 
     if (!try sameNamespace(t.procfd, "ns/net", "/proc/self/ns/net"))
-        t.ns_flags |= c.CLONE_NEWNET;
+        t.ns_flags |= linux.CLONE.NEWNET;
 
     if (!try sameNamespace(t.procfd, "ns/cgroup", "/proc/self/ns/cgroup"))
-        t.ns_flags |= c.CLONE_NEWCGROUP;
+        t.ns_flags |= linux.CLONE.NEWCGROUP;
 
     // Hosts without CONFIG_TIME_NS expose no time namespace link.
-    switch (linux.errno(linux.access("/proc/self/ns/time", c.F_OK))) {
+    switch (linux.errno(linux.access("/proc/self/ns/time", linux.F_OK))) {
         .SUCCESS => {
             if (!try sameNamespace(t.procfd, "ns/time", "/proc/self/ns/time"))
-                t.ns_flags |= c.CLONE_NEWTIME;
+                t.ns_flags |= linux.CLONE.NEWTIME;
         },
         .NOENT => {},
         else => return error.ReadTargetFailed,
@@ -585,7 +585,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (apparmor) {
         try @import("config.zig").validateString(profile.?);
 
-        if (linux.errno(linux.access("/proc/self/attr/apparmor/exec", c.F_OK)) != .SUCCESS)
+        if (linux.errno(linux.access("/proc/self/attr/apparmor/exec", linux.F_OK)) != .SUCCESS)
             return error.ExecLsmUnsupported;
 
         t.apparmor_command = try std.fmt.allocPrint(a, "exec {s}", .{profile.?});
@@ -594,7 +594,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (selinux) {
         try @import("config.zig").validateString(requested.?);
 
-        if (linux.errno(linux.access("/sys/fs/selinux/enforce", c.F_OK)) != .SUCCESS)
+        if (linux.errno(linux.access("/sys/fs/selinux/enforce", linux.F_OK)) != .SUCCESS)
             return error.ExecLsmUnsupported;
     }
 
@@ -654,17 +654,17 @@ fn stage(
     config: ExecConfig,
     target: *Target,
     overrides: *const Environment,
-    gate: c_int,
-    out: c_int,
-    errout: c_int,
+    gate: linux.fd_t,
+    out: linux.fd_t,
+    errout: linux.fd_t,
     host_pid: c_int,
-    tty_socket: c_int,
+    tty_socket: linux.fd_t,
     tty_size: terminal.WindowSize,
     host_devpts: ?u64,
 ) noreturn {
     // This process never executes user code. It remains outside the
     // target PID namespace and supervises the actual exec child.
-    prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch |err| childFail("stage parent death signal", err);
+    prctl(.SET_PDEATHSIG, @backingInt(linux.SIG.KILL)) catch |err| childFail("stage parent death signal", err);
 
     if (linux.getppid() != host_pid) linux.exit_group(125);
 
@@ -680,8 +680,8 @@ fn stage(
 
     // Even interactive PTY exec must not pass host stdin to the child.
     if (!config.monitored() and (!config.interactive or config.tty)) {
-        const mode: c_int = if (config.detach) c.O_RDWR else c.O_RDONLY;
-        const fd: linux.fd_t = @intCast(childChecked(linux.open("/dev/null", @bitCast(@as(u32, @intCast(mode | c.O_CLOEXEC))), 0), "open /dev/null"));
+        const flags: linux.O = .{ .ACCMODE = if (config.detach) .RDWR else .RDONLY, .CLOEXEC = true };
+        const fd: linux.fd_t = @intCast(childChecked(linux.open("/dev/null", flags, 0), "open /dev/null"));
         _ = childChecked(linux.dup2(fd, 0), "exec stdin");
         _ = linux.close(fd);
     }
@@ -690,13 +690,13 @@ fn stage(
     if (!config.publishPid()) _ = linux.close(gate);
 
     if (config.detach)
-        prctl(c.PR_SET_PDEATHSIG, 0) catch |err| childFail("detach exec stage", err);
+        prctl(.SET_PDEATHSIG, 0) catch |err| childFail("detach exec stage", err);
 
     closeFd(&target.cgfd);
 
     // Join the verified namespaces atomically, including the user
     // namespace that owns the container's other namespaces.
-    _ = childChecked(linux.setns(target.pidfd, @intCast(target.ns_flags)), "setns(container pidfd)");
+    _ = childChecked(linux.setns(target.pidfd, target.ns_flags), "setns(container pidfd)");
 
     closeFd(&target.pidfd);
 
@@ -761,7 +761,7 @@ fn stage(
 
     if (config.publishPid()) {
         // Block the workload until the host has published its PID.
-        if (linux.sendto(gate, @ptrCast(&pid), @sizeOf(c.pid_t), c.MSG_NOSIGNAL, null, 0) != @sizeOf(c.pid_t)) {
+        if (linux.sendto(gate, @ptrCast(&pid), @sizeOf(linux.pid_t), linux.MSG.NOSIGNAL, null, 0) != @sizeOf(linux.pid_t)) {
             cancelAndReap(pid);
             linux.exit_group(125);
         }
@@ -785,8 +785,8 @@ fn stage(
     _ = linux.close(1);
     _ = linux.close(2);
     var child: ?c_int = pid;
-    var no_out: c_int = -1;
-    var no_err: c_int = -1;
+    var no_out: linux.fd_t = -1;
+    var no_err: linux.fd_t = -1;
     const code = supervise(pid, &child, &signals, &no_out, &no_err) catch {
         if (child) |p| cancelAndReap(p);
         linux.exit_group(125);
@@ -796,7 +796,7 @@ fn stage(
     linux.exit_group(code);
 }
 
-fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: c_int) noreturn {
+fn workload(config: ExecConfig, target: *const Target, life_fd: linux.fd_t, startup: linux.fd_t) noreturn {
     if (target.label_proc >= 0) {
         const label = target.apparmor_command orelse config.spec.?.selinuxLabel.?;
         const path: [*:0]const u8 = if (target.apparmor_command != null)
@@ -840,7 +840,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     target.capabilities.apply(id.uid) catch |err| childFail("apply exec capabilities", err);
 
     if (nnp)
-        prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch |err| childFail("exec no_new_privs", err);
+        prctl(.SET_NO_NEW_PRIVS, 1) catch |err| childFail("exec no_new_privs", err);
 
     if (config.spec) |spec| {
         if (spec.user.umask) |mask| _ = linux.syscall1(.umask, mask);
@@ -850,8 +850,8 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         // set*id can clear PR_SET_PDEATHSIG; set it after credential changes.
         // A parent outside this PID namespace appears as PPID 0, so use a
         // lifeline pipe to detect death between fork and this prctl call.
-        prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch |err| childFail("exec parent death signal", err);
-        var pfd: linux.pollfd = .{ .fd = life_fd, .events = c.POLLIN, .revents = 0 };
+        prctl(.SET_PDEATHSIG, @backingInt(linux.SIG.KILL)) catch |err| childFail("exec parent death signal", err);
+        var pfd: linux.pollfd = .{ .fd = life_fd, .events = linux.POLL.IN, .revents = 0 };
 
         if (linux.poll(@ptrCast(&pfd), 1, 0) != 0) linux.exit_group(125);
     }
@@ -898,7 +898,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     linux.exit_group(exit_code);
 }
 
-fn sendStatus(fd: c_int, code: u8) void {
+fn sendStatus(fd: linux.fd_t, code: u8) void {
     while (true) {
         const n = linux.write(fd, @ptrCast(&code), 1);
         if (n == 1) return;
@@ -908,7 +908,7 @@ fn sendStatus(fd: c_int, code: u8) void {
 
 // EOF before the ready byte means setup failed. After that byte, execvp
 // closes the writer on success or sends the failure status on return.
-fn detachedStatus(fd: c_int) !u8 {
+fn detachedStatus(fd: linux.fd_t) !u8 {
     var ready = false;
 
     while (true) {
@@ -941,15 +941,15 @@ test "detached startup distinguishes setup failure, exec success and exec failur
 }
 
 fn parseIdentity(a: std.mem.Allocator, status: []const u8) !Identity {
-    const uid = try effectiveId(c.uid_t, try field(status, "Uid:"));
-    const gid = try effectiveId(c.gid_t, try field(status, "Gid:"));
-    var groups: std.ArrayList(c.gid_t) = .empty;
+    const uid = try effectiveId(linux.uid_t, try field(status, "Uid:"));
+    const gid = try effectiveId(linux.gid_t, try field(status, "Gid:"));
+    var groups: std.ArrayList(linux.gid_t) = .empty;
     var tokens = std.mem.tokenizeAny(u8, try field(status, "Groups:"), " \t");
 
     while (tokens.next()) |value| {
-        const g = try std.fmt.parseInt(c.gid_t, value, 10);
+        const g = try std.fmt.parseInt(linux.gid_t, value, 10);
 
-        if (g == std.math.maxInt(c.gid_t))
+        if (g == std.math.maxInt(linux.gid_t))
             return error.InvalidProcIdentity;
 
         try groups.append(a, g);
@@ -1022,7 +1022,7 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
     return result.ptr;
 }
 
-fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
+fn readProc(a: std.mem.Allocator, dir: linux.fd_t, name: [*:0]const u8) ![]u8 {
     const fd: linux.fd_t = @intCast(try checked(linux.openat(dir, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0), "open proc/cgroup file", error.ReadTargetFailed));
 
     defer _ = linux.close(fd);
@@ -1050,7 +1050,7 @@ fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
     return data.toOwnedSlice(a);
 }
 
-fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
+fn readLabel(a: std.mem.Allocator, dir: linux.fd_t) !?[]const u8 {
     const rc = linux.openat(dir, "attr/current", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
@@ -1079,14 +1079,14 @@ fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
     }
 }
 
-fn checkFs(fd: c_int, magic: c_long) !void {
-    var fs: c.struct_statfs = undefined;
+fn checkFs(fd: linux.fd_t, magic: c_long) !void {
+    var fs: sys.Statfs = undefined;
 
     if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != magic)
         return error.InvalidFilesystem;
 }
 
-fn sameNamespace(dir: c_int, name: [*:0]const u8, self: [*:0]const u8) !bool {
+fn sameNamespace(dir: linux.fd_t, name: [*:0]const u8, self: [*:0]const u8) !bool {
     var lhs: sys.Stat = undefined;
     var rhs: sys.Stat = undefined;
 
@@ -1096,8 +1096,8 @@ fn sameNamespace(dir: c_int, name: [*:0]const u8, self: [*:0]const u8) !bool {
     return sys.device(lhs) == sys.device(rhs) and lhs.ino == rhs.ino;
 }
 
-fn ensureAlive(fd: c_int) !void {
-    var p: linux.pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+fn ensureAlive(fd: linux.fd_t) !void {
+    var p: linux.pollfd = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
 
     while (true) {
         const n = linux.poll(@ptrCast(&p), 1, 0);
@@ -1114,7 +1114,7 @@ fn ensureAlive(fd: c_int) !void {
     }
 }
 
-fn attach(fd: c_int, pid: c_int) !void {
+fn attach(fd: linux.fd_t, pid: c_int) !void {
     const procs: linux.fd_t = @intCast(try checked(linux.openat(fd, "cgroup.procs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0), "open cgroup.procs", error.CgroupAttachFailed));
 
     defer _ = linux.close(procs);
@@ -1133,11 +1133,11 @@ fn attach(fd: c_int, pid: c_int) !void {
     }
 }
 
-fn release(fd: c_int) !void {
+fn release(fd: linux.fd_t) !void {
     const token: u8 = 1;
 
     while (true) {
-        const n = linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0);
+        const n = linux.sendto(fd, @ptrCast(&token), 1, linux.MSG.NOSIGNAL, null, 0);
 
         if (n == 1) return;
 
@@ -1147,7 +1147,7 @@ fn release(fd: c_int) !void {
     }
 }
 
-fn receiveRelease(fd: c_int) !void {
+fn receiveRelease(fd: linux.fd_t) !void {
     var token: u8 = 0;
 
     while (true) {
@@ -1161,8 +1161,8 @@ fn receiveRelease(fd: c_int) !void {
     }
 }
 
-fn makePipe() ![2]c_int {
-    var fds: [2]c_int = undefined;
+fn makePipe() ![2]linux.fd_t {
+    var fds: [2]linux.fd_t = undefined;
 
     _ = try checked(linux.pipe2(&fds, .{ .CLOEXEC = true }), "pipe2", error.PipeFailed);
 
@@ -1175,10 +1175,10 @@ const nonblocking = monitor.nonblocking;
 const drain = monitor.drain;
 const superviseTty = monitor.superviseTty;
 
-fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout: *c_int) !u8 {
+fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *linux.fd_t, errout: *linux.fd_t) !u8 {
     while (true) {
         var status: c_int = 0;
-        const n = sys.waitpid(pid, &status, c.WNOHANG);
+        const n = sys.waitpid(pid, &status, linux.W.NOHANG);
 
         if (n == pid) {
             owned.* = null;
@@ -1200,9 +1200,9 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
         }
 
         var fds = [_]linux.pollfd{
-            .{ .fd = signals.signal_fd, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = out.*, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = signals.signal_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = out.*, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = errout.*, .events = linux.POLL.IN, .revents = 0 },
         };
         const ready = linux.poll(&fds, fds.len, 100);
 
@@ -1231,8 +1231,8 @@ fn decodeStatus(status: c_int) u8 {
     return @intCast(128 + sig);
 }
 
-fn prctl(option: usize, arg: usize) !void {
-    const raw = linux.syscall5(.prctl, option, arg, 0, 0, 0);
+fn prctl(option: linux.PR, arg: usize) !void {
+    const raw = linux.prctl(@backingInt(option), arg, 0, 0, 0);
 
     _ = try checked(raw, "prctl", error.CapabilityFailed);
 }
@@ -1240,7 +1240,7 @@ fn prctl(option: usize, arg: usize) !void {
 fn cancelAndReap(pid: c_int) void {
     // Only call for a child whose wait status has not been consumed.
     while (true) {
-        const n = sys.waitpid(pid, null, c.WNOHANG);
+        const n = sys.waitpid(pid, null, linux.W.NOHANG);
 
         if (n == pid) return;
 
@@ -1253,12 +1253,12 @@ fn cancelAndReap(pid: c_int) void {
     while (linux.errno(sys.waitpid(pid, null, 0)) == .INTR) {}
 }
 
-fn closeFd(fd: *c_int) void {
+fn closeFd(fd: *linux.fd_t) void {
     if (fd.* >= 0) _ = linux.close(fd.*);
     fd.* = -1;
 }
 
-fn closePair(fds: *[2]c_int) void {
+fn closePair(fds: *[2]linux.fd_t) void {
     closeFd(&fds[0]);
     closeFd(&fds[1]);
 }
@@ -1300,9 +1300,9 @@ test "effective credentials and status parsing" {
 
     const id = try parseIdentity(arena.allocator(), "Uid:\t0\t1000\t0\t1000\nGid:\t0\t1001\t0\t1001\nGroups:\t10 20\n");
 
-    try std.testing.expectEqual(@as(c.uid_t, 1000), id.uid);
-    try std.testing.expectEqual(@as(c.gid_t, 1001), id.gid);
-    try std.testing.expectEqualSlices(c.gid_t, &.{ 10, 20 }, id.groups);
+    try std.testing.expectEqual(@as(linux.uid_t, 1000), id.uid);
+    try std.testing.expectEqual(@as(linux.gid_t, 1001), id.gid);
+    try std.testing.expectEqualSlices(linux.gid_t, &.{ 10, 20 }, id.groups);
     try std.testing.expectEqual(@as(u8, 143), decodeStatus(15));
     try std.testing.expectEqual(@as(u8, 42), decodeStatus(42 << 8));
 }

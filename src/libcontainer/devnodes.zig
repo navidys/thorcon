@@ -1,16 +1,15 @@
 // OCI linux.devices creates filesystem entries, independently of cgroup access rules.
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
-const c = @import("linux_c");
 const rootfs = @import("rootfs.zig");
 const linux = std.os.linux;
 pub const Device = @import("ocispec").runtime.LinuxDevice;
 
-fn kind(d: Device) c.mode_t {
+fn kind(d: Device) linux.mode_t {
     return switch (d.type) {
-        .C, .U => c.S_IFCHR,
-        .B => c.S_IFBLK,
-        .P => c.S_IFIFO,
+        .C, .U => linux.S.IFCHR,
+        .B => linux.S.IFBLK,
+        .P => linux.S.IFIFO,
         .A => unreachable,
     };
 }
@@ -41,7 +40,7 @@ pub fn validate(list: []const Device) !void {
 }
 
 fn matches(d: Device, st: sys.Stat) bool {
-    if (st.mode & c.S_IFMT != kind(d) or sys.makeDev(st.rdev_major, st.rdev_minor) != number(d))
+    if (st.mode & linux.S.IFMT != kind(d) or sys.makeDev(st.rdev_major, st.rdev_minor) != number(d))
         return false;
 
     if (d.fileMode) |mode|
@@ -58,16 +57,11 @@ fn matches(d: Device, st: sys.Stat) bool {
 
 pub const Node = struct {
     device: Device,
-    tree: c_int = -1,
+    tree: linux.fd_t = -1,
 
     // Pin and inspect the actual mount, never chmod or chown a host device.
     pub fn pin(self: *Node, source: [*:0]const u8) !void {
-        const tree = linux.syscall3(
-            .open_tree,
-            @as(usize, @bitCast(@as(isize, c.AT_FDCWD))),
-            @intFromPtr(source),
-            @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC),
-        );
+        const tree = sys.openTree(linux.AT.FDCWD, source, sys.clone_tree_flags);
 
         if (linux.errno(tree) != .SUCCESS)
             return error.RootlessDeviceUnavailable;
@@ -88,7 +82,7 @@ pub const Node = struct {
         try self.installAt(root);
     }
 
-    fn installAt(self: Node, root: c_int) !void {
+    fn installAt(self: Node, root: linux.fd_t) !void {
         const d = self.device;
         var buf: [4096]u8 = undefined;
         var parts = std.mem.splitScalar(u8, d.path[1..], '/');
@@ -118,7 +112,7 @@ pub const Node = struct {
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
         var st: sys.Stat = undefined;
 
-        const stat_err = sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW);
+        const stat_err = sys.fstatat(dir, name.ptr, &st, linux.AT.SYMLINK_NOFOLLOW);
         if (stat_err == .SUCCESS) {
             if (!matches(d, st))
                 return error.DeviceMismatch;
@@ -130,22 +124,13 @@ pub const Node = struct {
             return error.DeviceCreationFailed;
 
         if (self.tree >= 0) {
-            const fd_rc = linux.openat(dir, name.ptr, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true, .ACCMODE = .WRONLY }, @as(c.mode_t, 0o600));
+            const fd_rc = linux.openat(dir, name.ptr, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true, .ACCMODE = .WRONLY }, @as(linux.mode_t, 0o600));
             if (linux.errno(fd_rc) != .SUCCESS) return error.DeviceCreationFailed;
             const fd: linux.fd_t = @intCast(fd_rc);
 
             defer _ = linux.close(fd);
 
-            const empty: [*:0]const u8 = "";
-
-            const rc = linux.syscall5(
-                .move_mount,
-                @intCast(self.tree),
-                @intFromPtr(empty),
-                @intCast(fd),
-                @intFromPtr(empty),
-                @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH),
-            );
+            const rc = linux.move_mount(self.tree, "", fd, "", sys.move_between_fds);
 
             if (linux.errno(rc) != .SUCCESS)
                 return error.MountFailed;
@@ -164,21 +149,22 @@ pub const Node = struct {
             return error.DeviceCreationFailed;
 
         if (d.uid != null or d.gid != null) {
-            if (linux.errno(linux.fchownat(dir, name.ptr, d.uid orelse std.math.maxInt(u32), d.gid orelse std.math.maxInt(u32), c.AT_SYMLINK_NOFOLLOW)) != .SUCCESS)
+            if (linux.errno(linux.fchownat(dir, name.ptr, d.uid orelse std.math.maxInt(u32), d.gid orelse std.math.maxInt(u32), linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS)
                 return error.DeviceOwnershipFailed;
         }
 
-        if (sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != .SUCCESS or !matches(d, st))
+        if (sys.fstatat(dir, name.ptr, &st, linux.AT.SYMLINK_NOFOLLOW) != .SUCCESS or !matches(d, st))
             return error.DeviceMismatch;
     }
 };
 
 test "device validation rejects invalid numbers, types, duplicate and unsafe paths" {
+    const c = @import("linux_c");
     var d = Device{ .path = "/dev/test", .type = .B, .major = 8, .minor = 666 };
 
     try validate(&.{d});
     try std.testing.expectEqual(c.thorcon_makedev(8, 666), number(d));
-    try std.testing.expectEqual(@as(c.mode_t, c.S_IFBLK), kind(d));
+    try std.testing.expectEqual(@as(linux.mode_t, linux.S.IFBLK), kind(d));
     try std.testing.expectError(error.DuplicateDevice, validate(&.{ d, d }));
     d.minor = 1 << 20;
     try std.testing.expectError(error.InvalidDevice, validate(&.{d}));
@@ -189,7 +175,7 @@ test "device validation rejects invalid numbers, types, duplicate and unsafe pat
     d.type = .A;
     try std.testing.expectError(error.InvalidDevice, validate(&.{d}));
     d.type = .U;
-    try std.testing.expectEqual(@as(c.mode_t, c.S_IFCHR), kind(d));
+    try std.testing.expectEqual(@as(linux.mode_t, linux.S.IFCHR), kind(d));
 
     for ([_][]const u8{ "dev/test", "/dev/../file", "/dev/./test", "/dev/test\x00x" }) |path| {
         d.path = path;
@@ -216,8 +202,8 @@ test "FIFO creation respects mode and ownership and rejects conflicting entries 
     try node.installAt(fd);
     var st: sys.Stat = undefined;
 
-    try std.testing.expectEqual(linux.E.SUCCESS, sys.fstatat(fd, "dev/nested/test3", &st, c.AT_SYMLINK_NOFOLLOW));
-    try std.testing.expectEqual(@as(c.mode_t, c.S_IFIFO | 0o660), st.mode);
+    try std.testing.expectEqual(linux.E.SUCCESS, sys.fstatat(fd, "dev/nested/test3", &st, linux.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectEqual(@as(linux.mode_t, linux.S.IFIFO | 0o660), st.mode);
     node.device.fileMode = 0o600;
     try std.testing.expectError(error.DeviceMismatch, node.installAt(fd));
     try std.testing.expectEqual(0, linux.symlinkat("dev", fd, "alias"));

@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("linux_c");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 const NamespaceConfig = @import("namespace.zig").NamespaceConfig;
@@ -116,7 +115,7 @@ fn domainName(entries: Settings) ?[]const u8 {
 
 // Pin the runtime's procfs before setns. Resolve individual files only
 // after clone so the kernel selects the child's namespace-specific tables.
-pub fn openProc(settings: ?Settings) !c_int {
+pub fn openProc(settings: ?Settings) !linux.fd_t {
     const entries = settings orelse return -1;
 
     if (entries.map.count() == 0 or (entries.map.count() == 1 and domainName(entries) != null))
@@ -128,7 +127,7 @@ pub fn openProc(settings: ?Settings) !c_int {
 
     errdefer _ = linux.close(fd);
 
-    var fs: c.struct_statfs = undefined;
+    var fs: sys.Statfs = undefined;
 
     if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != 0x9fa0)
         return error.InvalidProcfs;
@@ -136,12 +135,12 @@ pub fn openProc(settings: ?Settings) !c_int {
     return fd;
 }
 
-fn write(proc: c_int, name: []const u8, value: []const u8) !void {
+fn write(proc: linux.fd_t, name: []const u8, value: []const u8) !void {
     var buf: [max_path]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "sys/{s}", .{name}, 0);
-    const how = c.struct_open_how{
-        .flags = c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW,
-        .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_SYMLINKS | c.RESOLVE_NO_XDEV,
+    const how = sys.OpenHow{
+        .flags = sys.openBits(.{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }),
+        .resolve = sys.RESOLVE.BENEATH | sys.RESOLVE.NO_SYMLINKS | sys.RESOLVE.NO_XDEV,
     };
     const result = sys.openat2(proc, path.ptr, &how);
     const err = linux.errno(result);
@@ -152,7 +151,7 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
         return error.OpenSysctlFailed;
     }
 
-    const fd: c_int = @intCast(result);
+    const fd: linux.fd_t = @intCast(result);
 
     defer _ = linux.close(fd);
 
@@ -171,7 +170,7 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
     }
 }
 
-pub fn apply(proc: c_int, settings: Settings) !void {
+pub fn apply(proc: linux.fd_t, settings: Settings) !void {
     // Changing ip_forward can reset other IPv4 settings.
     const forward = "net/ipv4/ip_forward";
 

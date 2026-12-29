@@ -195,7 +195,7 @@ fn emitRules(buf: []Insn, offset: usize, rules: []const Rule) !usize {
 }
 
 // The cgroup holds the attachment after close and releases it on removal.
-pub fn attach(fd: c_int, rules: []const Rule) !void {
+pub fn attach(fd: linux.fd_t, rules: []const Rule) !void {
     var buffer: [4096 + 4 * defaults.len + 2]Insn = undefined;
     const program = try compile(&buffer, rules);
     const prog_fd = try bpf.prog_load(.cgroup_device, program, null, "GPL", 0, 0);

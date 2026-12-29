@@ -1,6 +1,5 @@
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
-const c = @import("linux_c");
 const Hook = @import("ocispec").runtime.Hook;
 const config = @import("config.zig");
 const state = @import("state.zig");
@@ -54,7 +53,7 @@ pub fn createRuntime(allocator: std.mem.Allocator, hooks: []const Hook, input: s
 
 pub const Container = struct {
     list: []const Hook,
-    files: []const c_int,
+    files: []const linux.fd_t,
     input: state.OciState,
     ready: *const sync.ReadyPair,
 
@@ -68,8 +67,8 @@ pub const Container = struct {
 };
 
 // Resolve executables before joining or creating any container namespaces.
-pub fn openFiles(a: std.mem.Allocator, list: []const Hook) ![]c_int {
-    const files = try a.alloc(c_int, list.len);
+pub fn openFiles(a: std.mem.Allocator, list: []const Hook) ![]linux.fd_t {
+    const files = try a.alloc(linux.fd_t, list.len);
     var count: usize = 0;
 
     errdefer closeFiles(a, files, count);
@@ -89,12 +88,12 @@ pub fn openFiles(a: std.mem.Allocator, list: []const Hook) ![]c_int {
     return files;
 }
 
-pub fn closeFiles(a: std.mem.Allocator, files: []c_int, count: usize) void {
+pub fn closeFiles(a: std.mem.Allocator, files: []linux.fd_t, count: usize) void {
     for (files[0..count]) |fd| _ = linux.close(fd);
     a.free(files);
 }
 
-fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciState, stage: Stage, files: ?[]const c_int) !void {
+fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciState, stage: Stage, files: ?[]const linux.fd_t) !void {
     // OCI 1.3 changed poststart failure from warn-and-continue to fatal.
     const warn_only = if (stage == .poststart) blk: {
         const version = try std.SemanticVersion.parse(input.ociVersion);
@@ -122,7 +121,7 @@ fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciSt
     }
 }
 
-fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: []const u8, executable: ?c_int) !void {
+fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: []const u8, executable: ?linux.fd_t) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
 
     defer arena.deinit();
@@ -139,7 +138,7 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 
     // A separate anonymous file per hook avoids blocking on a full pipe
     // when a hook ignores stdin or the annotations are large.
-    const fd_rc = linux.memfd_create("oci-state", c.MFD_CLOEXEC);
+    const fd_rc = linux.memfd_create("oci-state", linux.MFD.CLOEXEC);
     if (linux.errno(fd_rc) != .SUCCESS) return error.HookInputFailed;
     const fd: linux.fd_t = @intCast(fd_rc);
 
@@ -159,7 +158,7 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
         remaining = remaining[n..];
     }
 
-    if (linux.errno(linux.lseek(fd, 0, c.SEEK_SET)) != .SUCCESS)
+    if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS)
         return error.HookInputFailed;
 
     const pid_rc = linux.fork();
@@ -167,7 +166,7 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
     const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (linux.errno(linux.setpgid(0, 0)) != .SUCCESS or linux.errno(linux.dup2(fd, 0)) != .SUCCESS or linux.errno(linux.fcntl(0, c.F_SETFD, 0)) != .SUCCESS)
+        if (linux.errno(linux.setpgid(0, 0)) != .SUCCESS or linux.errno(linux.dup2(fd, 0)) != .SUCCESS or linux.errno(linux.fcntl(0, linux.F.SETFD, 0)) != .SUCCESS)
             linux.exit_group(126);
 
         process.prepareContext(cwd, 0) catch linux.exit_group(126);
@@ -177,7 +176,7 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
         if (executable) |file| {
             const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
             // A shebang interpreter needs the script descriptor after exec.
-            if (linux.errno(exec_rc) == .NOENT and linux.errno(linux.fcntl(file, c.F_SETFD, 0)) == .SUCCESS)
+            if (linux.errno(exec_rc) == .NOENT and linux.errno(linux.fcntl(file, linux.F.SETFD, 0)) == .SUCCESS)
                 _ = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
         } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(std.c.environ));
         linux.exit_group(127);
@@ -205,7 +204,7 @@ fn wait(pid: c_int, timeout: ?i64) !c_int {
         if (linux.errno(rc) != .SUCCESS)
             return error.HookWaitFailed;
 
-        const fd: c_int = @intCast(rc);
+        const fd: linux.fd_t = @intCast(rc);
 
         defer _ = linux.close(fd);
 
