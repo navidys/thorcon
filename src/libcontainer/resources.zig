@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 const std = @import("std");
 
 // Map the OCI shares range onto cgroup v2's 1..10000 weight range.

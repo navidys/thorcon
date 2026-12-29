@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+SPDX-License-Identifier: MIT
+-->
+
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Build](https://github.com/navidys/thorcon/workflows/build/badge.svg)
 [![codecov](https://codecov.io/gh/navidys/thorcon/branch/main/graph/badge.svg)](https://codecov.io/gh/navidys/thorcon)

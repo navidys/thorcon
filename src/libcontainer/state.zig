@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 // Thorcon: persistent host-side OCI container state.
 // Linux, Zig 0.17.1, link libc (-lc).
 const std = @import("std");

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 pub const capabilities = @import("capabilities.zig");
 pub const cgroup = @import("cgroup.zig");
 pub const config = @import("config.zig");

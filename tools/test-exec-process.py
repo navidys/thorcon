@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Exercise OCI process files as a regular user or root after zig build."""
 
 import json

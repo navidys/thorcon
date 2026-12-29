@@ -1,6 +1,30 @@
+<!--
+SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+SPDX-License-Identifier: MIT
+-->
+
 # Contributing To THORCON
 
 We'd love your contribution on the project!
+
+## SPDX headers
+
+Run `make test.spdx` before submitting changes. The check also runs in
+`make validate` and GitHub Actions. It covers tracked and new, unignored
+first-party source, scripts, configuration, and documentation.
+
+Use the file's comment syntax and the appropriate copyright holder and year.
+For example, a Zig source file starts with
+
+```zig
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+```
+
+Keep shebangs and issue template front matter first. Use an HTML comment
+for Markdown. For JSON, PNG, SVG and draw.io files, place the two tags
+without comment markers in an adjacent file named `<filename>.license`.
+The license text, upstream patches and Git submodules are outside this check.
 
 ## Developer Certificate of Origin
 

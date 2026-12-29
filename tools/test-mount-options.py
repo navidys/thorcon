@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Run after zig build, as a regular user or as root in a private mount namespace."""
 
 import json

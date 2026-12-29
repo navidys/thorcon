@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+# SPDX-License-Identifier: MIT
+
 """Check runtime logging after zig build. Run as a regular user or root."""
 
 from datetime import datetime

@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+SPDX-License-Identifier: MIT
+-->
+
 # Thorcon vs crun vs youki vs runc
 
 This comparison covers the Thorcon source and the other Linux runtimes. It draws on CLI help, generated OCI specifications, reported features, and upstream implementations.

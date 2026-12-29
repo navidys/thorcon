@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 const std = @import("std");
 const identity = @import("identity.zig");
 const idmap = @import("idmap.zig");

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Navid Yaghoobi
+// SPDX-License-Identifier: MIT
+
 const oci = @import("ocispec").runtime;
 const resource = @import("resources.zig");
 const std = @import("std");
