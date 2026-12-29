@@ -1,7 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const oci = @import("ocispec").runtime;
-const Header = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
+const sys = @import("linux_syscalls.zig");
 const Data = linux.cap_user_data_t;
 
 // The OCI enum is alphabetical. Linux assigns stable numeric bit positions.
@@ -127,7 +127,7 @@ pub const Sets = struct {
         try control(.CAP_AMBIENT, linux.PR.CAP_AMBIENT_CLEAR_ALL, 0);
 
         // Inheritable additions are constrained by the original bounding set.
-        var header: Header = .{};
+        var header: sys.CapHeader = .{};
         var data: [2]Data = undefined;
 
         try check("capget", linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&data)));
@@ -175,7 +175,7 @@ pub const Sets = struct {
 };
 
 fn set(data: *const [2]Data) !void {
-    const header: Header = .{};
+    const header: sys.CapHeader = .{};
 
     try check("capset", linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(data)));
 }

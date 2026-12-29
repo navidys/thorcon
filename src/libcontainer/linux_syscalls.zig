@@ -2,6 +2,48 @@
 const linux = @import("std").os.linux;
 const builtin = @import("builtin");
 
+// Filesystem identifiers from linux/magic.h for statfs.f_type.
+pub const CGROUP2_SUPER_MAGIC = 0x63677270;
+pub const DEVPTS_SUPER_MAGIC = 0x1cd1;
+pub const NSFS_MAGIC = 0x6e736673;
+pub const PROC_SUPER_MAGIC = 0x9fa0;
+pub const TMPFS_MAGIC = 0x01021994;
+
+/// Linux clone3(2) version 0. Later fields are omitted.
+pub const CloneArgs = extern struct {
+    flags: u64 = 0,
+    pidfd: u64 = 0,
+    child_tid: u64 = 0,
+    parent_tid: u64 = 0,
+    exit_signal: u64 = 0,
+    stack: u64 = 0,
+    stack_size: u64 = 0,
+    tls: u64 = 0,
+};
+
+/// Linux capability ABI v3. Zig 0.17.1 uses usize for the kernel's int PID.
+pub const CapHeader = extern struct {
+    version: u32 = 0x20080522,
+    pid: linux.pid_t = 0,
+};
+
+/// Linux sock_fprog points to a sequence of 8-byte classic BPF instructions.
+pub const SockFprog = extern struct {
+    len: u16,
+    filter: [*]const u64,
+};
+
+comptime {
+    if (@sizeOf(CloneArgs) != 64 or @offsetOf(CloneArgs, "parent_tid") != 24)
+        @compileError("Unexpected clone_args version 0 layout");
+
+    if (@sizeOf(CapHeader) != 8 or @offsetOf(CapHeader, "pid") != 4)
+        @compileError("Unexpected capability header layout");
+
+    if (@offsetOf(SockFprog, "filter") != @sizeOf(usize) or @sizeOf(SockFprog) != 2 * @sizeOf(usize))
+        @compileError("Unexpected sock_fprog layout");
+}
+
 // These LP64 targets use the Linux asm-generic/statfs.h layout.
 // Keep the target headers for other ABIs, including 32-bit variants.
 pub const Statfs = if (@sizeOf(usize) == 8 and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64))
@@ -263,7 +305,7 @@ test "statfs and fstatfs agree on procfs type and mount flags" {
     var fd_info: Statfs = undefined;
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(statfs("/proc", &path_info)));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fstatfs(fd, &fd_info)));
-    try std.testing.expectEqual(0x9fa0, path_info.f_type);
+    try std.testing.expectEqual(PROC_SUPER_MAGIC, path_info.f_type);
     try std.testing.expectEqual(path_info.f_type, fd_info.f_type);
     try std.testing.expectEqual(path_info.f_flags, fd_info.f_flags);
     try std.testing.expect(path_info.f_bsize > 0);

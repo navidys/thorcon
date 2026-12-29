@@ -133,7 +133,7 @@ pub fn delegate(bus: Bus, pid: linux.pid_t, requested: ?Scope, buffer: []u8) ![:
             const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
             var info: sys.Statfs = undefined;
 
-            if (linux.errno(sys.statfs(dir.ptr, &info)) != .SUCCESS or info.f_type != 0x63677270)
+            if (linux.errno(sys.statfs(dir.ptr, &info)) != .SUCCESS or info.f_type != sys.CGROUP2_SUPER_MAGIC)
                 return error.CgroupV2Required;
 
             if (linux.errno(linux.access(dir.ptr, linux.W_OK)) == .SUCCESS) return dir;

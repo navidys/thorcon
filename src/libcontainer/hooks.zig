@@ -171,14 +171,14 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 
         process.prepareContext(cwd, 0) catch linux.exit_group(126);
 
-        if (envp) |env| std.c.environ = env;
+        const hook_env = if (envp) |env| env.ptr else std.c.environ;
 
         if (executable) |file| {
-            const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+            const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(hook_env), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
             // A shebang interpreter needs the script descriptor after exec.
             if (linux.errno(exec_rc) == .NOENT and linux.errno(linux.fcntl(file, linux.F.SETFD, 0)) == .SUCCESS)
-                _ = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
-        } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(std.c.environ));
+                _ = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(hook_env), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+        } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(hook_env));
         linux.exit_group(127);
     }
 

@@ -1,4 +1,4 @@
-// src/libcontainer/exec.zig — Linux exec, Zig 0.17.1, libc.
+// src/libcontainer/exec.zig — Linux exec, Zig 0.17.1.
 // Foreground commands with optional input or PTY, and detached commands.
 // Inherit the container process environment and effective credentials.
 const std = @import("std");
@@ -10,11 +10,6 @@ const rlimit = @import("rlimit.zig");
 const state = @import("state.zig");
 const process = @import("process.zig");
 const terminal = @import("terminal.zig");
-
-const c = @import("linux_c");
-const libc = struct {
-    extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]?[*:0]u8) c_int;
-};
 
 const oci = @import("ocispec").runtime;
 
@@ -350,7 +345,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         if (rec.status != .running)
             return error.ContainerNotRunning;
 
-        var target = try openTarget(a, rec, &overrides, config.spec);
+        var target = try openTarget(a, rec, &overrides, config.spec, config.tty);
 
         defer target.deinit();
 
@@ -379,7 +374,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
             }
 
             if (spec.rlimits) |limits| target.rlimits = limits;
-            target.envp = try parseEnvironment(a, "", &overrides);
+            target.envp = try parseEnvironment(a, "", &overrides, config.tty);
         }
 
         if (user) |override| {
@@ -485,7 +480,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     return code;
 }
 
-fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment, spec: ?oci.Process) !Target {
+fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Environment, spec: ?oci.Process, tty: bool) !Target {
     var t: Target = .{ .rlimits = rec.rlimits, .no_new_privileges = rec.no_new_privileges };
 
     errdefer t.deinit();
@@ -505,7 +500,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     t.procfd = @intCast(try checked(linux.open(path.ptr, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0), "open container proc directory", error.ProcessNotFound));
 
-    try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
+    try checkFs(t.procfd, sys.PROC_SUPER_MAGIC);
 
     const unprivileged = linux.geteuid() != 0;
 
@@ -601,7 +596,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (selinux or apparmor) {
         t.label_proc = @intCast(try checked(linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0), "open host proc", error.ReadTargetFailed));
 
-        try checkFs(t.label_proc, 0x9fa0);
+        try checkFs(t.label_proc, sys.PROC_SUPER_MAGIC);
     } else if (host_label) |label| {
         if (target_label == null or !std.mem.eql(u8, label, target_label.?))
             return error.ExecLsmUnsupported;
@@ -621,7 +616,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     // Do not inherit the host environment; snapshot the running init's
     // original environment. /proc/PID/environ is NUL-delimited.
     if (!t.mapped_user and spec == null)
-        t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides);
+        t.envp = try parseEnvironment(a, try readProc(a, t.procfd, "environ"), overrides, tty);
 
     if (t.mapped_user) {
         t.identity.uid = try idmap.containerId(t.uid_map, t.identity.uid);
@@ -708,7 +703,7 @@ fn stage(
         const a = env_arena.allocator();
         const env = readProc(a, target.procfd, "environ") catch |err| childFail("read init environment", err);
 
-        target.envp = parseEnvironment(a, env, overrides) catch |err| childFail("parse init environment", err);
+        target.envp = parseEnvironment(a, env, overrides, config.tty) catch |err| childFail("parse init environment", err);
     }
     closeFd(&target.procfd);
 
@@ -869,13 +864,6 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: linux.fd_t, star
         std.log.err("exec process preparation: {s}", .{@errorName(e)});
         linux.exit_group(125);
     };
-    std.c.environ = proc.envp;
-    // Set a conservative terminal type only if PID1 did not specify one.
-    if (config.tty and c.setenv("TERM", "xterm", 0) != 0) {
-        std.log.err("setenv(TERM): errno={t}", .{libcErrno()});
-        linux.exit_group(125);
-    }
-
     if (nnp) {
         if (target.seccomp) |filter|
             filter.install() catch |err| childFail("install exec seccomp", err);
@@ -890,8 +878,7 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: linux.fd_t, star
 
         sendStatus(startup, 0);
     }
-    _ = libc.execvp(proc.path, proc.argv);
-    const err = libcErrno();
+    const err = process.execvp(proc);
     const exit_code: u8 = if (err == .NOENT) 127 else 126;
     if (config.detach) sendStatus(startup, exit_code);
     std.log.err("execvp({s}): errno={t}", .{ proc.path, err });
@@ -1000,13 +987,18 @@ fn environmentOverrides(a: std.mem.Allocator, entries: []const []const u8) !Envi
     return result;
 }
 
-fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const Environment) ![*:null]?[*:0]u8 {
+fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const Environment, tty: bool) ![*:null]?[*:0]u8 {
     var items: std.ArrayList(?[*:0]u8) = .empty;
+    var needs_term = tty and !overrides.contains("TERM");
     var it = std.mem.splitScalar(u8, bytes, 0);
 
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
         const sep = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidEnvironment;
+
+        if (std.mem.eql(u8, entry[0..sep], "TERM"))
+            needs_term = false;
+
         // Remove every inherited copy so getenv and execvp see the override.
         if (overrides.contains(entry[0..sep])) continue;
         try items.append(a, (try a.dupeSentinel(u8, entry, 0)).ptr);
@@ -1015,6 +1007,9 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
     for (overrides.values()) |entry| {
         try items.append(a, (try a.dupeSentinel(u8, entry, 0)).ptr);
     }
+
+    if (needs_term)
+        try items.append(a, (try a.dupeSentinel(u8, "TERM=xterm", 0)).ptr);
 
     const result = try a.allocSentinel(?[*:0]u8, items.items.len, null);
     @memcpy(result, items.items);
@@ -1263,11 +1258,6 @@ fn closePair(fds: *[2]linux.fd_t) void {
     closeFd(&fds[1]);
 }
 
-// Only libc calls (setenv and execvp) report failure through thread-local errno.
-fn libcErrno() linux.E {
-    return @fromBackingInt(@intCast(std.c._errno().*));
-}
-
 fn checked(rc: usize, op: []const u8, failure: anyerror) !usize {
     const err = linux.errno(rc);
     if (err != .SUCCESS) return failed(op, err, failure);
@@ -1314,7 +1304,7 @@ test "exec environment replaces duplicates and preserves empty values and equals
 
     const a = arena.allocator();
     const overrides = try environmentOverrides(a, &.{ "PATH=/first", "EMPTY=", "PATH=/last", "TOKEN=a=b" });
-    const env = try parseEnvironment(a, "PATH=/bin\x00PATH_EXT=keep\x00PATH=/other\x00", &overrides);
+    const env = try parseEnvironment(a, "PATH=/bin\x00PATH_EXT=keep\x00PATH=/other\x00", &overrides, false);
     const expected = [_][]const u8{ "PATH_EXT=keep", "PATH=/last", "EMPTY=", "TOKEN=a=b" };
 
     for (expected, 0..) |entry, i| try std.testing.expectEqualStrings(entry, std.mem.span(env[i].?));
@@ -1439,4 +1429,21 @@ test "detached status distinguishes read failure from EOF" {
     var pipe = try makePipe();
     defer closePair(&pipe);
     try std.testing.expectError(error.ReadExecStatusFailed, detachedStatus(pipe[1]));
+}
+
+test "PTY defaults TERM only when absent from the merged environment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty: Environment = .empty;
+    const overrides = try environmentOverrides(a, &.{"TERM="});
+    const plain = try parseEnvironment(a, "", &empty, false);
+    try std.testing.expect(plain[0] == null);
+    const tty = try parseEnvironment(a, "", &empty, true);
+    try std.testing.expectEqualStrings("TERM=xterm", std.mem.span(tty[0].?));
+    const inherited = try parseEnvironment(a, "TERM=vt100", &empty, true);
+    try std.testing.expectEqualStrings("TERM=vt100", std.mem.span(inherited[0].?));
+    const explicit = try parseEnvironment(a, "TERM=vt100", &overrides, true);
+    try std.testing.expectEqualStrings("TERM=", std.mem.span(explicit[0].?));
+    try std.testing.expect(tty[1] == null and inherited[1] == null and explicit[1] == null);
 }

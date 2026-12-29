@@ -2,10 +2,16 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 const sc = linux.SECCOMP;
-const c = @import("linux_c");
+const c = @import("seccomp_c");
 const oci = @import("ocispec").runtime;
 
 const allowed_flags: u32 = sc.FILTER_FLAG.LOG | sc.FILTER_FLAG.TSYNC | sc.FILTER_FLAG.SPEC_ALLOW;
+
+pub fn libraryVersion(buf: []u8) ![]const u8 {
+    const lib = c.seccomp_version()[0];
+
+    return std.fmt.bufPrint(buf, "{d}.{d}.{d}", .{ lib.major, lib.minor, lib.micro });
+}
 
 // One native-endian word per classic BPF instruction. Keep the exact program
 // in private state so exec never trusts a mutable bundle or recompiles rules.
@@ -14,10 +20,10 @@ pub const Program = struct {
     flags: u32,
 
     pub fn install(self: Program) !void {
-        if (self.instructions.len == 0 or self.instructions.len > 4096 or self.flags & ~allowed_flags != 0)
+        if (self.instructions.len == 0 or self.instructions.len > linux.BPF.MAXINSNS or self.flags & ~allowed_flags != 0)
             return error.InvalidSeccompProgram;
 
-        const filter = extern struct { len: u16, filter: [*]const u64 }{
+        const filter = sys.SockFprog{
             .len = @intCast(self.instructions.len),
             .filter = self.instructions.ptr,
         };
@@ -164,7 +170,7 @@ pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program
 
     var bytes: usize = 0;
 
-    if (c.seccomp_export_bpf_mem(ctx, null, &bytes) != 0 or bytes == 0 or bytes % 8 != 0 or bytes / 8 > 4096)
+    if (c.seccomp_export_bpf_mem(ctx, null, &bytes) != 0 or bytes == 0 or bytes % 8 != 0 or bytes / 8 > linux.BPF.MAXINSNS)
         return error.InvalidSeccompProgram;
 
     const words = try allocator.alloc(u64, bytes / 8);
@@ -260,7 +266,7 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
 
     const size = linux.lseek(fd, 0, linux.SEEK.END);
 
-    if (linux.errno(size) != .SUCCESS or size == 0 or @rem(size, 8) != 0 or size > 4096 * 8)
+    if (linux.errno(size) != .SUCCESS or size == 0 or @rem(size, 8) != 0 or size > linux.BPF.MAXINSNS * 8)
         return error.InvalidSeccompProgram;
 
     const words = try allocator.alloc(u64, @intCast(@divExact(size, 8)));
@@ -296,7 +302,7 @@ test "descriptor export preserves the libseccomp program" {
     try std.testing.expect(program.instructions.len > 0);
 
     if (comptime @hasDecl(c, "seccomp_export_bpf_mem")) {
-        var expected: [4096]u64 = undefined;
+        var expected: [linux.BPF.MAXINSNS]u64 = undefined;
         var bytes: usize = @sizeOf(@TypeOf(expected));
 
         try std.testing.expectEqual(0, c.seccomp_export_bpf_mem(ctx, &expected, &bytes));

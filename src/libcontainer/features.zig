@@ -1,14 +1,12 @@
 const std = @import("std");
 const oci = @import("ocispec").runtime;
-const c = @import("linux_c");
 const seccomp = @import("seccomp.zig");
 
 /// Describe the build independently of host permissions, kernel and state.
 pub fn json(allocator: std.mem.Allocator, version: []const u8, commit: []const u8) ![]u8 {
     const disabled = .{ .enabled = false };
-    const lib = c.seccomp_version()[0];
     var buf: [32]u8 = undefined;
-    const lib_version = try std.fmt.bufPrint(&buf, "{d}.{d}.{d}", .{ lib.major, lib.minor, lib.micro });
+    const lib_version = try seccomp.libraryVersion(&buf);
 
     return std.json.Stringify.valueAlloc(allocator, .{
         .ociVersionMin = "1.0.0",

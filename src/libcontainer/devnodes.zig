@@ -159,11 +159,10 @@ pub const Node = struct {
 };
 
 test "device validation rejects invalid numbers, types, duplicate and unsafe paths" {
-    const c = @import("linux_c");
     var d = Device{ .path = "/dev/test", .type = .B, .major = 8, .minor = 666 };
 
     try validate(&.{d});
-    try std.testing.expectEqual(c.thorcon_makedev(8, 666), number(d));
+    try std.testing.expectEqual(0x0020089a, number(d));
     try std.testing.expectEqual(@as(linux.mode_t, linux.S.IFBLK), kind(d));
     try std.testing.expectError(error.DuplicateDevice, validate(&.{ d, d }));
     d.minor = 1 << 20;

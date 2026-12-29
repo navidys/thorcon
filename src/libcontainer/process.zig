@@ -1,4 +1,4 @@
-// Thorcon container process lifecycle (Linux / Zig 0.17.1, link libc).
+// Thorcon container process lifecycle (Linux / Zig 0.17.1).
 //
 // prepare(): called during OCI create, inside the container child, after
 // rootfs preparation and credential changes.
@@ -8,15 +8,6 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const sync = @import("sync.zig");
 const linux = std.os.linux;
-
-// ABI-equivalent declaration. Keep Zig's sentinel pointer types rather
-// than casting away const or relying on translated char ** types.
-const libc = struct {
-    extern "c" fn execvp(
-        file: [*:0]const u8,
-        argv: [*:null]?[*:0]u8,
-    ) c_int;
-};
 
 pub const ProcessConfig = struct {
     descriptors_protected: bool = false,
@@ -40,7 +31,6 @@ pub const ProcessError = error{
     FileDescriptorSetupFailed,
 };
 
-const close_range_cloexec: usize = 1 << 2;
 const exit_not_executable: c_int = 126;
 const exit_not_found: c_int = 127;
 
@@ -98,14 +88,6 @@ pub fn execAfterStart(
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
     }
 
-    // execvp searches PATH using the caller's environ. Install exactly
-    // the OCI envp, NOT the host runtime's environment. This changes
-    // only the private address space of the container child.
-    //
-    // Do not use execvpe here: glibc execvpe searches the *caller's*
-    // PATH instead of the PATH in its explicit envp argument.
-    std.c.environ = config.envp;
-
     std.log.debug(
         "Executing container process: {s}, pid={d}",
         .{ config.path, linux.getpid() },
@@ -114,15 +96,73 @@ pub fn execAfterStart(
     if (config.late_seccomp) |filter| {
         filter.install() catch failStart(config, ticket, "seccomp", .PERM, exit_not_executable);
     }
-    // execvp ultimately uses execve, preserving this PID. It also gives
-    // OCI args[0] execvp-compatible search semantics, including normal
-    // libc handling of ENOEXEC scripts.
-    _ = libc.execvp(config.path, config.argv);
-
-    // A successful exec never returns. Capture errno before logging,
-    // sending packets, or performing any other libc operation.
-    const err: linux.E = @fromBackingInt(@intCast(std.c._errno().*));
+    const err = execvp(config);
     failStart(config, ticket, "execvp", err, execExitCode(err));
+}
+
+const gnu = @import("builtin").target.abi == .gnu;
+
+/// Search only the supplied environment. An empty PATH component means cwd.
+pub fn execvp(config: ProcessConfig) linux.E {
+    const name = std.mem.span(config.path);
+
+    if (name.len == 0) return .NOENT;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return execute(config, config.path);
+    if (name.len > linux.NAME_MAX) return .NAMETOOLONG;
+
+    var path: []const u8 = if (gnu) "/bin:/usr/bin" else "/usr/local/bin:/bin:/usr/bin";
+    var i: usize = 0;
+
+    while (config.envp[i]) |entry| : (i += 1) {
+        const value = std.mem.span(entry);
+
+        if (std.mem.startsWith(u8, value, "PATH=")) {
+            path = value[5..];
+            break;
+        }
+    }
+
+    var buf: [linux.PATH_MAX]u8 = undefined;
+    var dirs = std.mem.splitScalar(u8, path, ':');
+    var denied = false;
+
+    while (dirs.next()) |dir| {
+        var candidate = config.path;
+
+        if (dir.len != 0) {
+            const full_path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
+            candidate = full_path.ptr;
+        }
+
+        switch (execute(config, candidate)) {
+            .ACCES => denied = true,
+            .NOENT, .NOTDIR => continue,
+            .STALE, .NODEV, .TIMEDOUT => |err| if (!gnu) return err,
+            else => |err| return err,
+        }
+    }
+
+    return if (denied) .ACCES else .NOENT;
+}
+
+fn execute(config: ProcessConfig, path: [*:0]const u8) linux.E {
+    const err = linux.errno(linux.execve(path, @ptrCast(config.argv), @ptrCast(config.envp)));
+
+    // glibc retries executable text without a shebang through /bin/sh.
+    if (!gnu or err != .NOEXEC) return err;
+
+    const args = std.mem.span(config.argv);
+    const allocator = std.heap.page_allocator;
+    const shell = allocator.allocSentinel(?[*:0]const u8, args.len + 1, null) catch return .NOMEM;
+    defer allocator.free(shell);
+
+    shell[0] = "/bin/sh";
+    shell[1] = path;
+
+    for (args[1..], 2..) |arg, index|
+        shell[index] = arg;
+
+    return linux.errno(linux.execve("/bin/sh", shell.ptr, @ptrCast(config.envp)));
 }
 
 fn validate(config: ProcessConfig) ProcessError!void {
@@ -157,12 +197,13 @@ pub fn validatePreservedFds(count: u32) !void {
 /// it, including the readiness socket and start ticket, until exec.
 pub fn protectDescriptors(count: u32) linux.E {
     if (count > std.math.maxInt(linux.fd_t) - 2) return .INVAL;
-    const result = linux.syscall3(
-        .close_range,
-        3 + count,
-        @as(usize, std.math.maxInt(u32)),
-        close_range_cloexec,
-    );
+
+    // close_range takes unsigned bounds, including UINT_MAX for the last fd.
+    const result = linux.close_range(@bitCast(3 + count), -1, .{
+        .UNSHARE = false,
+        .CLOEXEC = true,
+    });
+
     return linux.errno(result);
 }
 
@@ -279,12 +320,21 @@ test "only requested consecutive descriptors survive exec" {
         validatePreservedFds(2) catch linux.exit_group(4);
 
         if (protectDescriptors(2) != .SUCCESS) linux.exit_group(5);
-        const argv = [_]?[*:0]const u8{ "sh", "-c", "test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5", null };
-
-        _ = linux.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
+        var name = "sh".*;
+        var flag = "-c".*;
+        var script = "test \"$PROBE\" = passed && test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5".*;
+        var argv = [_:null]?[*:0]u8{ &name, &flag, &script };
+        var path = "PATH=/dev/null:/bin".*;
+        var probe = "PROBE=passed".*;
+        var envp = [_:null]?[*:0]u8{ &path, &probe };
+        _ = execvp(.{ .path = &name, .argv = &argv, .envp = &envp });
         linux.exit_group(6);
     }
 
+    try expectChildSuccess(pid);
+}
+
+fn expectChildSuccess(pid: linux.pid_t) !void {
     var status: c_int = undefined;
 
     while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
@@ -298,4 +348,26 @@ test "only requested consecutive descriptors survive exec" {
 
 test "descriptor protection rejects overflowing ranges before close_range" {
     try std.testing.expectEqual(linux.E.INVAL, protectDescriptors(std.math.maxInt(u32)));
+}
+
+test "execvp uses only the supplied PATH and remembers access failures" {
+    const pid = linux.fork();
+    if (linux.errno(pid) != .SUCCESS) return error.ForkFailed;
+    if (pid != 0) return expectChildSuccess(@intCast(pid));
+
+    var name = "sh".*;
+    var flag = "-c".*;
+    var script = "exit 10".*;
+    var argv = [_:null]?[*:0]u8{ &name, &flag, &script };
+    var path = "PATH=/dev/null".*;
+    var envp = [_:null]?[*:0]u8{&path};
+    var cfg = ProcessConfig{ .path = &name, .argv = &argv, .envp = &envp };
+    if (execvp(cfg) != .NOENT) linux.exit_group(1);
+    var denied = "PATH=/dev:/dev/null".*;
+    envp[0] = &denied;
+    cfg.path = "null";
+    if (execvp(cfg) != .ACCES) linux.exit_group(2);
+    cfg.path = "/dev/null/sh";
+    if (execvp(cfg) != .NOTDIR) linux.exit_group(3);
+    linux.exit_group(0);
 }
