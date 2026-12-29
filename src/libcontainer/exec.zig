@@ -824,8 +824,8 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     if (!nnp) {
         if (target.seccomp) |filter| {
             const protect_err = process.protectDescriptors(config.preserve_fds);
-            if (protect_err != 0) {
-                std.log.err("protect exec descriptors: errno={d}", .{protect_err});
+            if (protect_err != .SUCCESS) {
+                std.log.err("protect exec descriptors: errno={t}", .{protect_err});
                 linux.exit_group(125);
             }
 

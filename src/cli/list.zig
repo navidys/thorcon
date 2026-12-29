@@ -2,7 +2,7 @@ const std = @import("std");
 const clap = @import("clap");
 const libcontainer = @import("libcontainer");
 
-const c = @import("linux_c");
+const linux = std.os.linux;
 
 pub const Format = enum {
     table,
@@ -127,16 +127,15 @@ fn writePath(path: []const u8) !void {
 fn writeAll(bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const n = c.write(c.STDOUT_FILENO, bytes[offset..].ptr, bytes.len - offset);
-        if (n < 0) {
-            const err = std.c._errno().*;
-            if (err == c.EINTR)
-                continue;
-            return error.WriteFailed;
+        const n = linux.write(1, bytes[offset..].ptr, bytes.len - offset);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.WriteFailed,
         }
         if (n == 0)
             return error.WriteFailed;
-        offset += @intCast(n);
+        offset += n;
     }
 }
 

@@ -40,43 +40,26 @@ pub fn mountSetattr(dir: c_int, path: [*:0]const u8, flags: c_uint, attr: *const
     );
 }
 
-// Preserve errno for callers that share error handling with libc operations.
-pub fn count(rc: usize) isize {
-    const err = linux.errno(rc);
-    if (err == .SUCCESS) return @bitCast(rc);
-    @import("std").c._errno().* = @backingInt(err);
-    return -1;
-}
-
-pub fn result(rc: usize) c_int {
-    return @intCast(count(rc));
-}
-
 pub fn waitpid(pid: linux.pid_t, status: ?*i32, flags: u32) usize {
     var ignored: i32 = undefined;
     return linux.waitpid(pid, status orelse &ignored, flags);
 }
 
-pub fn isatty(fd: linux.fd_t) bool {
-    var term: linux.termios = undefined;
-    return result(linux.tcgetattr(fd, &term)) == 0;
-}
-
 pub const Stat = linux.Statx;
 
-pub fn fstatat(dir: linux.fd_t, path: [*:0]const u8, info: *Stat, flags: u32) c_int {
-    return result(linux.statx(dir, path, flags | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, info));
+pub fn fstatat(dir: linux.fd_t, path: [*:0]const u8, info: *Stat, flags: u32) linux.E {
+    return linux.errno(linux.statx(dir, path, flags | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, info));
 }
 
-pub fn fstat(fd: linux.fd_t, info: *Stat) c_int {
+pub fn fstat(fd: linux.fd_t, info: *Stat) linux.E {
     return fstatat(fd, "", info, linux.AT.EMPTY_PATH);
 }
 
-pub fn stat(path: [*:0]const u8, info: *Stat) c_int {
+pub fn stat(path: [*:0]const u8, info: *Stat) linux.E {
     return fstatat(linux.AT.FDCWD, path, info, 0);
 }
 
-pub fn lstat(path: [*:0]const u8, info: *Stat) c_int {
+pub fn lstat(path: [*:0]const u8, info: *Stat) linux.E {
     return fstatat(linux.AT.FDCWD, path, info, linux.AT.SYMLINK_NOFOLLOW);
 }
 
@@ -141,4 +124,14 @@ pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) usize {
         if (linux.errno(rc) != .EXIST) return rc;
     }
     return @bitCast(-@as(isize, @backingInt(linux.E.EXIST)));
+}
+
+test "metadata helpers return native errors for missing paths and invalid descriptors" {
+    const std = @import("std");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var info: Stat = undefined;
+    try std.testing.expectEqual(linux.E.NOENT, fstatat(tmp.dir.handle, "missing", &info, 0));
+    try std.testing.expectEqual(linux.E.BADF, fstat(-1, &info));
+    try std.testing.expectEqual(linux.E.SUCCESS, fstat(tmp.dir.handle, &info));
 }

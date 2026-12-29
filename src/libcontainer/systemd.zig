@@ -65,25 +65,25 @@ fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: c.pid_t)
         number.ptr,
         "0",
     };
-    const child = sys.result(linux.fork());
-
-    if (child < 0)
-        return error.ScopeHelperForkFailed;
+    const child_rc = linux.fork();
+    if (linux.errno(child_rc) != .SUCCESS) return error.ScopeHelperForkFailed;
+    const child: linux.pid_t = @intCast(child_rc);
 
     if (child == 0) {
-        if (@import("process.zig").protectDescriptors(0) != 0)
+        if (@import("process.zig").protectDescriptors(0) != .SUCCESS)
             linux.exit_group(125);
 
-        _ = sys.result(linux.execve(argv[0].?, @ptrCast(&argv), @ptrCast(std.c.environ)));
+        _ = linux.execve(argv[0].?, @ptrCast(&argv), @ptrCast(std.c.environ));
         linux.exit_group(127);
     }
 
     var status: c_int = undefined;
 
-    while (sys.result(sys.waitpid(child, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.ScopeHelperWaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(child, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.ScopeHelperWaitFailed,
+    };
 
     if (status != 0) return switch (bus) {
         .user => error.UserManagerUnavailable,
@@ -134,10 +134,10 @@ pub fn delegate(bus: Bus, pid: c.pid_t, requested: ?Scope, buffer: []u8) ![:0]co
             const dir = try std.fmt.bufPrintSentinel(buffer, "/sys/fs/cgroup{s}", .{path}, 0);
             var info: c.struct_statfs = undefined;
 
-            if (sys.result(linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&info))) != 0 or info.f_type != 0x63677270)
+            if (linux.errno(linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&info))) != .SUCCESS or info.f_type != 0x63677270)
                 return error.CgroupV2Required;
 
-            if (sys.result(linux.access(dir.ptr, c.W_OK)) == 0) return dir;
+            if (linux.errno(linux.access(dir.ptr, c.W_OK)) == .SUCCESS) return dir;
         }
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10_000_000 }, null);
     }

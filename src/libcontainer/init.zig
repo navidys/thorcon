@@ -1,5 +1,4 @@
 const std = @import("std");
-const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
 const rootfs = @import("rootfs.zig");
@@ -51,12 +50,12 @@ pub fn prepare(config: InitConfig) !void {
     // Joined roots are already selected. Inherited mounts need a local
     // root change only. Neither case may alter the shared mount table.
     if (config.shared_mount or config.inherit_mount) {
-        if (config.inherit_mount and sys.result(linux.chroot(config.rootfs_path)) != 0)
+        if (config.inherit_mount and linux.errno(linux.chroot(config.rootfs_path)) != .SUCCESS)
             return error.ChrootFailed;
 
         var fs: c.struct_statfs = undefined;
 
-        if (sys.result(linux.chdir("/")) != 0 or sys.result(linux.syscall2(.statfs, @intFromPtr("/"), @intFromPtr(&fs))) != 0)
+        if (linux.errno(linux.chdir("/")) != .SUCCESS or linux.errno(linux.syscall2(.statfs, @intFromPtr("/"), @intFromPtr(&fs))) != .SUCCESS)
             return error.JoinedRootFailed;
 
         if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0)
@@ -87,13 +86,13 @@ pub fn prepare(config: InitConfig) !void {
 
     // 3. Switch to the OCI process credentials.
     if (config.no_new_privileges) {
-        if (sys.result(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0)
+        if (linux.errno(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != .SUCCESS)
             return error.NoNewPrivilegesFailed;
     }
     // Without no_new_privs the kernel requires CAP_SYS_ADMIN to attach.
     if (!config.no_new_privileges) {
         if (config.seccomp) |filter| {
-            if (process.protectDescriptors(if (config.process) |proc| proc.preserve_fds else 0) != 0)
+            if (process.protectDescriptors(if (config.process) |proc| proc.preserve_fds else 0) != .SUCCESS)
                 return error.FileDescriptorSetupFailed;
 
             try filter.install();

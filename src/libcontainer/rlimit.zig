@@ -82,10 +82,9 @@ test "applying limits in a child leaves the runtime limits unchanged" {
     const before = try std.posix.getrlimit(.NOFILE);
     const hard = @min(256, before.max);
     const soft = hard / 2;
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.ForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
         apply(&.{
@@ -103,10 +102,11 @@ test "applying limits in a child leaves the runtime limits unchanged" {
 
     var status: c_int = undefined;
 
-    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
-        if (std.c._errno().* != @backingInt(std.os.linux.E.INTR))
-            return error.WaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.WaitFailed,
+    };
 
     try std.testing.expectEqual(0, status);
     try std.testing.expectEqualDeep(before, try std.posix.getrlimit(.NOFILE));

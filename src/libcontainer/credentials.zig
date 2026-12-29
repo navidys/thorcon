@@ -1,5 +1,4 @@
 const std = @import("std");
-const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
 const c = @import("linux_c");
@@ -61,8 +60,9 @@ pub fn applyMapped(config: CredentialsConfig, groups_locked: bool) CredentialsEr
 fn setSupplementaryGroups(
     groups: []const u32,
 ) CredentialsError!void {
-    if (sys.result(linux.setgroups(groups.len, groups.ptr)) != 0) {
-        logErrno("setgroups");
+    const err = linux.errno(linux.setgroups(groups.len, groups.ptr));
+    if (err != .SUCCESS) {
+        logErrno("setgroups", err);
 
         return error.SetGroupsFailed;
     }
@@ -76,8 +76,9 @@ fn setSupplementaryGroups(
 fn setGID(gid: u32) CredentialsError!void {
     const id: c.gid_t = @intCast(gid);
 
-    if (sys.result(linux.setresgid(id, id, id)) != 0) {
-        logErrno("setresgid");
+    const err = linux.errno(linux.setresgid(id, id, id));
+    if (err != .SUCCESS) {
+        logErrno("setresgid", err);
 
         return error.SetGIDFailed;
     }
@@ -86,8 +87,9 @@ fn setGID(gid: u32) CredentialsError!void {
 fn setUID(uid: u32) CredentialsError!void {
     const id: c.uid_t = @intCast(uid);
 
-    if (sys.result(linux.setresuid(id, id, id)) != 0) {
-        logErrno("setresuid");
+    const err = linux.errno(linux.setresuid(id, id, id));
+    if (err != .SUCCESS) {
+        logErrno("setresuid", err);
 
         return error.SetUIDFailed;
     }
@@ -115,10 +117,10 @@ fn validate(
     }
 }
 
-fn logErrno(operation: []const u8) void {
+fn logErrno(operation: []const u8, err: linux.E) void {
     std.log.err(
-        "{s} failed: errno={d}",
-        .{ operation, std.c._errno().* },
+        "{s} failed: errno={t}",
+        .{ operation, err },
     );
 }
 

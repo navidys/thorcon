@@ -8,7 +8,6 @@
 struct timespec { long tv_sec, tv_nsec; };
 #endif
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/nsfs.h>

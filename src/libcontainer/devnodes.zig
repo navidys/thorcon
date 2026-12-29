@@ -75,15 +75,14 @@ pub const Node = struct {
         self.tree = @intCast(tree);
         var st: sys.Stat = undefined;
 
-        if (sys.fstat(self.tree, &st) != 0 or !matches(self.device, st))
+        if (sys.fstat(self.tree, &st) != .SUCCESS or !matches(self.device, st))
             return error.RootlessDeviceMismatch;
     }
 
     pub fn install(self: Node) !void {
-        const root = sys.result(linux.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
-
-        if (root < 0)
-            return error.DeviceCreationFailed;
+        const root_rc = linux.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(root_rc) != .SUCCESS) return error.DeviceCreationFailed;
+        const root: linux.fd_t = @intCast(root_rc);
 
         defer _ = linux.close(root);
         try self.installAt(root);
@@ -103,13 +102,13 @@ pub const Node = struct {
         while (parts.next()) |next| {
             const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
 
-            if (sys.result(linux.mkdirat(dir, name.ptr, 0o755)) != 0 and std.c._errno().* != c.EEXIST)
+            const mkdir_err = linux.errno(linux.mkdirat(dir, name.ptr, 0o755));
+            if (mkdir_err != .SUCCESS and mkdir_err != .EXIST)
                 return error.DeviceCreationFailed;
 
-            const child = sys.result(linux.openat(dir, name.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .PATH = true, .CLOEXEC = true }, 0));
-
-            if (child < 0)
-                return error.InvalidDevicePath;
+            const child_rc = linux.openat(dir, name.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true, .PATH = true, .CLOEXEC = true }, 0);
+            if (linux.errno(child_rc) != .SUCCESS) return error.InvalidDevicePath;
+            const child: linux.fd_t = @intCast(child_rc);
 
             if (dir != root) _ = linux.close(dir);
             dir = child;
@@ -119,21 +118,21 @@ pub const Node = struct {
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
         var st: sys.Stat = undefined;
 
-        if (sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) == 0) {
+        const stat_err = sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW);
+        if (stat_err == .SUCCESS) {
             if (!matches(d, st))
                 return error.DeviceMismatch;
 
             return;
         }
 
-        if (std.c._errno().* != c.ENOENT)
+        if (stat_err != .NOENT)
             return error.DeviceCreationFailed;
 
         if (self.tree >= 0) {
-            const fd = sys.result(linux.openat(dir, name.ptr, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true, .ACCMODE = .WRONLY }, @as(c.mode_t, 0o600)));
-
-            if (fd < 0)
-                return error.DeviceCreationFailed;
+            const fd_rc = linux.openat(dir, name.ptr, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true, .ACCMODE = .WRONLY }, @as(c.mode_t, 0o600));
+            if (linux.errno(fd_rc) != .SUCCESS) return error.DeviceCreationFailed;
+            const fd: linux.fd_t = @intCast(fd_rc);
 
             defer _ = linux.close(fd);
 
@@ -161,15 +160,15 @@ pub const Node = struct {
 
         const mode = d.fileMode orelse 0o666;
 
-        if (sys.result(linux.mknodat(dir, name.ptr, kind(d) | mode, number(d))) != 0)
+        if (linux.errno(linux.mknodat(dir, name.ptr, kind(d) | mode, number(d))) != .SUCCESS)
             return error.DeviceCreationFailed;
 
         if (d.uid != null or d.gid != null) {
-            if (sys.result(linux.fchownat(dir, name.ptr, d.uid orelse std.math.maxInt(u32), d.gid orelse std.math.maxInt(u32), c.AT_SYMLINK_NOFOLLOW)) != 0)
+            if (linux.errno(linux.fchownat(dir, name.ptr, d.uid orelse std.math.maxInt(u32), d.gid orelse std.math.maxInt(u32), c.AT_SYMLINK_NOFOLLOW)) != .SUCCESS)
                 return error.DeviceOwnershipFailed;
         }
 
-        if (sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or !matches(d, st))
+        if (sys.fstatat(dir, name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != .SUCCESS or !matches(d, st))
             return error.DeviceMismatch;
     }
 };
@@ -217,11 +216,11 @@ test "FIFO creation respects mode and ownership and rejects conflicting entries 
     try node.installAt(fd);
     var st: sys.Stat = undefined;
 
-    try std.testing.expectEqual(0, sys.fstatat(fd, "dev/nested/test3", &st, c.AT_SYMLINK_NOFOLLOW));
+    try std.testing.expectEqual(linux.E.SUCCESS, sys.fstatat(fd, "dev/nested/test3", &st, c.AT_SYMLINK_NOFOLLOW));
     try std.testing.expectEqual(@as(c.mode_t, c.S_IFIFO | 0o660), st.mode);
     node.device.fileMode = 0o600;
     try std.testing.expectError(error.DeviceMismatch, node.installAt(fd));
-    try std.testing.expectEqual(0, sys.result(linux.symlinkat("dev", fd, "alias")));
+    try std.testing.expectEqual(0, linux.symlinkat("dev", fd, "alias"));
     node.device.path = "/alias/test";
     try std.testing.expectError(error.InvalidDevicePath, node.installAt(fd));
     node.device.path = "/alias";

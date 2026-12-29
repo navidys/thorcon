@@ -34,7 +34,7 @@ pub const Program = struct {
 };
 
 fn action(kind: oci.LinuxSeccompAction, data: ?u32) !u32 {
-    const value = data orelse c.EPERM;
+    const value: u32 = data orelse @backingInt(linux.E.PERM);
 
     if (value > sc.RET.DATA)
         return error.InvalidSeccompData;
@@ -107,7 +107,7 @@ pub fn compile(allocator: std.mem.Allocator, profile: oci.LinuxSeccomp) !Program
 
         const rc = c.seccomp_arch_add(ctx, token);
 
-        if (rc != 0 and rc != -c.EEXIST)
+        if (rc != 0 and rc != -@as(c_int, @backingInt(linux.E.EXIST)))
             return error.InvalidSeccompArchitecture;
     }
 
@@ -199,13 +199,12 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
 
     defer saved.deinit();
     try std.testing.expectEqualSlices(u64, program.instructions, saved.value.instructions);
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.ForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (sys.result(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0)
+        if (linux.errno(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != .SUCCESS)
             linux.exit_group(1);
 
         saved.value.install() catch linux.exit_group(2);
@@ -216,7 +215,7 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
         if (@as(isize, @bitCast(linux.syscall1(.getpgid, 263))) != -43)
             linux.exit_group(4);
 
-        if (@as(isize, @bitCast(linux.syscall1(.getpgid, 0))) < 0)
+        if (linux.errno(linux.syscall1(.getpgid, 0)) != .SUCCESS)
             linux.exit_group(5);
 
         linux.exit_group(0);
@@ -224,10 +223,11 @@ test "kernel enforces persisted seccomp syscall and masked argument rules" {
 
     var status: c_int = undefined;
 
-    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.WaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.WaitFailed,
+    };
 
     try std.testing.expectEqual(0, status);
 }
@@ -249,19 +249,18 @@ test "unsupported and invalid filters fail closed" {
 
 // Older distribution headers expose only the descriptor-based export API.
 fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32) !Program {
-    const fd = sys.result(linux.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC));
-
-    if (fd < 0)
-        return error.SeccompExportFailed;
+    const fd_rc = linux.memfd_create("thorcon-seccomp", c.MFD_CLOEXEC);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SeccompExportFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
     defer _ = linux.close(fd);
 
     if (c.seccomp_export_bpf(ctx, fd) != 0)
         return error.SeccompExportFailed;
 
-    const size = sys.count(linux.lseek(fd, 0, c.SEEK_END));
+    const size = linux.lseek(fd, 0, c.SEEK_END);
 
-    if (size <= 0 or @rem(size, 8) != 0 or size > 4096 * 8)
+    if (linux.errno(size) != .SUCCESS or size == 0 or @rem(size, 8) != 0 or size > 4096 * 8)
         return error.InvalidSeccompProgram;
 
     const words = try allocator.alloc(u64, @intCast(@divExact(size, 8)));
@@ -272,14 +271,15 @@ fn exportViaFd(allocator: std.mem.Allocator, ctx: c.scmp_filter_ctx, flags: u32)
     var offset: usize = 0;
 
     while (offset < data.len) {
-        const n = sys.count(linux.pread(fd, data[offset..].ptr, data.len - offset, @intCast(offset)));
+        const n = linux.pread(fd, data[offset..].ptr, data.len - offset, @intCast(offset));
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        const read_err = linux.errno(n);
+        if (read_err == .INTR) continue;
 
-        if (n <= 0)
+        if (read_err != .SUCCESS or n == 0)
             return error.SeccompExportFailed;
 
-        offset += @intCast(n);
+        offset += n;
     }
 
     return .{ .instructions = words, .flags = flags };
@@ -302,4 +302,10 @@ test "descriptor export preserves the libseccomp program" {
         try std.testing.expectEqual(0, c.seccomp_export_bpf_mem(ctx, &expected, &bytes));
         try std.testing.expectEqualSlices(u64, expected[0 .. bytes / 8], program.instructions);
     }
+}
+
+test "errno action defaults to EPERM and preserves the action bits" {
+    const expected: u32 = sc.RET.ERRNO | @as(u32, @backingInt(linux.E.PERM));
+    try std.testing.expectEqual(expected, try action(.ScmpActErrno, null));
+    try std.testing.expectEqual(@as(u32, sc.RET.ERRNO | 4095), try action(.ScmpActErrno, 4095));
 }

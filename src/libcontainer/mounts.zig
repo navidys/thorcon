@@ -74,37 +74,34 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, ac
 
     // Pin both the namespace and root before rechecking init's start time.
     const path = try std.fmt.allocPrintSentinel(a, "/proc/{d}", .{rec.pid}, 0);
-    const proc = sys.result(linux.open(path.ptr, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
-
-    if (proc < 0)
-        return error.ProcessNotFound;
+    const proc_rc = linux.open(path.ptr, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(proc_rc) != .SUCCESS) return error.ProcessNotFound;
+    const proc: linux.fd_t = @intCast(proc_rc);
 
     defer _ = linux.close(proc);
 
-    const ns = sys.result(linux.openat(proc, "ns/mnt", .{ .CLOEXEC = true }, 0));
-
-    if (ns < 0)
-        return error.OpenNamespaceFailed;
+    const ns_rc = linux.openat(proc, "ns/mnt", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(ns_rc) != .SUCCESS) return error.OpenNamespaceFailed;
+    const ns: linux.fd_t = @intCast(ns_rc);
 
     defer _ = linux.close(ns);
 
-    const rootfd = sys.result(linux.openat(proc, "root", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
-
-    if (rootfd < 0)
-        return error.OpenRootFailed;
+    const rootfd_rc = linux.openat(proc, "root", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rootfd_rc) != .SUCCESS) return error.OpenRootFailed;
+    const rootfd: linux.fd_t = @intCast(rootfd_rc);
 
     defer _ = linux.close(rootfd);
 
     var host: sys.Stat = undefined;
     var target: sys.Stat = undefined;
 
-    if (sys.stat("/proc/self/ns/mnt", &host) != 0 or sys.fstat(ns, &target) != 0)
+    if (sys.stat("/proc/self/ns/mnt", &host) != .SUCCESS or sys.fstat(ns, &target) != .SUCCESS)
         return error.OpenNamespaceFailed;
 
     if (sys.device(host) == sys.device(target) and host.ino == target.ino)
         return error.NamespaceNotIsolated;
 
-    if (sys.stat("/proc/self/ns/pid", &host) != 0 or sys.fstatat(proc, "ns/pid", &target, 0) != 0)
+    if (sys.stat("/proc/self/ns/pid", &host) != .SUCCESS or sys.fstatat(proc, "ns/pid", &target, 0) != .SUCCESS)
         return error.OpenNamespaceFailed;
 
     if (sys.device(host) == sys.device(target) and host.ino == target.ino)
@@ -113,10 +110,9 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, ac
     if (try rec.refresh())
         return error.ContainerNotRunning;
 
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.ForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
         dir.closeInChild();
@@ -136,24 +132,24 @@ pub fn update(allocator: std.mem.Allocator, root: []const u8, id: []const u8, ac
 fn wait(pid: c_int) !void {
     var status: c_int = 0;
 
-    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.WaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.WaitFailed,
+    };
 
     if (status != 0)
         return error.MountUpdateFailed;
 }
 
 fn join(proc: c_int, path: [*:0]const u8, kind: c_int) !void {
-    const fd = sys.result(linux.openat(proc, path, .{ .CLOEXEC = true }, 0));
-
-    if (fd < 0)
-        return error.OpenNamespaceFailed;
+    const fd_rc = linux.openat(proc, path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenNamespaceFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
     defer _ = linux.close(fd);
 
-    if (sys.result(linux.setns(fd, @intCast(kind))) != 0)
+    if (linux.errno(linux.setns(fd, @intCast(kind))) != .SUCCESS)
         return error.JoinNamespaceFailed;
 }
 
@@ -207,10 +203,9 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
         }
     }
 
-    const host_proc = sys.result(linux.open("/proc", .{ .DIRECTORY = true, .PATH = true, .CLOEXEC = true }, 0));
-
-    if (host_proc < 0)
-        return error.OpenProcFailed;
+    const host_proc_rc = linux.open("/proc", .{ .DIRECTORY = true, .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(host_proc_rc) != .SUCCESS) return error.OpenProcFailed;
+    const host_proc: linux.fd_t = @intCast(host_proc_rc);
 
     defer _ = linux.close(host_proc);
 
@@ -223,16 +218,15 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
     if (needs_cgroup)
         try join(proc, "ns/cgroup", c.CLONE_NEWCGROUP);
 
-    if (sys.result(linux.setns(ns, @intCast(c.CLONE_NEWNS))) != 0)
+    if (linux.errno(linux.setns(ns, @intCast(c.CLONE_NEWNS))) != .SUCCESS)
         return error.JoinNamespaceFailed;
 
     if (needs_pid) {
         // setns for a PID namespace takes effect in the next child.
         try join(proc, "ns/pid", c.CLONE_NEWPID);
-        const pid = sys.result(linux.fork());
-
-        if (pid < 0)
-            return error.ForkFailed;
+        const pid_rc = linux.fork();
+        if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+        const pid: linux.pid_t = @intCast(pid_rc);
 
         if (pid != 0) return wait(pid);
     }
@@ -259,31 +253,30 @@ fn mountId(fd: c_int) !u64 {
 // symlinks or create missing entries inside an existing host bind.
 fn openEntry(parent: c_int, name: [*:0]const u8, create: bool, file: bool, root_id: u64) !c_int {
     const flags: linux.O = .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true };
-    var fd = sys.result(linux.openat(parent, name, flags, 0));
+    var opened = linux.openat(parent, name, flags, 0);
 
-    if (fd < 0 and create and std.c._errno().* == c.ENOENT) {
+    if (create and linux.errno(opened) == .NOENT) {
         if (try mountId(parent) != root_id)
             return error.MissingNestedMountPoint;
 
         if (file) {
-            const created = sys.result(linux.openat(parent, name, .{ .CREAT = true, .EXCL = true, .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o644)));
-
-            if (created < 0)
-                return error.CreateMountPointFailed;
+            const created_rc = linux.openat(parent, name, .{ .CREAT = true, .EXCL = true, .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o644));
+            if (linux.errno(created_rc) != .SUCCESS) return error.CreateMountPointFailed;
+            const created: linux.fd_t = @intCast(created_rc);
 
             _ = linux.close(created);
-        } else if (sys.result(linux.mkdirat(parent, name, 0o755)) != 0) return error.CreateMountPointFailed;
-        fd = sys.result(linux.openat(parent, name, flags, 0));
+        } else if (linux.errno(linux.mkdirat(parent, name, 0o755)) != .SUCCESS) return error.CreateMountPointFailed;
+        opened = linux.openat(parent, name, flags, 0);
     }
 
-    if (fd < 0)
-        return error.OpenMountPointFailed;
+    if (linux.errno(opened) != .SUCCESS) return error.OpenMountPointFailed;
+    const fd: linux.fd_t = @intCast(opened);
 
     errdefer _ = linux.close(fd);
 
     var st: sys.Stat = undefined;
 
-    if (sys.fstat(fd, &st) != 0 or st.mode & c.S_IFMT == c.S_IFLNK)
+    if (sys.fstat(fd, &st) != .SUCCESS or st.mode & c.S_IFMT == c.S_IFLNK)
         return error.InvalidMountPoint;
 
     return fd;
@@ -291,10 +284,9 @@ fn openEntry(parent: c_int, name: [*:0]const u8, create: bool, file: bool, root_
 
 fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Action) !void {
     const root_id = try mountId(rootfd);
-    var parent = sys.result(linux.dup(rootfd));
-
-    if (parent < 0)
-        return error.OpenRootFailed;
+    const parent_rc = linux.dup(rootfd);
+    if (linux.errno(parent_rc) != .SUCCESS) return error.OpenRootFailed;
+    var parent: linux.fd_t = @intCast(parent_rc);
 
     defer _ = linux.close(parent);
 
@@ -313,7 +305,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
     if (action == .remove) {
         // Normal unmount rejects busy mounts and non-mounts. Do not use a
         // lazy detach or follow a replacement symlink at the final component.
-        if (sys.result(linux.fchdir(parent)) != 0 or sys.result(linux.umount2(name.ptr, c.UMOUNT_NOFOLLOW)) != 0)
+        if (linux.errno(linux.fchdir(parent)) != .SUCCESS or linux.errno(linux.umount2(name.ptr, c.UMOUNT_NOFOLLOW)) != .SUCCESS)
             return error.UnmountFailed;
 
         return;
@@ -321,7 +313,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
 
     var source: sys.Stat = undefined;
 
-    if (item.tree >= 0 and sys.fstat(item.tree, &source) != 0)
+    if (item.tree >= 0 and sys.fstat(item.tree, &source) != .SUCCESS)
         return error.BindSourceFailed;
 
     const file = item.tree >= 0 and source.mode & c.S_IFMT != c.S_IFDIR;
@@ -348,7 +340,7 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
             return error.BindMountFailed;
     } else {
         // Use the trusted procfs descriptor, never the container's /proc.
-        if (sys.result(linux.fchdir(host_proc)) != 0)
+        if (linux.errno(linux.fchdir(host_proc)) != .SUCCESS)
             return error.OpenProcFailed;
 
         var path: [64]u8 = undefined;
