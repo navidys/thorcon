@@ -3,6 +3,7 @@ const state = @import("state.zig");
 const rootfs = @import("rootfs.zig");
 const Mount = @import("ocispec").runtime.Mount;
 const c = @import("linux_c");
+const linux = std.os.linux;
 
 pub const Action = enum { add, remove };
 
@@ -190,7 +191,16 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
                 attr.propagation = c.MS_PRIVATE;
                 const scope: c_uint = c.AT_EMPTY_PATH | c.AT_RECURSIVE;
 
-                if (c.syscall(c.SYS_mount_setattr, item.tree, @as([*:0]const u8, ""), scope, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0)
+                const rc = linux.syscall5(
+                    .mount_setattr,
+                    @intCast(item.tree),
+                    @intFromPtr(""),
+                    scope,
+                    @intFromPtr(&attr),
+                    @sizeOf(c.struct_mount_attr),
+                );
+
+                if (linux.errno(rc) != .SUCCESS)
                     return error.PrivateBindFailed;
             }
         }
@@ -236,7 +246,6 @@ fn apply(proc: c_int, ns: c_int, rootfd: c_int, items: []rootfs.MountConfig, act
 }
 
 fn mountId(fd: c_int) !u64 {
-    const linux = std.os.linux;
     var st: linux.Statx = undefined;
 
     if (linux.statx(fd, "", c.AT_EMPTY_PATH, .{ .MNT_ID = true }, &st) != 0 or
@@ -323,10 +332,18 @@ fn change(rootfd: c_int, host_proc: c_int, item: rootfs.MountConfig, action: Act
         return error.AlreadyMounted;
 
     if (item.tree >= 0) {
-        const empty: [*:0]const u8 = "";
         const flags: c_uint = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
 
-        if (c.syscall(c.SYS_move_mount, item.tree, empty, target, empty, flags) != 0)
+        const rc = linux.syscall5(
+            .move_mount,
+            @intCast(item.tree),
+            @intFromPtr(""),
+            @intCast(target),
+            @intFromPtr(""),
+            flags,
+        );
+
+        if (linux.errno(rc) != .SUCCESS)
             return error.BindMountFailed;
     } else {
         // Use the trusted procfs descriptor, never the container's /proc.

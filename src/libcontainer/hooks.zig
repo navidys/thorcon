@@ -5,6 +5,7 @@ const config = @import("config.zig");
 const state = @import("state.zig");
 const process = @import("process.zig");
 const sync = @import("sync.zig");
+const linux = std.os.linux;
 
 pub const Stage = enum { prestart, createRuntime, createContainer, startContainer, poststart, poststop };
 
@@ -199,13 +200,16 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 
 fn wait(pid: c_int, timeout: ?i64) !c_int {
     if (timeout) |seconds| {
-        const fd = c.syscall(c.SYS_pidfd_open, @as(c_long, pid), @as(c_long, 0));
+        const rc = linux.pidfd_open(pid, 0);
 
-        if (fd < 0)
+        if (linux.errno(rc) != .SUCCESS)
             return error.HookWaitFailed;
 
-        defer _ = c.close(@intCast(fd));
-        sync.waitReadable(@intCast(fd), @intCast(seconds * 1000)) catch |err| switch (err) {
+        const fd: c_int = @intCast(rc);
+
+        defer _ = c.close(fd);
+
+        sync.waitReadable(fd, @intCast(seconds * 1000)) catch |err| switch (err) {
             error.Timeout => return error.HookTimeout,
             else => return err,
         };

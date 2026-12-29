@@ -1,5 +1,7 @@
 const std = @import("std");
 const c = @import("linux_c");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 const NamespaceConfig = @import("namespace.zig").NamespaceConfig;
 const Settings = std.json.ArrayHashMap([]const u8);
 const max_path = 4096;
@@ -142,10 +144,11 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
         .flags = c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW,
         .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_SYMLINKS | c.RESOLVE_NO_XDEV,
     };
-    const result = c.syscall(c.SYS_openat2, proc, path.ptr, &how, @as(usize, @sizeOf(c.struct_open_how)));
+    const result = sys.openat2(proc, path.ptr, &how);
+    const err = linux.errno(result);
 
-    if (result < 0) {
-        std.log.err("open /proc/{s} failed: errno={d}", .{ path, std.c._errno().* });
+    if (err != .SUCCESS) {
+        std.log.err("open /proc/{s} failed: errno={t}", .{ path, err });
 
         return error.OpenSysctlFailed;
     }
