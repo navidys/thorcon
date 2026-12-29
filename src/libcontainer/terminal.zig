@@ -1,11 +1,9 @@
-// Linux OCI console handoff (Zig 0.17.1, link libc).
+// Linux OCI console handoff.
 // A host-side manager listens on a Unix stream socket and receives one
 // PTY master via SCM_RIGHTS. It must retain and drain that master.
 const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
-
-const c = @import("linux_c");
 
 pub const WindowSize = struct {
     rows: u16 = 24,
@@ -43,12 +41,11 @@ pub const TerminalError = error{
 
 const devpts_magic = 0x1cd1;
 const proc_magic = 0x9fa0;
-const tiocgptpeer = 0x5441; // Linux TIOCGPTPEER, x86_64.
 
 pub fn validateSocketPath(path: []const u8) TerminalError!void {
-    const addr = std.mem.zeroes(c.struct_sockaddr_un);
+    const capacity = @sizeOf(@FieldType(linux.sockaddr.un, "path"));
 
-    if (path.len == 0 or path[0] != '/' or path.len >= addr.sun_path.len or
+    if (path.len == 0 or path[0] != '/' or path.len >= capacity or
         std.mem.indexOfScalar(u8, path, 0) != null)
         return error.InvalidConsoleSocket;
 }
@@ -77,6 +74,23 @@ pub fn sendPidfd(path: []const u8, pid: c_int, timeout_ms: u32) !void {
     try socket.sendDescriptor(fd, 'P');
 }
 
+const rights_offset = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align);
+
+fn rightsSpace(comptime count: usize) usize {
+    return rights_offset + std.mem.alignForward(usize, count * @sizeOf(linux.fd_t), linux.cmsg_align);
+}
+
+fn encodeRights(control: []align(linux.cmsg_align) u8, descriptors: []const linux.fd_t) void {
+    const data = std.mem.sliceAsBytes(descriptors);
+    const header: *linux.cmsghdr = @ptrCast(control.ptr);
+    header.* = .{
+        .len = rights_offset + data.len,
+        .level = linux.SOL.SOCKET,
+        .type = linux.SCM.RIGHTS,
+    };
+    @memcpy(control[rights_offset..][0..data.len], data);
+}
+
 pub const ChildConsole = struct {
     fd: linux.fd_t,
     size: WindowSize,
@@ -90,11 +104,9 @@ pub const ChildConsole = struct {
 
         errdefer _ = linux.close(fd);
 
-        var addr = std.mem.zeroes(c.struct_sockaddr_un);
-
-        addr.sun_family = linux.AF.UNIX;
-        @memcpy(std.mem.asBytes(&addr.sun_path)[0..path.len], path);
-        const len: linux.socklen_t = @intCast(@offsetOf(c.struct_sockaddr_un, "sun_path") + path.len + 1);
+        var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..path.len], path);
+        const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
 
         switch (linux.errno(linux.connect(fd, @ptrCast(&addr), len))) {
             .SUCCESS => {},
@@ -103,7 +115,7 @@ pub const ChildConsole = struct {
                 var so_error: c_int = 0;
                 var optlen: linux.socklen_t = @sizeOf(c_int);
 
-                _ = try checked(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&so_error), &optlen), "getsockopt(SO_ERROR)", error.ConnectFailed);
+                _ = try checked(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&so_error), &optlen), "getsockopt(SO_ERROR)", error.ConnectFailed);
 
                 if (so_error != 0) {
                     std.log.err("connect(AF_UNIX): errno={d}", .{so_error});
@@ -144,33 +156,27 @@ pub const ChildConsole = struct {
     }
 
     fn sendDescriptor(self: *ChildConsole, descriptor: linux.fd_t, tag: u8) TerminalError!void {
-        // Linux CMSG_ALIGN uses sizeof(size_t), including on x86_64.
-        const alignment = @sizeOf(usize);
-        const offset = comptime std.mem.alignForward(usize, @sizeOf(c.struct_cmsghdr), alignment);
-        const control_size = comptime (offset + std.mem.alignForward(usize, @sizeOf(linux.fd_t), alignment));
-        var control: [control_size]u8 align(@alignOf(c.struct_cmsghdr)) = @splat(0);
-        const header: *c.struct_cmsghdr = @ptrCast(&control);
-
-        header.cmsg_len = offset + @sizeOf(linux.fd_t);
-        header.cmsg_level = linux.SOL.SOCKET;
-        header.cmsg_type = linux.SCM.RIGHTS;
-        @memcpy(control[offset..][0..@sizeOf(linux.fd_t)], std.mem.asBytes(&descriptor));
+        var control: [rightsSpace(1)]u8 align(linux.cmsg_align) = @splat(0);
+        encodeRights(&control, &.{descriptor});
 
         // A stream ancillary message must include at least one data byte.
-        var payload = [_]u8{tag};
-        var iov: c.struct_iovec = .{ .iov_base = &payload, .iov_len = payload.len };
-        var message = std.mem.zeroes(c.struct_msghdr);
-
-        message.msg_iov = &iov;
-        message.msg_iovlen = 1;
-        message.msg_control = &control;
-        message.msg_controllen = control.len;
+        const payload = [_]u8{tag};
+        const iov = [_]std.posix.iovec_const{.{ .base = &payload, .len = payload.len }};
+        const message = linux.msghdr_const{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = iov.len,
+            .control = &control,
+            .controllen = control.len,
+            .flags = 0,
+        };
 
         const deadline = try Deadline.init(self.timeout_ms);
 
         while (true) {
             try waitWritable(self.fd, deadline);
-            const n = linux.sendmsg(self.fd, @ptrCast(&message), linux.MSG.NOSIGNAL);
+            const n = linux.sendmsg(self.fd, &message, linux.MSG.NOSIGNAL);
 
             if (n == 1) return;
 
@@ -216,8 +222,8 @@ pub const PtyPair = struct {
 
         var unlocked: c_int = 0;
 
-        _ = try ioctl(pair.master, c.TIOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
-        pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer, sys.openBits(.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }), error.PtyPeerFailed));
+        _ = try ioctl(pair.master, linux.T.IOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
+        pair.slave = @intCast(try ioctl(pair.master, linux.T.IOCGPTPEER, sys.openBits(.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }), error.PtyPeerFailed));
 
         _ = try checked(linux.fchown(pair.slave, owner.uid, owner.gid), "fchown(pty slave)", error.OwnerFailed);
 
@@ -233,7 +239,7 @@ pub const PtyPair = struct {
         if (linux.getsid(0) != linux.getpid())
             _ = try checked(linux.setsid(), "setsid", error.SessionFailed);
 
-        _ = try ioctl(self.slave, c.TIOCSCTTY, 0, error.SessionFailed);
+        _ = try ioctl(self.slave, linux.T.IOCSCTTY, 0, error.SessionFailed);
 
         const pgid: linux.pid_t = @intCast(try checked(linux.getpgid(0), "getpgid", error.SessionFailed));
         _ = try checked(linux.tcsetpgrp(self.slave, &pgid), "tcsetpgrp(pty slave)", error.SessionFailed);
@@ -275,21 +281,29 @@ pub fn sendPtyMaster(socket_fd: linux.fd_t, master: linux.fd_t, timeout_ms: u32)
 /// Host-side receive on the trusted internal Unix socketpair. Returns
 /// null on EOF, WouldBlock if not yet ready. Received fd is CLOEXEC.
 pub fn receivePtyMaster(socket_fd: linux.fd_t) TerminalError!?linux.fd_t {
-    const alignment = @sizeOf(usize);
-    const offset = comptime std.mem.alignForward(usize, @sizeOf(c.struct_cmsghdr), alignment);
-    const capacity = 4 * @sizeOf(linux.fd_t);
-    const control_size = comptime (offset + std.mem.alignForward(usize, capacity, alignment));
-    var control: [control_size]u8 align(@alignOf(c.struct_cmsghdr)) = @splat(0);
+    const master = try receiveDescriptor(socket_fd, 'T') orelse return null;
+    errdefer _ = linux.close(master);
+    var term: linux.termios = undefined;
+    if (linux.errno(linux.tcgetattr(master, &term)) != .SUCCESS)
+        return error.ReceiveFailed;
+    return master;
+}
+
+fn receiveDescriptor(socket_fd: linux.fd_t, tag: u8) TerminalError!?linux.fd_t {
+    var control: [rightsSpace(4)]u8 align(linux.cmsg_align) = @splat(0);
     var payload: [1]u8 = undefined;
-    var iov: c.struct_iovec = .{ .iov_base = &payload, .iov_len = payload.len };
-    var msg = std.mem.zeroes(c.struct_msghdr);
+    var iov = [_]std.posix.iovec{.{ .base = &payload, .len = payload.len }};
+    var msg = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &control,
+        .controllen = control.len,
+        .flags = 0,
+    };
 
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = &control;
-    msg.msg_controllen = control.len;
-
-    const n = linux.recvmsg(socket_fd, @ptrCast(&msg), linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT);
+    const n = linux.recvmsg(socket_fd, &msg, linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT);
 
     switch (linux.errno(n)) {
         .SUCCESS => {},
@@ -297,65 +311,73 @@ pub fn receivePtyMaster(socket_fd: linux.fd_t) TerminalError!?linux.fd_t {
         else => |err| return failed("recvmsg(pty master)", error.ReceiveFailed, err),
     }
 
-    if (n == 0) return null;
+    const truncated = msg.flags & (linux.MSG.CTRUNC | linux.MSG.TRUNC) != 0;
+    if (n == 0 and msg.controllen == 0 and !truncated) return null;
 
-    if (msg.msg_controllen < offset)
-        return error.ReceiveFailed;
+    // Even an empty or truncated packet may have installed descriptors.
+    const fd = try takeDescriptor(control[0..msg.controllen]);
+    errdefer _ = linux.close(fd);
+    if (truncated or n != 1 or payload[0] != tag) return error.ReceiveFailed;
+    return fd;
+}
 
-    // The internal peer sends exactly one SCM_RIGHTS control message.
-    // Close all returned descriptors if a malformed message is observed.
-    const header: *const c.struct_cmsghdr = @ptrCast(&control);
-
-    if (header.cmsg_level != linux.SOL.SOCKET or header.cmsg_type != linux.SCM.RIGHTS or
-        header.cmsg_len < offset or header.cmsg_len > msg.msg_controllen)
-        return error.ReceiveFailed;
-    const bytes = header.cmsg_len - offset;
-    const count = bytes / @sizeOf(linux.fd_t);
-
-    if (count != 1 or bytes != @sizeOf(linux.fd_t) or n != 1 or payload[0] != 'T' or
-        (msg.msg_flags & (linux.MSG.CTRUNC | linux.MSG.TRUNC)) != 0)
-    {
-        for (0..count) |i| {
-            var descriptor: linux.fd_t = undefined;
-            @memcpy(std.mem.asBytes(&descriptor), control[offset + i * @sizeOf(linux.fd_t) ..][0..@sizeOf(linux.fd_t)]);
-            _ = linux.close(descriptor);
+/// Consume kernel-provided control data. Only one SCM_RIGHTS descriptor is valid.
+fn takeDescriptor(control: []align(linux.cmsg_align) const u8) TerminalError!linux.fd_t {
+    var received: ?linux.fd_t = null;
+    errdefer if (received) |fd| {
+        _ = linux.close(fd);
+    };
+    var pos: usize = 0;
+    var invalid = false;
+    while (pos < control.len) {
+        const remaining = control[pos..];
+        if (remaining.len < rights_offset) return error.ReceiveFailed;
+        const header: *const linux.cmsghdr = @ptrCast(@alignCast(remaining.ptr));
+        if (header.len < rights_offset or header.len > remaining.len) return error.ReceiveFailed;
+        if (header.level == linux.SOL.SOCKET and header.type == linux.SCM.RIGHTS) {
+            const data = remaining[rights_offset..header.len];
+            if (data.len != @sizeOf(linux.fd_t)) invalid = true;
+            var offset: usize = 0;
+            while (offset + @sizeOf(linux.fd_t) <= data.len) : (offset += @sizeOf(linux.fd_t)) {
+                var fd: linux.fd_t = undefined;
+                @memcpy(std.mem.asBytes(&fd), data[offset..][0..@sizeOf(linux.fd_t)]);
+                if (received == null) {
+                    received = fd;
+                } else {
+                    _ = linux.close(fd);
+                    invalid = true;
+                }
+            }
+        } else {
+            invalid = true;
         }
-
-        return error.ReceiveFailed;
+        pos += std.mem.alignForward(usize, header.len, linux.cmsg_align);
     }
-
-    var master: linux.fd_t = undefined;
-    @memcpy(std.mem.asBytes(&master), control[offset..][0..@sizeOf(linux.fd_t)]);
-
-    var term: linux.termios = undefined;
-    if (linux.errno(linux.tcgetattr(master, &term)) != .SUCCESS) {
-        _ = linux.close(master);
-
-        return error.ReceiveFailed;
-    }
-
-    return master;
+    if (invalid) return error.ReceiveFailed;
+    return received orelse error.ReceiveFailed;
 }
 
 /// Query the host terminal dimensions. Non-TTY output defaults to 24x80.
 pub fn hostWindowSize() WindowSize {
     for ([_]linux.fd_t{ 0, 1, 2 }) |fd| {
-        var ws = std.mem.zeroes(c.struct_winsize);
-        const rc = linux.syscall3(.ioctl, @intCast(fd), c.TIOCGWINSZ, @intFromPtr(&ws));
+        var ws: std.posix.winsize = undefined;
+        const rc = linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&ws));
 
-        if (rc == 0 and ws.ws_row != 0 and ws.ws_col != 0)
-            return .{ .rows = ws.ws_row, .cols = ws.ws_col };
+        if (rc == 0 and ws.row != 0 and ws.col != 0)
+            return .{ .rows = ws.row, .cols = ws.col };
     }
 
     return .{};
 }
 
 pub fn resizeMaster(master: linux.fd_t, size: WindowSize) TerminalError!void {
-    var ws = std.mem.zeroes(c.struct_winsize);
-
-    ws.ws_row = size.rows;
-    ws.ws_col = size.cols;
-    _ = try ioctl(master, c.TIOCSWINSZ, @intFromPtr(&ws), error.SizeFailed);
+    const ws = std.posix.winsize{
+        .row = size.rows,
+        .col = size.cols,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    _ = try ioctl(master, linux.T.IOCSWINSZ, @intFromPtr(&ws), error.SizeFailed);
 }
 
 /// Raw mode belongs to the HOST terminal only. The isolated slave has
@@ -453,8 +475,8 @@ fn bindConsole(slave: linux.fd_t) TerminalError!void {
 }
 
 // Use raw Linux ioctl to avoid C variadic parameter translation issues.
-fn ioctl(fd: linux.fd_t, request: usize, arg: usize, err: TerminalError) TerminalError!usize {
-    const rc = linux.syscall3(.ioctl, @intCast(fd), request, arg);
+fn ioctl(fd: linux.fd_t, request: u32, arg: usize, err: TerminalError) TerminalError!usize {
+    const rc = linux.ioctl(fd, request, arg);
     const code = linux.errno(rc);
     if (code != .SUCCESS) {
         std.log.err("ioctl(0x{x}) failed: errno={t}", .{ request, code });
@@ -526,6 +548,7 @@ test "console socket pathname validation" {
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath(""));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("relative.sock"));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/run/a\x00b"));
+    try validateSocketPath("/" ++ @as([106]u8, @splat('a')));
     try std.testing.expectError(error.InvalidConsoleSocket, validateSocketPath("/" ++ @as([107]u8, @splat('a'))));
 }
 
@@ -547,21 +570,26 @@ test "exec PTY descriptor handoff and window size" {
 
     var unlocked: c_int = 0;
 
-    _ = try ioctl(pair.master, c.TIOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
-    pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer, sys.openBits(.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }), error.PtyPeerFailed));
+    _ = try ioctl(pair.master, linux.T.IOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
+    pair.slave = @intCast(try ioctl(pair.master, linux.T.IOCGPTPEER, sys.openBits(.{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }), error.PtyPeerFailed));
     try sendPtyMaster(channel[0], pair.master, 1000);
     const fd = (try receivePtyMaster(channel[1])) orelse return error.TestMissingPty;
 
     defer _ = linux.close(fd);
+    const fd_flags = linux.fcntl(fd, linux.F.GETFD, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd_flags));
+    try std.testing.expect(fd_flags & linux.FD_CLOEXEC != 0);
 
     _ = linux.close(pair.master);
     pair.master = -1;
     try resizeMaster(fd, .{ .rows = 31, .cols = 97 });
-    var ws = std.mem.zeroes(c.struct_winsize);
+    var ws: std.posix.winsize = undefined;
 
-    _ = try ioctl(pair.slave, c.TIOCGWINSZ, @intFromPtr(&ws), error.SizeFailed);
-    try std.testing.expectEqual(@as(u16, 31), ws.ws_row);
-    try std.testing.expectEqual(@as(u16, 97), ws.ws_col);
+    _ = try ioctl(pair.slave, linux.T.IOCGWINSZ, @intFromPtr(&ws), error.SizeFailed);
+    try std.testing.expectEqual(@as(u16, 31), ws.row);
+    try std.testing.expectEqual(@as(u16, 97), ws.col);
+    try std.testing.expectEqual(0, ws.xpixel);
+    try std.testing.expectEqual(0, ws.ypixel);
 
     const text = "thorcon-pty";
 
@@ -570,8 +598,81 @@ test "exec PTY descriptor handoff and window size" {
 
     try std.testing.expectEqual(1, linux.poll(@ptrCast(&pfd), 1, 1000));
     var received: [64]u8 = undefined;
-    const n = linux.read(fd, @ptrCast(&received), received.len);
+    const n = linux.read(fd, &received, received.len);
 
     try std.testing.expectEqual(text.len, n);
     try std.testing.expectEqualStrings(text, received[0..n]);
+}
+
+test "pidfd handoff over a stream preserves the process handle" {
+    var channel: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &channel));
+    defer _ = linux.close(channel[0]);
+    defer _ = linux.close(channel[1]);
+    const rc = linux.pidfd_open(linux.getpid(), 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOSYS, .PERM => return error.SkipZigTest,
+        else => return error.PidfdOpenFailed,
+    }
+    const original: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(original);
+    var sender = ChildConsole{ .fd = channel[0], .size = .{}, .timeout_ms = 1000 };
+    try sender.sendDescriptor(original, 'P');
+    const received = try receiveDescriptor(channel[1], 'P') orelse return error.MissingPidfd;
+    defer _ = linux.close(received);
+    try std.testing.expectEqual(0, linux.pidfd_send_signal(received, @fromBackingInt(0), null, 0));
+}
+
+test "invalid ancillary lengths are rejected" {
+    var control: [rightsSpace(1)]u8 align(linux.cmsg_align) = @splat(0);
+    const header: *linux.cmsghdr = @ptrCast(&control);
+    header.len = rights_offset - 1;
+    try std.testing.expectError(error.ReceiveFailed, takeDescriptor(&control));
+    header.len = control.len + 1;
+    try std.testing.expectError(error.ReceiveFailed, takeDescriptor(&control));
+}
+
+test "rejected PTY packets release every received descriptor" {
+    var channel: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &channel));
+    defer _ = linux.close(channel[0]);
+    defer _ = linux.close(channel[1]);
+
+    // A pipe reaches EOF only after all copies of its writer have closed.
+    inline for (.{ 1, 2, 6, 1, 1, 1 }, .{ "T", "T", "T", "P", "TT", "" }) |count, payload| {
+        var pipe: [2]linux.fd_t = undefined;
+        try std.testing.expectEqual(0, linux.pipe2(&pipe, .{ .NONBLOCK = true, .CLOEXEC = true }));
+        defer _ = linux.close(pipe[0]);
+        var control: [rightsSpace(count)]u8 align(linux.cmsg_align) = @splat(0);
+        const descriptors: [count]linux.fd_t = @splat(pipe[1]);
+        encodeRights(&control, &descriptors);
+        const iov = [_]std.posix.iovec_const{.{ .base = payload, .len = payload.len }};
+        const msg = linux.msghdr_const{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &control,
+            .controllen = control.len,
+            .flags = 0,
+        };
+        const sent = linux.sendmsg(channel[0], &msg, linux.MSG.NOSIGNAL);
+        _ = linux.close(pipe[1]);
+        try std.testing.expectEqual(payload.len, sent);
+        try std.testing.expectError(error.ReceiveFailed, receivePtyMaster(channel[1]));
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(0, linux.read(pipe[0], &byte, 1));
+    }
+}
+
+test "SCM_RIGHTS length excludes trailing alignment padding" {
+    const fd: linux.fd_t = 7;
+    var control: [rightsSpace(1)]u8 align(linux.cmsg_align) = @splat(0);
+    encodeRights(&control, &.{fd});
+    const header: *const linux.cmsghdr = @ptrCast(&control);
+    try std.testing.expectEqual(@sizeOf(linux.cmsghdr) + @sizeOf(linux.fd_t), header.len);
+    try std.testing.expectEqual(std.mem.alignForward(usize, header.len, linux.cmsg_align), control.len);
+    try std.testing.expectEqual(linux.SOL.SOCKET, header.level);
+    try std.testing.expectEqual(linux.SCM.RIGHTS, header.type);
 }

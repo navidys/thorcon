@@ -54,7 +54,7 @@ pub fn prepare(config: InitConfig) !void {
 
         var fs: sys.Statfs = undefined;
 
-        if (linux.errno(linux.chdir("/")) != .SUCCESS or linux.errno(linux.syscall2(.statfs, @intFromPtr("/"), @intFromPtr(&fs))) != .SUCCESS)
+        if (linux.errno(linux.chdir("/")) != .SUCCESS or linux.errno(sys.statfs("/", &fs)) != .SUCCESS)
             return error.JoinedRootFailed;
 
         if (config.readonly and (fs.f_flags & sys.ST_RDONLY) == 0)
