@@ -364,26 +364,14 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
     if (rec.status != .created and rec.status != .running and rec.status != .paused)
         return error.InvalidContainerState;
 
-    if (comptime !@hasDecl(c, "SYS_pidfd_open") or
-        !@hasDecl(c, "SYS_pidfd_send_signal"))
-        return error.PidfdUnavailable;
+    const linux = std.os.linux;
+    const opened = linux.pidfd_open(@intCast(rec.pid), 0);
 
-    const opened = c.syscall(
-        @as(c_long, c.SYS_pidfd_open),
-        @as(c_int, @intCast(rec.pid)),
-        @as(c_uint, 0),
-    );
-
-    if (opened < 0) {
-        const err = std.c._errno().*;
-
-        if (err == c.ENOSYS)
-            return error.PidfdUnavailable;
-
-        if (err == c.ESRCH)
-            return error.ProcessNotFound;
-
-        return errnoReported("pidfd_open", err, error.SignalFailed);
+    switch (linux.errno(opened)) {
+        .SUCCESS => {},
+        .NOSYS => return error.PidfdUnavailable,
+        .SRCH => return error.ProcessNotFound,
+        else => |err| return errnoReported("pidfd_open", @backingInt(err), error.SignalFailed),
     }
 
     const pidfd: c_int = @intCast(opened);
@@ -397,24 +385,13 @@ fn signalLocked(dir: *state.StateDir, rec: *state.Record, signal_number: c_int, 
         return error.ProcessNotFound;
     }
 
-    const rc = c.syscall(
-        @as(c_long, c.SYS_pidfd_send_signal),
-        @as(c_int, pidfd),
-        @as(c_int, signal_number),
-        @as(?*const anyopaque, null),
-        @as(c_uint, 0),
-    );
+    const rc = linux.pidfd_send_signal(pidfd, @fromBackingInt(@intCast(signal_number)), null, 0);
 
-    if (rc != 0) {
-        const err = std.c._errno().*;
-
-        if (err == c.ENOSYS)
-            return error.PidfdUnavailable;
-
-        if (err == c.ESRCH)
-            return error.ProcessNotFound;
-
-        return errnoReported("pidfd_send_signal", err, error.SignalFailed);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOSYS => return error.PidfdUnavailable,
+        .SRCH => return error.ProcessNotFound,
+        else => |err| return errnoReported("pidfd_send_signal", @backingInt(err), error.SignalFailed),
     }
 
     if (wait) {

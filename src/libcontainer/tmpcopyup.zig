@@ -1,6 +1,8 @@
 // Copy only from the covered directory into a fresh, private tmpfs.
 const std = @import("std");
 const c = @import("linux_c");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC;
 const failed = error.TmpCopyUpFailed;
 const CopyError = error{ TmpCopyUpFailed, TmpCopyUpTooDeep, UnsupportedTmpCopyUpEntry };
@@ -86,9 +88,11 @@ fn copyEntry(src: c_int, dst: c_int, name: [*:0]const u8, buf: []u8, depth: usiz
         .flags = c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC,
         .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_XDEV | c.RESOLVE_NO_SYMLINKS,
     };
-    const raw = c.syscall(c.SYS_openat2, src, name, &how, @as(usize, @sizeOf(c.struct_open_how)));
+    const raw = sys.openat2(src, name, &how);
 
-    if (raw < 0) return failed;
+    if (linux.errno(raw) != .SUCCESS)
+        return failed;
+
     const input: c_int = @intCast(raw);
 
     defer _ = c.close(input);

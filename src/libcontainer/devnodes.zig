@@ -2,6 +2,7 @@
 const std = @import("std");
 const c = @import("linux_c");
 const rootfs = @import("rootfs.zig");
+const linux = std.os.linux;
 pub const Device = @import("ocispec").runtime.LinuxDevice;
 
 fn kind(d: Device) c.mode_t {
@@ -60,9 +61,14 @@ pub const Node = struct {
 
     // Pin and inspect the actual mount, never chmod or chown a host device.
     pub fn pin(self: *Node, source: [*:0]const u8) !void {
-        const tree = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), source, @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC));
+        const tree = linux.syscall3(
+            .open_tree,
+            @as(usize, @bitCast(@as(isize, c.AT_FDCWD))),
+            @intFromPtr(source),
+            @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC),
+        );
 
-        if (tree < 0)
+        if (linux.errno(tree) != .SUCCESS)
             return error.RootlessDeviceUnavailable;
 
         self.tree = @intCast(tree);
@@ -132,7 +138,16 @@ pub const Node = struct {
 
             const empty: [*:0]const u8 = "";
 
-            if (c.syscall(c.SYS_move_mount, self.tree, empty, fd, empty, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH)) != 0)
+            const rc = linux.syscall5(
+                .move_mount,
+                @intCast(self.tree),
+                @intFromPtr(empty),
+                @intCast(fd),
+                @intFromPtr(empty),
+                @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH),
+            );
+
+            if (linux.errno(rc) != .SUCCESS)
                 return error.MountFailed;
 
             return;

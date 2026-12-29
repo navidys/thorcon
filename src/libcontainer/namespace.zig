@@ -199,6 +199,7 @@ pub const NamespaceError = error{
     CgroupNamespaceFailed,
     LoopbackSetupFailed,
     ChildReleaseFailed,
+    HostnameTooLong,
 };
 
 // Linux clone_args version 0 (64-byte ABI). All optional fields are zero.
@@ -625,9 +626,18 @@ fn waitForParent(fd: c_int) NamespaceError!void {
 }
 
 fn setupUTS(config: NamespaceConfig) NamespaceError!void {
-    if (c.sethostname(config.hostname.ptr, config.hostname.len) != 0) {
-        const err = std.c._errno().*;
-        std.log.err("sethostname failed: errno={d}", .{err});
+    if (config.hostname.len > linux.HOST_NAME_MAX)
+        return error.HostnameTooLong;
+
+    const rc = linux.syscall2(
+        .sethostname,
+        @intFromPtr(config.hostname.ptr),
+        config.hostname.len,
+    );
+
+    const set_hostname_rc = linux.errno(rc);
+    if (set_hostname_rc != .SUCCESS) {
+        std.log.err("sethostname failed: errno={t}", .{set_hostname_rc});
 
         return error.HostnameFailed;
     }

@@ -1,7 +1,9 @@
 const std = @import("std");
 
 const c = @import("linux_c");
+const sys = @import("linux_syscalls.zig");
 const devnodes = @import("devnodes.zig");
+const linux = std.os.linux;
 
 extern "c" fn pivot_root(
     new_root: [*:0]const u8,
@@ -340,13 +342,16 @@ pub fn cloneBind(m: *MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC;
 
     if (m.recursive) opts |= c.AT_RECURSIVE;
-    const fd = c.syscall(c.SYS_open_tree, @as(c_int, c.AT_FDCWD), m.source.?, opts);
 
-    if (fd < 0) {
-        logErrno("open_tree", m.source.?);
+    const fd = sys.openTree(c.AT_FDCWD, m.source.?, opts);
+    const err = linux.errno(fd);
+
+    if (err != .SUCCESS) {
+        std.log.err("open_tree({s}) failed: errno={t}", .{ m.source.?, err });
 
         return error.BindSourceFailed;
     }
+
     m.tree = @intCast(fd);
 
     // Recursive options include the root. Later non-recursive overrides
@@ -395,8 +400,10 @@ fn setAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, mask: u64) !void 
 }
 
 fn applyAttributes(fd: c_int, path: [*:0]const u8, opts: c_uint, attr: c.struct_mount_attr) !void {
-    if (c.syscall(c.SYS_mount_setattr, fd, path, opts, &attr, @as(usize, @sizeOf(c.struct_mount_attr))) != 0) {
-        logErrno("mount_setattr", path);
+    const err = linux.errno(sys.mountSetattr(fd, path, opts, &attr));
+
+    if (err != .SUCCESS) {
+        std.log.err("mount_setattr({s}) failed: errno={t}", .{ path, err });
 
         return error.MountFailed;
     }
@@ -478,17 +485,20 @@ fn attachBind(m: MountConfig) !void {
     var opts: c_uint = c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH;
 
     if (m.recursive) opts |= c.AT_RECURSIVE;
-    const fd = c.syscall(c.SYS_open_tree, m.tree, @as([*:0]const u8, ""), opts);
+    const fd = sys.openTree(m.tree, "", opts);
 
-    if (fd < 0)
+    if (linux.errno(fd) != .SUCCESS)
         return error.BindSourceFailed;
 
     const tree: c_int = @intCast(fd);
 
     defer _ = c.close(tree);
 
-    if (c.syscall(c.SYS_move_mount, tree, @as([*:0]const u8, ""), @as(c_int, c.AT_FDCWD), m.target, @as(c_uint, c.MOVE_MOUNT_F_EMPTY_PATH)) != 0) {
-        logErrno("move_mount", m.target);
+    const move_flags: linux.MOVE_MOUNT = @bitCast(@as(u32, c.MOVE_MOUNT_F_EMPTY_PATH));
+    const err = linux.errno(linux.move_mount(tree, "", c.AT_FDCWD, m.target, move_flags));
+
+    if (err != .SUCCESS) {
+        std.log.err("move_mount({s}) failed: errno={t}", .{ m.target, err });
 
         return error.MountFailed;
     }
@@ -692,10 +702,11 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         defer _ = c.close(null_fd);
 
         for (masks) |*mask| {
-            const clone = c.syscall(c.SYS_open_tree, null_fd, @as([*:0]const u8, ""), @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH));
+            const clone = sys.openTree(null_fd, "", c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH);
+            const err = linux.errno(clone);
 
-            if (clone < 0) {
-                logErrno("open_tree", "/dev/null");
+            if (err != .SUCCESS) {
+                std.log.err("open_tree(/dev/null) failed: errno={t}", .{err});
 
                 return error.BindSourceFailed;
             }
@@ -801,19 +812,22 @@ fn openNullDevice() !c_int {
 }
 
 fn emptyDirectoryMount() !c_int {
-    const fs = c.syscall(c.SYS_fsopen, @as([*:0]const u8, "tmpfs"), @as(c_uint, c.FSOPEN_CLOEXEC));
+    const opened = linux.fsopen("tmpfs", .{ .CLOEXEC = true });
 
-    if (fs < 0)
+    if (linux.errno(opened) != .SUCCESS)
         return error.MountFailed;
 
-    defer _ = c.close(@intCast(fs));
+    const fs: c_int = @intCast(opened);
 
-    if (c.syscall(c.SYS_fsconfig, fs, @as(c_uint, c.FSCONFIG_CMD_CREATE), @as(usize, 0), @as(usize, 0), @as(c_int, 0)) != 0)
+    defer _ = c.close(fs);
+
+    if (linux.errno(linux.fsconfig(fs, .CREATE, null, null, 0)) != .SUCCESS)
         return error.MountFailed;
 
-    const tree = c.syscall(c.SYS_fsmount, fs, @as(c_uint, c.FSMOUNT_CLOEXEC), @as(c_uint, restricted | c.MS_RDONLY));
+    const attrs: linux.MOUNT_ATTR = @bitCast(@as(u32, restricted | c.MS_RDONLY));
+    const tree = linux.fsmount(fs, .{ .CLOEXEC = true }, attrs);
 
-    if (tree < 0)
+    if (linux.errno(tree) != .SUCCESS)
         return error.MountFailed;
 
     return @intCast(tree);
@@ -826,9 +840,9 @@ fn readonlyMount(fd: c_int, directory: bool) !c_int {
     // it. Never change the attributes of the containing filesystem.
     const scope: c_uint = if (directory) c.AT_RECURSIVE else 0;
     const opts = @as(c_uint, c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH) | scope;
-    const clone = c.syscall(c.SYS_open_tree, fd, @as([*:0]const u8, ""), opts);
+    const clone = sys.openTree(fd, "", opts);
 
-    if (clone < 0)
+    if (linux.errno(clone) != .SUCCESS)
         return error.BindSourceFailed;
 
     const tree: c_int = @intCast(clone);
@@ -849,35 +863,41 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
         .flags = c.O_PATH | c.O_CLOEXEC,
         .resolve = c.RESOLVE_IN_ROOT | c.RESOLVE_NO_MAGICLINKS,
     };
-    const fd = c.syscall(c.SYS_openat2, @as(c_int, c.AT_FDCWD), target.ptr, &how, @as(usize, @sizeOf(c.struct_open_how)));
+    const opened = sys.openat2(c.AT_FDCWD, target.ptr, &how);
 
-    if (fd < 0) {
+    switch (linux.errno(opened)) {
+        .SUCCESS => {},
         // A masked ancestor can already have hidden this entry.
-        if (std.c._errno().* == c.ENOENT) return;
-        logErrno("open protected path", target.ptr);
+        .NOENT => return,
+        else => |err| {
+            std.log.err("open protected path({s}) failed: errno={t}", .{ target, err });
 
-        return error.InvalidMountPoint;
+            return error.InvalidMountPoint;
+        },
     }
-    defer _ = c.close(@intCast(fd));
+
+    const fd: c_int = @intCast(opened);
+
+    defer _ = c.close(fd);
 
     var info: c.struct_stat = undefined;
 
-    if (c.fstat(@intCast(fd), &info) != 0)
+    if (c.fstat(fd, &info) != 0)
         return error.InvalidMountPoint;
 
-    const empty: [*:0]const u8 = "";
     const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
     const tree = switch (protection) {
         .mask => |null_fd| if (directory) try emptyDirectoryMount() else null_fd,
-        .readonly => try readonlyMount(@intCast(fd), directory),
+        .readonly => try readonlyMount(fd, directory),
     };
     defer if (directory or protection == .readonly) {
         _ = c.close(tree);
     };
-    const flags_mask = c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH;
+    const move_flags: linux.MOVE_MOUNT = @bitCast(@as(u32, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH));
+    const err = linux.errno(linux.move_mount(tree, "", fd, "", move_flags));
 
-    if (c.syscall(c.SYS_move_mount, tree, empty, fd, empty, @as(c_uint, flags_mask)) != 0) {
-        logErrno("protect path", target.ptr);
+    if (err != .SUCCESS) {
+        std.log.err("protect path({s}) failed: errno={t}", .{ target, err });
 
         return error.MountFailed;
     }
