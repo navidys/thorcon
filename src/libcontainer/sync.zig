@@ -97,8 +97,9 @@ const Deadline = struct {
 fn nowMs() SyncError!u64 {
     var ts: linux.timespec = undefined;
 
-    if (sys.result(linux.clock_gettime(.MONOTONIC, &ts)) != 0)
-        return fail("clock_gettime", std.c._errno().*, error.ClockFailed);
+    const code = linux.errno(linux.clock_gettime(.MONOTONIC, &ts));
+    if (code != .SUCCESS)
+        return fail("clock_gettime", code, error.ClockFailed);
 
     return @as(u64, @intCast(ts.sec)) * 1000 +
         @as(u64, @intCast(ts.nsec)) / 1_000_000;
@@ -124,14 +125,12 @@ fn waitEvent(fd: c_int, events: c_short, deadline: Deadline) SyncError!void {
         if (timeout == 0)
             return error.Timeout;
 
-        const rc = sys.result(linux.poll(@ptrCast(&pfd), 1, timeout));
+        const rc = linux.poll(@ptrCast(&pfd), 1, timeout);
 
-        if (rc < 0) {
-            const err = std.c._errno().*;
-
-            if (err == c.EINTR) continue;
-
-            return fail("poll sync socket", err, error.PollFailed);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return fail("poll sync socket", err, error.PollFailed),
         }
 
         if (rc == 0) continue;
@@ -153,18 +152,13 @@ fn sendPacket(fd: c_int, packet: Packet, deadline: Deadline) SyncError!void {
 
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
-        const n = sys.count(linux.sendto(fd, @ptrCast(&bytes), bytes.len, c.MSG_NOSIGNAL, null, 0));
+        const n = linux.sendto(fd, @ptrCast(&bytes), bytes.len, c.MSG_NOSIGNAL, null, 0);
 
-        if (n < 0) {
-            const err = std.c._errno().*;
-
-            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK)
-                continue;
-
-            if (err == c.EPIPE or err == c.ECONNRESET or err == c.ENOTCONN)
-                return error.PeerDisconnected;
-
-            return fail("send sync packet", err, error.SendFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR, .AGAIN => continue,
+            .PIPE, .CONNRESET, .NOTCONN => return error.PeerDisconnected,
+            else => |err| return fail("send sync packet", err, error.SendFailed),
         }
 
         if (n != packet_size)
@@ -180,18 +174,13 @@ fn recvPacket(fd: c_int, deadline: Deadline) SyncError!?Packet {
     while (true) {
         try waitEvent(fd, @as(c_short, c.POLLIN), deadline);
         // MSG_TRUNC detects messages exceeding the expected packet size.
-        const n = sys.count(linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, c.MSG_TRUNC, null, null));
+        const n = linux.recvfrom(fd, @ptrCast(&bytes), bytes.len, c.MSG_TRUNC, null, null);
 
-        if (n < 0) {
-            const err = std.c._errno().*;
-
-            if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK)
-                continue;
-
-            if (err == c.ECONNRESET or err == c.ENOTCONN)
-                return error.PeerDisconnected;
-
-            return fail("recv sync packet", err, error.ReceiveFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR, .AGAIN => continue,
+            .CONNRESET, .NOTCONN => return error.PeerDisconnected,
+            else => |err| return fail("recv sync packet", err, error.ReceiveFailed),
         }
 
         if (n == 0) return null;
@@ -241,8 +230,9 @@ pub const ReadyPair = struct {
     pub fn init() SyncError!ReadyPair {
         var fds: [2]c_int = undefined;
 
-        if (sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds)) != 0)
-            return fail("socketpair readiness", std.c._errno().*, error.SocketFailed);
+        const code = linux.errno(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &fds));
+        if (code != .SUCCESS)
+            return fail("socketpair readiness", code, error.SocketFailed);
 
         return .{ .parent_fd = fds[0], .child_fd = fds[1] };
     }
@@ -398,20 +388,18 @@ pub const StartGate = struct {
 
         errdefer _ = linux.close(fd);
 
-        if (sys.result(linux.bind(fd, @ptrCast(&addr), addressLength())) != 0) {
-            const err = std.c._errno().*;
-
-            if (err == c.EADDRINUSE)
-                return error.SocketExists;
-
-            return fail("bind start socket", err, error.BindFailed);
+        switch (linux.errno(linux.bind(fd, @ptrCast(&addr), addressLength()))) {
+            .SUCCESS => {},
+            .ADDRINUSE => return error.SocketExists,
+            else => |err| return fail("bind start socket", err, error.BindFailed),
         }
 
         // Only remove our own, newly bound socket on a listen failure.
         errdefer removeSocket(path) catch {};
 
-        if (sys.result(linux.listen(fd, 8)) != 0)
-            return fail("listen start socket", std.c._errno().*, error.ListenFailed);
+        const code = linux.errno(linux.listen(fd, 8));
+        if (code != .SUCCESS)
+            return fail("listen start socket", code, error.ListenFailed);
 
         return .{ .fd = fd };
     }
@@ -434,17 +422,14 @@ pub const StartGate = struct {
 
         while (true) {
             try waitEvent(self.fd, @as(c_short, c.POLLIN), deadline);
-            const peer = sys.result(linux.accept4(self.fd, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK));
+            const rc = linux.accept4(self.fd, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK);
 
-            if (peer < 0) {
-                const err = std.c._errno().*;
-
-                if (err == c.EINTR or err == c.EAGAIN or err == c.EWOULDBLOCK or
-                    err == c.ECONNABORTED) continue;
-
-                return fail("accept start socket", err, error.AcceptFailed);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN, .CONNABORTED => continue,
+                else => |err| return fail("accept start socket", err, error.AcceptFailed),
             }
-
+            const peer: linux.fd_t = @intCast(rc);
             var keep_peer = false;
 
             defer {
@@ -532,12 +517,11 @@ pub fn start(path: []const u8, timeout_ms: u32) SyncError!StartOutcome {
 }
 
 fn makeSocket() SyncError!c_int {
-    const fd = sys.result(linux.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0));
+    const rc = linux.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
 
-    if (fd < 0)
-        return fail("socket", std.c._errno().*, error.SocketFailed);
-
-    return fd;
+    const code = linux.errno(rc);
+    if (code != .SUCCESS) return fail("socket", code, error.SocketFailed);
+    return @intCast(rc);
 }
 
 fn makeAddress(path: []const u8) SyncError!c.struct_sockaddr_un {
@@ -562,27 +546,29 @@ fn addressLength() c.socklen_t {
 }
 
 fn connectSocket(fd: c_int, addr: *const c.struct_sockaddr_un, deadline: Deadline) SyncError!void {
-    if (sys.result(linux.connect(fd, @ptrCast(addr), addressLength())) == 0) return;
-    const err = std.c._errno().*;
-    switch (err) {
-        c.ENOENT, c.ECONNREFUSED => return error.StartUnavailable,
-        c.EAGAIN => return error.StartBusy, // local listen backlog full
-        c.EINPROGRESS => {},
-        else => return fail("connect start socket", err, error.ConnectFailed),
+    switch (linux.errno(linux.connect(fd, @ptrCast(addr), addressLength()))) {
+        .INPROGRESS => {},
+        else => |err| return connectResult(err),
     }
 
     try waitEvent(fd, @as(c_short, c.POLLOUT), deadline);
     var socket_err: c_int = 0;
     var len: c.socklen_t = @intCast(@sizeOf(c_int));
 
-    if (sys.result(linux.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, @ptrCast(&socket_err), &len)) != 0)
-        return fail("getsockopt SO_ERROR", std.c._errno().*, error.ConnectFailed);
+    const code = linux.errno(linux.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, @ptrCast(&socket_err), &len));
+    if (code != .SUCCESS)
+        return fail("getsockopt SO_ERROR", code, error.ConnectFailed);
 
-    switch (socket_err) {
-        0 => return,
-        c.ENOENT, c.ECONNREFUSED => return error.StartUnavailable,
-        c.EAGAIN => return error.StartBusy,
-        else => return fail("connect start socket", socket_err, error.ConnectFailed),
+    // SO_ERROR contains a positive errno, unlike a raw syscall result.
+    return connectResult(@fromBackingInt(@intCast(socket_err)));
+}
+
+fn connectResult(err: linux.E) SyncError!void {
+    switch (err) {
+        .SUCCESS => return,
+        .NOENT, .CONNREFUSED => return error.StartUnavailable,
+        .AGAIN => return error.StartBusy, // local listen backlog full
+        else => return fail("connect start socket", err, error.ConnectFailed),
     }
 }
 
@@ -598,29 +584,25 @@ pub fn removeSocket(path: []const u8) SyncError!void {
 
     var info: sys.Stat = undefined;
 
-    if (sys.lstat(path_z.ptr, &info) != 0) {
-        const err = std.c._errno().*;
-
-        if (err == c.ENOENT) return;
-
-        return fail("lstat start socket", err, error.RemoveFailed);
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, path_z.ptr, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &info))) {
+        .SUCCESS => {},
+        .NOENT => return,
+        else => |err| return fail("lstat start socket", err, error.RemoveFailed),
     }
 
     if ((info.mode & @as(c.mode_t, @intCast(c.S_IFMT))) !=
         @as(c.mode_t, @intCast(c.S_IFSOCK)))
         return error.NotSocket;
 
-    if (sys.result(linux.unlink(path_z.ptr)) != 0) {
-        const err = std.c._errno().*;
-
-        if (err == c.ENOENT) return;
-
-        return fail("unlink start socket", err, error.RemoveFailed);
+    switch (linux.errno(linux.unlink(path_z.ptr))) {
+        .SUCCESS => {},
+        .NOENT => return,
+        else => |err| return fail("unlink start socket", err, error.RemoveFailed),
     }
 }
 
-fn fail(operation: []const u8, err: c_int, result: SyncError) SyncError {
-    std.log.err("{s} failed: errno={d}", .{ operation, err });
+fn fail(operation: []const u8, err: linux.E, result: SyncError) SyncError {
+    std.log.err("{s} failed: errno={t}", .{ operation, err });
 
     return result;
 }
@@ -688,23 +670,26 @@ test "readiness timeout" {
 fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     var dir = "/tmp/thorcon-sync-XXXXXX".*;
 
-    if (sys.createTemp(&dir, .directory) < 0)
+    if (linux.errno(sys.createTemp(&dir, .directory)) != .SUCCESS)
         return error.TestDirectoryFailed;
 
-    defer _ = sys.result(linux.rmdir(&dir));
+    defer _ = linux.rmdir(&dir);
 
     var buf: [108]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/start.sock", .{dir[0..dir.len]}, 0);
+    try removeSocket(path);
+    try std.testing.expectError(error.StartUnavailable, start(path, 100));
     var gate = try StartGate.create(path);
 
     defer gate.deinit();
     defer removeSocket(path) catch {};
+    try std.testing.expectError(error.SocketExists, StartGate.create(path));
 
-    const pid = sys.result(linux.fork());
+    const rc = linux.fork();
 
-    if (pid < 0)
+    if (linux.errno(rc) != .SUCCESS)
         return error.ForkFailed;
-
+    const pid: linux.pid_t = @intCast(rc);
     if (pid == 0) {
         var ticket = gate.waitForStart(3000) catch linux.exit_group(1);
 
@@ -724,12 +709,11 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
             var arg0 = "/bin/true".*;
             var argv = [_:null]?[*:0]u8{&arg0};
 
-            _ = sys.result(linux.execve("/bin/true", @ptrCast(&argv), @ptrCast(std.c.environ)));
-            const err = std.c._errno().*;
+            const err = @backingInt(linux.errno(linux.execve("/bin/true", @ptrCast(&argv), @ptrCast(std.c.environ))));
             ticket.reportExecFailure(err) catch linux.exit_group(2);
             linux.exit_group(3);
         }
-        ticket.reportExecFailure(c.ENOENT) catch linux.exit_group(2);
+        ticket.reportExecFailure(@backingInt(linux.E.NOENT)) catch linux.exit_group(2);
         linux.exit_group(0);
     }
 
@@ -738,9 +722,9 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
 
     defer {
         if (!reaped) {
-            _ = sys.result(linux.kill(pid, .KILL));
+            _ = linux.kill(pid, .KILL);
 
-            while (sys.result(sys.waitpid(pid, null, 0)) < 0 and std.c._errno().* == c.EINTR) {}
+            while (linux.errno(sys.waitpid(pid, null, 0)) == .INTR) {}
         }
     }
 
@@ -749,19 +733,18 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
     try std.testing.expectEqual(expected, std.meta.activeTag(result));
     switch (result) {
         .exec_failed => |err| {
-            try std.testing.expectEqual(@as(i32, c.ENOENT), err);
+            try std.testing.expectEqual(@as(i32, @backingInt(linux.E.NOENT)), err);
         },
         .exec_channel_closed, .missing_process, .start_hooks_failed => {},
     }
 
     var status: c_int = 0;
 
-    while (true) {
-        if (sys.result(sys.waitpid(pid, &status, 0)) == pid) break;
-
-        if (std.c._errno().* != c.EINTR)
-            return error.WaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.WaitFailed,
+    };
     reaped = true;
     try std.testing.expectEqual(@as(c_int, 0), status);
 }

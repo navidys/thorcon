@@ -96,6 +96,7 @@ pub const DirIterator = struct {
     buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined,
     pos: usize = 0,
     end: usize = 0,
+    last_error: linux.E = .SUCCESS,
 
     pub fn next(self: *DirIterator) error{ReadDirectoryFailed}!?[*:0]const u8 {
         while (self.pos == self.end) {
@@ -103,8 +104,8 @@ pub const DirIterator = struct {
             switch (linux.errno(rc)) {
                 .INTR => continue,
                 .SUCCESS => if (rc == 0) return null,
-                else => {
-                    _ = result(rc);
+                else => |err| {
+                    self.last_error = err;
                     return error.ReadDirectoryFailed;
                 },
             }
@@ -118,8 +119,8 @@ pub const DirIterator = struct {
 };
 
 /// Replace the final six Xs and create the entry exclusively. Returns the
-/// file descriptor for a file, zero for a directory, or -1 with errno set.
-pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) c_int {
+/// raw syscall result for linux.errno() (a file descriptor or zero on success).
+pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) usize {
     const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
     const suffix = template[template.len - 6 ..];
     for (0..100) |_| {
@@ -129,7 +130,7 @@ pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) c_int {
             switch (linux.errno(rc)) {
                 .INTR => continue,
                 .SUCCESS => filled += rc,
-                else => return result(rc),
+                else => return rc,
             }
         }
         for (suffix) |*byte| byte.* = alphabet[byte.* & 63];
@@ -137,8 +138,7 @@ pub fn createTemp(template: [:0]u8, kind: enum { file, directory }) c_int {
             .file => linux.open(template.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600),
             .directory => linux.mkdir(template.ptr, 0o700),
         };
-        if (linux.errno(rc) != .EXIST) return result(rc);
+        if (linux.errno(rc) != .EXIST) return rc;
     }
-    @import("std").c._errno().* = c.EEXIST;
-    return -1;
+    return @bitCast(-@as(isize, @backingInt(linux.E.EXIST)));
 }

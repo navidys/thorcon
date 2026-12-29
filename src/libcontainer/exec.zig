@@ -237,22 +237,24 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         null;
 
     for ([_]c_int{ 0, 1, 2 }) |fd| {
-        if (sys.result(linux.fcntl(fd, c.F_GETFD, 0)) < 0)
+        if (linux.errno(linux.fcntl(fd, c.F_GETFD, 0)) != .SUCCESS)
             return error.InvalidStdio;
     }
 
-    if (config.tty and config.interactive and !sys.isatty(0))
+    var term: linux.termios = undefined;
+    const stdin_tty = config.interactive and linux.errno(linux.tcgetattr(0, &term)) == .SUCCESS;
+    if (config.tty and config.interactive and !stdin_tty)
         return error.ExecTtyInputRequiresTerminal;
 
     if (config.interactive and !config.tty) {
-        if (sys.isatty(0))
+        if (stdin_tty)
             return error.ExecTtyRequired;
 
         // Do not pass a host directory, device or socket into the
         // workload. Only explicitly requested pipe/file input is accepted.
         var info: sys.Stat = undefined;
 
-        if (sys.fstat(0, &info) != 0)
+        if (linux.errno(linux.statx(0, "", linux.AT.EMPTY_PATH | linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &info)) != .SUCCESS)
             return error.InvalidStdio;
 
         const kind = info.mode & c.S_IFMT;
@@ -296,8 +298,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
     // Socketpair avoids SIGPIPE if the stage dies before release.
     var gate: [2]c_int = .{ -1, -1 };
 
-    if (sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &gate)) != 0)
-        return failed("exec release socketpair", error.PipeFailed);
+    _ = try checked(linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &gate), "exec release socketpair", error.PipeFailed);
 
     defer closePair(&gate);
     // Internal fd handoff channel; not the container's primary console
@@ -328,8 +329,9 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         const console = try terminal.ChildConsole.connect(path, tty_size, 30_000);
 
         tty_channel[1] = console.fd;
-    } else if (config.tty and sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel)) != 0)
-        return failed("exec PTY socketpair", error.PipeFailed);
+    } else if (config.tty) {
+        _ = try checked(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0, &tty_channel), "exec PTY socketpair", error.PipeFailed);
+    }
     const host_pid = linux.getpid();
 
     {
@@ -397,9 +399,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
             }
         }
 
-        const pid = sys.result(linux.fork());
-
-        if (pid < 0) return failed("fork exec stage", error.ForkFailed);
+        const pid: linux.pid_t = @intCast(try checked(linux.fork(), "fork exec stage", error.ForkFailed));
 
         if (pid == 0) {
             dir.closeInChild();
@@ -442,7 +442,7 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
             // before releasing it, so conmon can track even a short command.
             var child: c.pid_t = 0;
 
-            if (sys.count(linux.recvfrom(gate[1], @ptrCast(&child), @sizeOf(c.pid_t), c.MSG_WAITALL, null, null)) != @sizeOf(c.pid_t) or child <= 0)
+            if (linux.recvfrom(gate[1], @ptrCast(&child), @sizeOf(c.pid_t), c.MSG_WAITALL, null, null) != @sizeOf(c.pid_t) or child <= 0)
                 return error.ExecChildFailed;
 
             if (config.pidfd_socket) |socket|
@@ -463,10 +463,11 @@ pub fn run(allocator: std.mem.Allocator, config: ExecConfig) !u8 {
         const status = try detachedStatus(output[0]);
 
         if (external) {
-            while (sys.result(sys.waitpid(stage_pid.?, null, 0)) < 0) {
-                if (std.c._errno().* != c.EINTR)
-                    return error.ExecChildFailed;
-            }
+            while (true) switch (linux.errno(sys.waitpid(stage_pid.?, null, 0))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return error.ExecChildFailed,
+            };
             stage_pid = null;
         } else if (status == 0) stage_pid = null; // The stage now supervises independently.
         if (status == 126 or status == 127)
@@ -491,8 +492,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
 
     const raw = linux.syscall2(.pidfd_open, @intCast(rec.pid), 0);
 
-    if (sysErrno(raw) != 0)
-        return rawFailed("pidfd_open", raw, error.ProcessNotFound);
+    _ = try checked(raw, "pidfd_open", error.ProcessNotFound);
 
     t.pidfd = @intCast(raw);
     try ensureAlive(t.pidfd);
@@ -503,10 +503,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}", .{rec.pid}, 0);
 
-    t.procfd = sys.result(linux.open(path.ptr, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
-
-    if (t.procfd < 0)
-        return failed("open container proc directory", error.ProcessNotFound);
+    t.procfd = @intCast(try checked(linux.open(path.ptr, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0), "open container proc directory", error.ProcessNotFound));
 
     try checkFs(t.procfd, 0x9fa0); // PROC_SUPER_MAGIC
 
@@ -537,19 +534,20 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         t.ns_flags |= c.CLONE_NEWCGROUP;
 
     // Hosts without CONFIG_TIME_NS expose no time namespace link.
-    if (sys.result(linux.access("/proc/self/ns/time", c.F_OK)) == 0) {
-        if (!try sameNamespace(t.procfd, "ns/time", "/proc/self/ns/time"))
-            t.ns_flags |= c.CLONE_NEWTIME;
-    } else if (std.c._errno().* != c.ENOENT) return error.ReadTargetFailed;
+    switch (linux.errno(linux.access("/proc/self/ns/time", c.F_OK))) {
+        .SUCCESS => {
+            if (!try sameNamespace(t.procfd, "ns/time", "/proc/self/ns/time"))
+                t.ns_flags |= c.CLONE_NEWTIME;
+        },
+        .NOENT => {},
+        else => return error.ReadTargetFailed,
+    }
 
     if (try sameNamespace(t.procfd, "ns/mnt", "/proc/self/ns/mnt") or
         try sameNamespace(t.procfd, "ns/pid", "/proc/self/ns/pid"))
         return error.NamespaceNotIsolated;
 
-    t.rootfd = sys.result(linux.openat(t.procfd, "root", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
-
-    if (t.rootfd < 0)
-        return failed("open container root", error.OpenRootFailed);
+    t.rootfd = @intCast(try checked(linux.openat(t.procfd, "root", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0), "open container root", error.OpenRootFailed));
 
     const status = try readProc(a, t.procfd, "status");
 
@@ -569,10 +567,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
         t.seccomp = filter;
     } else if (!std.mem.eql(u8, mode, "0")) return error.ExecSeccompUnsupported;
     // Pin host procfs before entering the target mount namespace.
-    const host_proc = sys.result(linux.open("/proc/self", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
-
-    if (host_proc < 0)
-        return error.ReadTargetFailed;
+    const host_proc: linux.fd_t = @intCast(try checked(linux.open("/proc/self", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0), "open host proc", error.ReadTargetFailed));
 
     defer _ = linux.close(host_proc);
 
@@ -590,7 +585,7 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (apparmor) {
         try @import("config.zig").validateString(profile.?);
 
-        if (sys.result(linux.access("/proc/self/attr/apparmor/exec", c.F_OK)) != 0)
+        if (linux.errno(linux.access("/proc/self/attr/apparmor/exec", c.F_OK)) != .SUCCESS)
             return error.ExecLsmUnsupported;
 
         t.apparmor_command = try std.fmt.allocPrint(a, "exec {s}", .{profile.?});
@@ -599,15 +594,12 @@ fn openTarget(a: std.mem.Allocator, rec: *state.Record, overrides: *const Enviro
     if (selinux) {
         try @import("config.zig").validateString(requested.?);
 
-        if (sys.result(linux.access("/sys/fs/selinux/enforce", c.F_OK)) != 0)
+        if (linux.errno(linux.access("/sys/fs/selinux/enforce", c.F_OK)) != .SUCCESS)
             return error.ExecLsmUnsupported;
     }
 
     if (selinux or apparmor) {
-        t.label_proc = sys.result(linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
-
-        if (t.label_proc < 0)
-            return error.ReadTargetFailed;
+        t.label_proc = @intCast(try checked(linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0), "open host proc", error.ReadTargetFailed));
 
         try checkFs(t.label_proc, 0x9fa0);
     } else if (host_label) |label| {
@@ -672,15 +664,15 @@ fn stage(
 ) noreturn {
     // This process never executes user code. It remains outside the
     // target PID namespace and supervises the actual exec child.
-    prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("stage parent death signal", 125);
+    prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch |err| childFail("stage parent death signal", err);
 
     if (linux.getppid() != host_pid) linux.exit_group(125);
 
-    if (sys.result(linux.setsid()) < 0) childFail("setsid exec stage", 125);
+    _ = childChecked(linux.setsid(), "setsid exec stage");
 
     if (!config.detach) {
-        if (sys.result(linux.dup2(out, 1)) < 0 or sys.result(linux.dup2(errout, 2)) < 0)
-            childFail("exec stdio", 125);
+        _ = childChecked(linux.dup2(out, 1), "exec stdout");
+        _ = childChecked(linux.dup2(errout, 2), "exec stderr");
 
         _ = linux.close(out);
         _ = linux.close(errout);
@@ -689,24 +681,22 @@ fn stage(
     // Even interactive PTY exec must not pass host stdin to the child.
     if (!config.monitored() and (!config.interactive or config.tty)) {
         const mode: c_int = if (config.detach) c.O_RDWR else c.O_RDONLY;
-        const fd = sys.result(linux.open("/dev/null", @bitCast(@as(u32, @intCast(mode | c.O_CLOEXEC))), 0));
-
-        if (fd < 0 or sys.result(linux.dup2(fd, 0)) < 0) childFail("exec stdin", 125);
+        const fd: linux.fd_t = @intCast(childChecked(linux.open("/dev/null", @bitCast(@as(u32, @intCast(mode | c.O_CLOEXEC))), 0), "open /dev/null"));
+        _ = childChecked(linux.dup2(fd, 0), "exec stdin");
         _ = linux.close(fd);
     }
-    receiveRelease(gate) catch childFail("exec cgroup release", 125);
+    receiveRelease(gate) catch |err| childFail("exec cgroup release", err);
 
     if (!config.publishPid()) _ = linux.close(gate);
 
     if (config.detach)
-        prctl(c.PR_SET_PDEATHSIG, 0) catch childFail("detach exec stage", 125);
+        prctl(c.PR_SET_PDEATHSIG, 0) catch |err| childFail("detach exec stage", err);
 
     closeFd(&target.cgfd);
 
     // Join the verified namespaces atomically, including the user
     // namespace that owns the container's other namespaces.
-    if (sys.result(linux.setns(target.pidfd, @intCast(target.ns_flags))) != 0)
-        childFail("setns(container pidfd)", 125);
+    _ = childChecked(linux.setns(target.pidfd, @intCast(target.ns_flags)), "setns(container pidfd)");
 
     closeFd(&target.pidfd);
 
@@ -716,15 +706,16 @@ fn stage(
         // The stage exits via _exit after supervising the command.
         var env_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const a = env_arena.allocator();
-        const env = readProc(a, target.procfd, "environ") catch childFail("read init environment", 125);
+        const env = readProc(a, target.procfd, "environ") catch |err| childFail("read init environment", err);
 
-        target.envp = parseEnvironment(a, env, overrides) catch childFail("parse init environment", 125);
+        target.envp = parseEnvironment(a, env, overrides) catch |err| childFail("parse init environment", err);
     }
     closeFd(&target.procfd);
 
     // The namespace change alone does not select PID1's filesystem root.
-    if (sys.result(linux.fchdir(target.rootfd)) != 0 or sys.result(linux.chroot(".")) != 0 or sys.result(linux.chdir("/")) != 0)
-        childFail("enter container root", 125);
+    _ = childChecked(linux.fchdir(target.rootfd), "fchdir container root");
+    _ = childChecked(linux.chroot("."), "chroot");
+    _ = childChecked(linux.chdir("/"), "chdir /");
 
     closeFd(&target.rootfd);
 
@@ -742,11 +733,9 @@ fn stage(
         };
     }
 
-    var signals = Signals.init() catch childFail("exec stage signal monitor", 125);
-    var life = makePipe() catch childFail("exec lifecycle pipe", 125);
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0) childFail("fork command in PID namespace", 125);
+    var signals = Signals.init() catch |err| childFail("exec stage signal monitor", err);
+    var life = makePipe() catch |err| childFail("exec lifecycle pipe", err);
+    const pid: linux.pid_t = @intCast(childChecked(linux.fork(), "fork command in PID namespace"));
 
     if (pid == 0) {
         signals.closeInChild();
@@ -760,10 +749,9 @@ fn stage(
         if (pty) |*pair| {
             // The final child, inside the PID namespace, must become
             // the session leader and acquire the controlling terminal.
-            pair.attachControllingTerminal() catch childFail("exec controlling terminal", 125);
-            terminal.sendPtyMaster(tty_socket, pair.master, 30_000) catch
-                childFail("exec PTY handoff", 125);
-            pair.redirectStdio() catch childFail("exec PTY redirect", 125);
+            pair.attachControllingTerminal() catch |err| childFail("exec controlling terminal", err);
+            terminal.sendPtyMaster(tty_socket, pair.master, 30_000) catch |err| childFail("exec PTY handoff", err);
+            pair.redirectStdio() catch |err| childFail("exec PTY redirect", err);
             pair.deinit();
         }
 
@@ -773,7 +761,7 @@ fn stage(
 
     if (config.publishPid()) {
         // Block the workload until the host has published its PID.
-        if (sys.count(linux.sendto(gate, @ptrCast(&pid), @sizeOf(c.pid_t), c.MSG_NOSIGNAL, null, 0)) != @sizeOf(c.pid_t)) {
+        if (linux.sendto(gate, @ptrCast(&pid), @sizeOf(c.pid_t), c.MSG_NOSIGNAL, null, 0) != @sizeOf(c.pid_t)) {
             cancelAndReap(pid);
             linux.exit_group(125);
         }
@@ -816,10 +804,8 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         else
             "thread-self/attr/exec";
 
-        const fd = sys.result(linux.openat(target.label_proc, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0));
-
-        if (fd < 0 or sys.count(linux.write(fd, label.ptr, label.len)) != label.len)
-            childFail("set exec security label", 125);
+        const fd: linux.fd_t = @intCast(childChecked(linux.openat(target.label_proc, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0), "open exec security label"));
+        if (childChecked(linux.write(fd, label.ptr, label.len), "set exec security label") != label.len) childFail("set exec security label", error.ShortWrite);
 
         _ = linux.close(fd);
         _ = linux.close(target.label_proc);
@@ -830,29 +816,31 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         @import("io_priority.zig").apply(spec.ioPriority) catch linux.exit_group(125);
     }
 
-    rlimit.apply(target.rlimits) catch childFail("apply exec rlimits", 125);
+    rlimit.apply(target.rlimits) catch |err| childFail("apply exec rlimits", err);
 
     const id = target.identity;
     const nnp = config.noNewPrivileges(target.no_new_privileges);
 
     if (!nnp) {
         if (target.seccomp) |filter| {
-            if (process.protectDescriptors(config.preserve_fds) != 0)
-                childFail("protect exec descriptors", 125);
+            const protect_err = process.protectDescriptors(config.preserve_fds);
+            if (protect_err != 0) {
+                std.log.err("protect exec descriptors: errno={d}", .{protect_err});
+                linux.exit_group(125);
+            }
 
-            filter.install() catch childFail("install exec seccomp", 125);
+            filter.install() catch |err| childFail("install exec seccomp", err);
         }
     }
-    target.capabilities.prepare(id.uid) catch childFail("prepare exec capabilities", 125);
+    target.capabilities.prepare(id.uid) catch |err| childFail("prepare exec capabilities", err);
 
-    if ((!target.groups_locked and sys.result(linux.setgroups(id.groups.len, id.groups.ptr)) != 0) or
-        sys.result(linux.setresgid(id.gid, id.gid, id.gid)) != 0 or
-        sys.result(linux.setresuid(id.uid, id.uid, id.uid)) != 0)
-        childFail("set exec credentials", 125);
-    target.capabilities.apply(id.uid) catch childFail("apply exec capabilities", 125);
+    if (!target.groups_locked) _ = childChecked(linux.setgroups(id.groups.len, id.groups.ptr), "setgroups");
+    _ = childChecked(linux.setresgid(id.gid, id.gid, id.gid), "setresgid");
+    _ = childChecked(linux.setresuid(id.uid, id.uid, id.uid), "setresuid");
+    target.capabilities.apply(id.uid) catch |err| childFail("apply exec capabilities", err);
 
     if (nnp)
-        prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch childFail("exec no_new_privs", 125);
+        prctl(c.PR_SET_NO_NEW_PRIVS, 1) catch |err| childFail("exec no_new_privs", err);
 
     if (config.spec) |spec| {
         if (spec.user.umask) |mask| _ = linux.syscall1(.umask, mask);
@@ -862,10 +850,10 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
         // set*id can clear PR_SET_PDEATHSIG; set it after credential changes.
         // A parent outside this PID namespace appears as PPID 0, so use a
         // lifeline pipe to detect death between fork and this prctl call.
-        prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch childFail("exec parent death signal", 125);
+        prctl(c.PR_SET_PDEATHSIG, c.SIGKILL) catch |err| childFail("exec parent death signal", err);
         var pfd: linux.pollfd = .{ .fd = life_fd, .events = c.POLLIN, .revents = 0 };
 
-        if (sys.result(linux.poll(@ptrCast(&pfd), 1, 0)) != 0) linux.exit_group(125);
+        if (linux.poll(@ptrCast(&pfd), 1, 0) != 0) linux.exit_group(125);
     }
     _ = linux.close(life_fd);
 
@@ -883,32 +871,38 @@ fn workload(config: ExecConfig, target: *const Target, life_fd: c_int, startup: 
     };
     std.c.environ = proc.envp;
     // Set a conservative terminal type only if PID1 did not specify one.
-    if (config.tty and c.setenv("TERM", "xterm", 0) != 0)
-        childFail("setenv(TERM)", 125);
+    if (config.tty and c.setenv("TERM", "xterm", 0) != 0) {
+        std.log.err("setenv(TERM): errno={t}", .{libcErrno()});
+        linux.exit_group(125);
+    }
 
     if (nnp) {
         if (target.seccomp) |filter|
-            filter.install() catch childFail("install exec seccomp", 125);
+            filter.install() catch |err| childFail("install exec seccomp", err);
     }
 
     if (config.detach) {
         // Keep host stderr for setup diagnostics only. stdin is already /dev/null.
-        if (!config.monitored() and (sys.result(linux.dup2(0, 1)) < 0 or sys.result(linux.dup2(0, 2)) < 0))
-            childFail("detach stdio", 125);
+        if (!config.monitored()) {
+            _ = childChecked(linux.dup2(0, 1), "detach stdout");
+            _ = childChecked(linux.dup2(0, 2), "detach stderr");
+        }
 
         sendStatus(startup, 0);
     }
     _ = libc.execvp(proc.path, proc.argv);
-    const e = std.c._errno().*;
-
-    if (config.detach) sendStatus(startup, if (e == c.ENOENT) 127 else 126);
-    std.log.err("execvp({s}): errno={d}", .{ proc.path, e });
-    linux.exit_group(if (e == c.ENOENT) 127 else 126);
+    const err = libcErrno();
+    const exit_code: u8 = if (err == .NOENT) 127 else 126;
+    if (config.detach) sendStatus(startup, exit_code);
+    std.log.err("execvp({s}): errno={t}", .{ proc.path, err });
+    linux.exit_group(exit_code);
 }
 
 fn sendStatus(fd: c_int, code: u8) void {
-    while (sys.count(linux.write(fd, @ptrCast(&code), 1)) != 1) {
-        if (std.c._errno().* != c.EINTR) linux.exit_group(125);
+    while (true) {
+        const n = linux.write(fd, @ptrCast(&code), 1);
+        if (n == 1) return;
+        if (linux.errno(n) != .INTR) linux.exit_group(125);
     }
 }
 
@@ -919,12 +913,12 @@ fn detachedStatus(fd: c_int) !u8 {
 
     while (true) {
         var code: u8 = undefined;
-        const n = sys.count(linux.read(fd, @ptrCast(&code), 1));
+        const n = linux.read(fd, @ptrCast(&code), 1);
 
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            return error.ReadExecStatusFailed;
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.ReadExecStatusFailed,
         }
 
         if (n == 0) return if (ready) 0 else 125;
@@ -1029,10 +1023,7 @@ fn parseEnvironment(a: std.mem.Allocator, bytes: []const u8, overrides: *const E
 }
 
 fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
-    const fd = sys.result(linux.openat(dir, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0));
-
-    if (fd < 0)
-        return failed("open proc/cgroup file", error.ReadTargetFailed);
+    const fd: linux.fd_t = @intCast(try checked(linux.openat(dir, name, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0), "open proc/cgroup file", error.ReadTargetFailed));
 
     defer _ = linux.close(fd);
 
@@ -1040,66 +1031,58 @@ fn readProc(a: std.mem.Allocator, dir: c_int, name: [*:0]const u8) ![]u8 {
     var buf: [4096]u8 = undefined;
 
     while (true) {
-        const n = sys.count(linux.read(fd, @ptrCast(&buf), buf.len));
+        const n = linux.read(fd, @ptrCast(&buf), buf.len);
 
         if (n == 0) break;
 
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            return failed("read proc/cgroup file", error.ReadTargetFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return failed("read proc/cgroup file", err, error.ReadTargetFailed),
         }
 
-        const len: usize = @intCast(n);
-
-        if (data.items.len + len > 1024 * 1024)
+        if (data.items.len + n > 1024 * 1024)
             return error.TargetDataTooLarge;
 
-        try data.appendSlice(a, buf[0..len]);
+        try data.appendSlice(a, buf[0..n]);
     }
 
     return data.toOwnedSlice(a);
 }
 
 fn readLabel(a: std.mem.Allocator, dir: c_int) !?[]const u8 {
-    const fd = sys.result(linux.openat(dir, "attr/current", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0));
-
-    if (fd < 0) {
-        const e = std.c._errno().*;
-
-        if (e == c.ENOENT or e == c.EINVAL or e == c.EOPNOTSUPP)
-            return null;
-
-        return error.ReadTargetFailed;
+    const rc = linux.openat(dir, "attr/current", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT, .INVAL, .OPNOTSUPP => return null,
+        else => return error.ReadTargetFailed,
     }
+    const fd: linux.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
 
     var buf: [8192]u8 = undefined;
 
     while (true) {
-        const n = sys.count(linux.read(fd, @ptrCast(&buf), buf.len));
+        const n = linux.read(fd, @ptrCast(&buf), buf.len);
 
-        if (n < 0) {
-            const e = std.c._errno().*;
-
-            if (e == c.EINTR) continue;
-
-            if (e == c.EINVAL or e == c.EOPNOTSUPP) return null;
-
-            return error.ReadTargetFailed;
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .INVAL, .OPNOTSUPP => return null,
+            else => return error.ReadTargetFailed,
         }
 
-        if (n == @as(isize, buf.len))
+        if (n == buf.len)
             return error.TargetDataTooLarge;
 
-        return try a.dupe(u8, buf[0..@intCast(n)]);
+        return try a.dupe(u8, buf[0..n]);
     }
 }
 
 fn checkFs(fd: c_int, magic: c_long) !void {
     var fs: c.struct_statfs = undefined;
 
-    if (sys.result(sys.fstatfs(fd, &fs)) != 0 or fs.f_type != magic)
+    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != magic)
         return error.InvalidFilesystem;
 }
 
@@ -1107,8 +1090,8 @@ fn sameNamespace(dir: c_int, name: [*:0]const u8, self: [*:0]const u8) !bool {
     var lhs: sys.Stat = undefined;
     var rhs: sys.Stat = undefined;
 
-    if (sys.fstatat(dir, name, &lhs, 0) != 0 or sys.stat(self, &rhs) != 0)
-        return failed("stat namespace", error.ReadTargetFailed);
+    _ = try checked(linux.statx(dir, name, linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &lhs), "stat target namespace", error.ReadTargetFailed);
+    _ = try checked(linux.statx(linux.AT.FDCWD, self, linux.AT.NO_AUTOMOUNT, .BASIC_STATS, &rhs), "stat host namespace", error.ReadTargetFailed);
 
     return sys.device(lhs) == sys.device(rhs) and lhs.ino == rhs.ino;
 }
@@ -1117,23 +1100,22 @@ fn ensureAlive(fd: c_int) !void {
     var p: linux.pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
 
     while (true) {
-        const n = sys.result(linux.poll(@ptrCast(&p), 1, 0));
+        const n = linux.poll(@ptrCast(&p), 1, 0);
 
         if (n == 0) return;
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
-
-        if (n < 0) return failed("poll pidfd", error.ReadTargetFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return failed("poll pidfd", err, error.ReadTargetFailed),
+        }
 
         return error.ProcessNotFound;
     }
 }
 
 fn attach(fd: c_int, pid: c_int) !void {
-    const procs = sys.result(linux.openat(fd, "cgroup.procs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0));
-
-    if (procs < 0)
-        return failed("open cgroup.procs", error.CgroupAttachFailed);
+    const procs: linux.fd_t = @intCast(try checked(linux.openat(fd, "cgroup.procs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0), "open cgroup.procs", error.CgroupAttachFailed));
 
     defer _ = linux.close(procs);
 
@@ -1141,13 +1123,13 @@ fn attach(fd: c_int, pid: c_int) !void {
     const value = try std.fmt.bufPrint(&buf, "{d}\n", .{pid});
 
     while (true) {
-        const n = sys.count(linux.write(procs, value.ptr, value.len));
+        const n = linux.write(procs, value.ptr, value.len);
 
-        if (n == @as(isize, @intCast(value.len))) return;
-
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
-
-        return failed("write cgroup.procs", error.CgroupAttachFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => if (n == value.len) return else return error.CgroupAttachFailed,
+            .INTR => continue,
+            else => |err| return failed("write cgroup.procs", err, error.CgroupAttachFailed),
+        }
     }
 }
 
@@ -1155,11 +1137,11 @@ fn release(fd: c_int) !void {
     const token: u8 = 1;
 
     while (true) {
-        const n = sys.count(linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0));
+        const n = linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0);
 
         if (n == 1) return;
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (linux.errno(n) == .INTR) continue;
 
         return error.ChildReleaseFailed;
     }
@@ -1169,11 +1151,11 @@ fn receiveRelease(fd: c_int) !void {
     var token: u8 = 0;
 
     while (true) {
-        const n = sys.count(linux.read(fd, @ptrCast(&token), 1));
+        const n = linux.read(fd, @ptrCast(&token), 1);
 
         if (n == 1 and token == 1) return;
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (linux.errno(n) == .INTR) continue;
 
         return error.ChildReleaseFailed;
     }
@@ -1182,8 +1164,7 @@ fn receiveRelease(fd: c_int) !void {
 fn makePipe() ![2]c_int {
     var fds: [2]c_int = undefined;
 
-    if (sys.result(linux.pipe2(&fds, .{ .CLOEXEC = true })) != 0)
-        return failed("pipe2", error.PipeFailed);
+    _ = try checked(linux.pipe2(&fds, .{ .CLOEXEC = true }), "pipe2", error.PipeFailed);
 
     return fds;
 }
@@ -1197,7 +1178,7 @@ const superviseTty = monitor.superviseTty;
 fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout: *c_int) !u8 {
     while (true) {
         var status: c_int = 0;
-        const n = sys.result(sys.waitpid(pid, &status, c.WNOHANG));
+        const n = sys.waitpid(pid, &status, c.WNOHANG);
 
         if (n == pid) {
             owned.* = null;
@@ -1209,12 +1190,13 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
             return decodeStatus(status);
         }
 
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            if (std.c._errno().* == c.ECHILD) owned.* = null;
-
-            return failed("waitpid exec", error.WaitFailed);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| {
+                if (err == .CHILD) owned.* = null;
+                return failed("waitpid exec", err, error.WaitFailed);
+            },
         }
 
         var fds = [_]linux.pollfd{
@@ -1222,12 +1204,12 @@ fn supervise(pid: c_int, owned: *?c_int, signals: *Signals, out: *c_int, errout:
             .{ .fd = out.*, .events = c.POLLIN, .revents = 0 },
             .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
         };
-        const ready = sys.result(linux.poll(&fds, fds.len, 100));
+        const ready = linux.poll(&fds, fds.len, 100);
 
-        if (ready < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            return failed("poll exec", error.WaitFailed);
+        switch (linux.errno(ready)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return failed("poll exec", err, error.WaitFailed),
         }
 
         if (fds[0].revents != 0)
@@ -1252,26 +1234,23 @@ fn decodeStatus(status: c_int) u8 {
 fn prctl(option: usize, arg: usize) !void {
     const raw = linux.syscall5(.prctl, option, arg, 0, 0, 0);
 
-    if (sysErrno(raw) != 0)
-        return rawFailed("prctl", raw, error.CapabilityFailed);
+    _ = try checked(raw, "prctl", error.CapabilityFailed);
 }
 
 fn cancelAndReap(pid: c_int) void {
     // Only call for a child whose wait status has not been consumed.
     while (true) {
-        const n = sys.result(sys.waitpid(pid, null, c.WNOHANG));
+        const n = sys.waitpid(pid, null, c.WNOHANG);
 
         if (n == pid) return;
 
         if (n == 0) break;
 
-        if (std.c._errno().* != c.EINTR) return;
+        if (linux.errno(n) != .INTR) return;
     }
-    _ = sys.result(linux.kill(pid, .KILL));
+    _ = linux.kill(pid, .KILL);
 
-    while (sys.result(sys.waitpid(pid, null, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR) break;
-    }
+    while (linux.errno(sys.waitpid(pid, null, 0)) == .INTR) {}
 }
 
 fn closeFd(fd: *c_int) void {
@@ -1284,31 +1263,34 @@ fn closePair(fds: *[2]c_int) void {
     closeFd(&fds[1]);
 }
 
-fn sysErrno(raw: usize) c_int {
-    const signed: isize = @bitCast(raw);
-
-    if (signed < 0 and signed >= -4095) return @intCast(-signed);
-
-    return 0;
+// Only libc calls (setenv and execvp) report failure through thread-local errno.
+fn libcErrno() linux.E {
+    return @fromBackingInt(@intCast(std.c._errno().*));
 }
 
-fn rawFailed(op: []const u8, raw: usize, e: anyerror) anyerror {
-    std.log.err("{s}: errno={d}", .{ op, sysErrno(raw) });
-
-    return e;
+fn checked(rc: usize, op: []const u8, failure: anyerror) !usize {
+    const err = linux.errno(rc);
+    if (err != .SUCCESS) return failed(op, err, failure);
+    return rc;
 }
 
-fn failed(op: []const u8, e: anyerror) anyerror {
-    const eno = std.c._errno().*;
-    std.log.err("{s}: errno={d}", .{ op, eno });
-
-    return e;
+fn failed(op: []const u8, err: linux.E, failure: anyerror) anyerror {
+    std.log.err("{s}: errno={t}", .{ op, err });
+    return failure;
 }
 
-fn childFail(op: []const u8, code: c_int) noreturn {
-    const eno = std.c._errno().*;
-    std.log.err("{s} failed (errno={d})", .{ op, eno });
-    linux.exit_group(code);
+fn childChecked(rc: usize, op: []const u8) usize {
+    const err = linux.errno(rc);
+    if (err != .SUCCESS) {
+        std.log.err("{s}: errno={t}", .{ op, err });
+        linux.exit_group(125);
+    }
+    return rc;
+}
+
+fn childFail(op: []const u8, err: anyerror) noreturn {
+    std.log.err("{s} failed: {s}", .{ op, @errorName(err) });
+    linux.exit_group(125);
 }
 
 test "effective credentials and status parsing" {
@@ -1445,4 +1427,16 @@ test "OCI exec validates scheduler and OOM score and defaults I/O priority" {
     try std.testing.expectError(error.InvalidSchedulerPriority, fromProcess(a, "demo", prefix ++
         \\"scheduler":{"policy":"SCHED_FIFO","priority":0}}
     ));
+}
+
+test "missing security label is optional" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expect(try readLabel(std.testing.allocator, tmp.dir.handle) == null);
+}
+
+test "detached status distinguishes read failure from EOF" {
+    var pipe = try makePipe();
+    defer closePair(&pipe);
+    try std.testing.expectError(error.ReadExecStatusFailed, detachedStatus(pipe[1]));
 }
