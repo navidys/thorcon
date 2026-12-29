@@ -1,4 +1,6 @@
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 
 const terminal = @import("terminal.zig");
 const c = @import("linux_c");
@@ -14,55 +16,40 @@ pub const MonitorError = error{
 pub const Monitor = struct {
     signal_fd: c_int,
     handoff: c_int = -1,
-    original_mask: c.sigset_t,
+    original_mask: linux.sigset_t,
 
     const Self = @This();
 
     pub fn init() MonitorError!Self {
-        var mask: c.sigset_t = undefined;
-        var original_mask: c.sigset_t = undefined;
+        var mask = linux.sigemptyset();
+        var original_mask: linux.sigset_t = undefined;
 
-        _ = c.sigemptyset(&mask);
+        const signals = [_]linux.SIG{ .CHLD, .WINCH, .PIPE, .TERM, .INT, .QUIT, .HUP, .USR1, .USR2 };
+        for (signals) |sig| linux.sigaddset(&mask, sig);
 
-        const signals = [_]c_int{
-            c.SIGCHLD,
-            c.SIGWINCH,
-            c.SIGPIPE,
-            c.SIGTERM,
-            c.SIGINT,
-            c.SIGQUIT,
-            c.SIGHUP,
-            c.SIGUSR1,
-            c.SIGUSR2,
-        };
-
-        for (signals) |sig| {
-            _ = c.sigaddset(&mask, sig);
-        }
-
-        if (c.sigprocmask(
+        if (sys.result(linux.sigprocmask(
             c.SIG_BLOCK,
             &mask,
             &original_mask,
-        ) != 0) {
+        )) != 0) {
             logErrno("sigprocmask");
 
             return error.SignalMaskFailed;
         }
 
         errdefer {
-            _ = c.sigprocmask(
+            _ = linux.sigprocmask(
                 c.SIG_SETMASK,
                 &original_mask,
                 null,
             );
         }
 
-        const fd = c.signalfd(
+        const fd = sys.result(linux.signalfd(
             -1,
             &mask,
             c.SFD_CLOEXEC,
-        );
+        ));
 
         if (fd < 0) {
             logErrno("signalfd");
@@ -77,10 +64,10 @@ pub const Monitor = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.handoff >= 0) _ = c.close(self.handoff);
-        _ = c.close(self.signal_fd);
+        if (self.handoff >= 0) _ = linux.close(self.handoff);
+        _ = linux.close(self.signal_fd);
 
-        _ = c.sigprocmask(
+        _ = linux.sigprocmask(
             c.SIG_SETMASK,
             &self.original_mask,
             null,
@@ -94,13 +81,13 @@ pub const Monitor = struct {
     // The host monitor's signal descriptor must
     // not remain open inside the container.
     pub fn closeInChild(self: *const Self) void {
-        if (self.handoff >= 0) _ = c.close(self.handoff);
-        _ = c.close(self.signal_fd);
+        if (self.handoff >= 0) _ = linux.close(self.handoff);
+        _ = linux.close(self.signal_fd);
     }
 
     pub fn forward(self: *Self, pid: c_int, master: c_int) MonitorError!void {
         const info = try self.readSignal();
-        const sig: c_int = @intCast(info.ssi_signo);
+        const sig: c_int = @intCast(info.signo);
 
         switch (sig) {
             c.SIGCHLD, c.SIGPIPE => {},
@@ -132,15 +119,11 @@ pub const Monitor = struct {
 
     fn readSignal(
         self: *Self,
-    ) MonitorError!c.struct_signalfd_siginfo {
-        var info: c.struct_signalfd_siginfo = undefined;
+    ) MonitorError!linux.signalfd_siginfo {
+        var info: linux.signalfd_siginfo = undefined;
 
         while (true) {
-            const count = c.read(
-                self.signal_fd,
-                &info,
-                @sizeOf(c.struct_signalfd_siginfo),
-            );
+            const count = sys.count(linux.read(self.signal_fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo)));
 
             if (count < 0) {
                 if (std.c._errno().* == c.EINTR)
@@ -152,7 +135,7 @@ pub const Monitor = struct {
             }
 
             if (count !=
-                @sizeOf(c.struct_signalfd_siginfo))
+                @sizeOf(linux.signalfd_siginfo))
             {
                 return error.SignalReadFailed;
             }
@@ -166,11 +149,7 @@ fn checkExit(pid: c.pid_t) MonitorError!?u8 {
     while (true) {
         var status: c_int = 0;
 
-        const result = c.waitpid(
-            pid,
-            &status,
-            c.WNOHANG,
-        );
+        const result = sys.result(sys.waitpid(pid, &status, c.WNOHANG));
 
         if (result == 0)
             return null;
@@ -194,7 +173,7 @@ fn forwardSignal(pid: c.pid_t, sig: c_int) void {
         .{ sig, pid },
     );
 
-    if (c.kill(pid, sig) != 0) {
+    if (sys.result(linux.kill(pid, @fromBackingInt(@intCast(sig)))) != 0) {
         if (std.c._errno().* != c.ESRCH) {
             logErrno("kill");
         }
@@ -205,10 +184,10 @@ pub fn terminateAndReap(pid: c.pid_t) void {
     if (pid <= 0)
         return;
 
-    _ = c.kill(pid, c.SIGKILL);
+    _ = sys.result(linux.kill(pid, .KILL));
 
     while (true) {
-        const result = c.waitpid(pid, null, 0);
+        const result = sys.result(sys.waitpid(pid, null, 0));
 
         if (result >= 0)
             return;
@@ -245,9 +224,9 @@ test "wait status distinguishes normal exits, signals and core dumps" {
 }
 
 pub fn nonblocking(fd: c_int) !void {
-    const flags = c.fcntl(fd, c.F_GETFL);
+    const flags = sys.result(linux.fcntl(fd, c.F_GETFL, 0));
 
-    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+    if (flags < 0 or sys.result(linux.fcntl(fd, c.F_SETFL, @intCast(flags | c.O_NONBLOCK))) < 0)
         return failed("fcntl O_NONBLOCK", error.PipeFailed);
 }
 
@@ -265,7 +244,7 @@ pub fn superviseTty(
     resize_on_handoff: bool,
 ) !u8 {
     var read_input = interactive;
-    const host_tty = c.isatty(0) == 1;
+    const host_tty = sys.isatty(0);
     var master: c_int = -1;
 
     defer closeFd(&master);
@@ -282,7 +261,7 @@ pub fn superviseTty(
 
     while (true) {
         var status: c_int = 0;
-        const n = c.waitpid(pid, &status, c.WNOHANG);
+        const n = sys.result(sys.waitpid(pid, &status, c.WNOHANG));
 
         if (n == pid) {
             owned.* = null;
@@ -307,7 +286,7 @@ pub fn superviseTty(
         const can_read = read_input and master >= 0 and first == end;
         const master_events: c_short = @as(c_short, c.POLLIN) |
             (if (first < end) @as(c_short, c.POLLOUT) else 0);
-        var fds = [_]c.struct_pollfd{
+        var fds = [_]linux.pollfd{
             .{ .fd = signals.signal_fd, .events = c.POLLIN, .revents = 0 },
             .{ .fd = out.*, .events = c.POLLIN, .revents = 0 },
             .{ .fd = errout.*, .events = c.POLLIN, .revents = 0 },
@@ -319,7 +298,7 @@ pub fn superviseTty(
                 -1, .events = c.POLLIN, .revents = 0 },
         };
 
-        if (c.poll(&fds, fds.len, 100) < 0) {
+        if (sys.result(linux.poll(&fds, fds.len, 100)) < 0) {
             if (std.c._errno().* == c.EINTR) continue;
 
             return failed("poll terminal workload", error.WaitFailed);
@@ -355,7 +334,7 @@ pub fn superviseTty(
             return error.InvalidPtyDescriptor;
 
         if (master >= 0 and can_read and fds[5].revents != 0) {
-            const count = c.read(0, &input, input.len);
+            const count = sys.count(linux.read(0, @ptrCast(&input), input.len));
 
             if (count == 0) {
                 // A pipe cannot half-close a PTY. Send a cooked EOF once
@@ -376,7 +355,7 @@ pub fn superviseTty(
         }
 
         if (master >= 0 and first < end) {
-            const count = c.write(master, input[first..end].ptr, end - first);
+            const count = sys.count(linux.write(master, input[first..end].ptr, end - first));
 
             if (count > 0) {
                 first += @intCast(count);
@@ -407,7 +386,7 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
 
     if (received) |fd| {
         if (master.* >= 0) {
-            _ = c.close(fd);
+            _ = linux.close(fd);
 
             return error.InvalidPtyDescriptor;
         }
@@ -423,7 +402,7 @@ fn drainPty(master: *c_int, iterations: usize) !void {
     var buf: [8192]u8 = undefined;
 
     for (0..iterations) |_| {
-        const n = c.read(master.*, &buf, buf.len);
+        const n = sys.count(linux.read(master.*, @ptrCast(&buf), buf.len));
 
         if (n == 0) {
             closeFd(master);
@@ -451,7 +430,7 @@ fn drainPty(master: *c_int, iterations: usize) !void {
         var offset: usize = 0;
 
         while (offset < count) {
-            const written = c.write(1, buf[offset..count].ptr, count - offset);
+            const written = sys.count(linux.write(1, buf[offset..count].ptr, count - offset));
 
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
 
@@ -468,7 +447,7 @@ pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
     var buf: [8192]u8 = undefined;
 
     for (0..iterations) |_| {
-        const n = c.read(fd.*, &buf, buf.len);
+        const n = sys.count(linux.read(fd.*, @ptrCast(&buf), buf.len));
 
         if (n == 0) {
             closeFd(fd);
@@ -488,7 +467,7 @@ pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
         var offset: usize = 0;
 
         while (offset < size) {
-            const written = c.write(destination, buf[offset..size].ptr, size - offset);
+            const written = sys.count(linux.write(destination, buf[offset..size].ptr, size - offset));
 
             if (written < 0 and std.c._errno().* == c.EINTR) continue;
 
@@ -501,7 +480,7 @@ pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
 }
 
 fn closeFd(fd: *c_int) void {
-    if (fd.* >= 0) _ = c.close(fd.*);
+    if (fd.* >= 0) _ = linux.close(fd.*);
     fd.* = -1;
 }
 

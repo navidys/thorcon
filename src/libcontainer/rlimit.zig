@@ -1,5 +1,7 @@
 // Linux per-process resource limits from OCI process.rlimits.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 const oci = @import("ocispec").runtime;
 
 pub const Limit = oci.PosixRlimit;
@@ -80,7 +82,7 @@ test "applying limits in a child leaves the runtime limits unchanged" {
     const before = try std.posix.getrlimit(.NOFILE);
     const hard = @min(256, before.max);
     const soft = hard / 2;
-    const pid = std.c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
@@ -89,19 +91,19 @@ test "applying limits in a child leaves the runtime limits unchanged" {
         apply(&.{
             .{ .type = .RlimitNofile, .soft = soft, .hard = hard },
             .{ .type = .RlimitCore, .soft = 0, .hard = 0 },
-        }) catch std.c._exit(1);
-        const files = std.posix.getrlimit(.NOFILE) catch std.c._exit(2);
-        const core = std.posix.getrlimit(.CORE) catch std.c._exit(3);
+        }) catch linux.exit_group(1);
+        const files = std.posix.getrlimit(.NOFILE) catch linux.exit_group(2);
+        const core = std.posix.getrlimit(.CORE) catch linux.exit_group(3);
 
         if (files.cur != soft or files.max != hard or core.cur != 0 or core.max != 0)
-            std.c._exit(4);
+            linux.exit_group(4);
 
-        std.c._exit(0);
+        linux.exit_group(0);
     }
 
     var status: c_int = undefined;
 
-    while (std.c.waitpid(pid, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
         if (std.c._errno().* != @backingInt(std.os.linux.E.INTR))
             return error.WaitFailed;
     }

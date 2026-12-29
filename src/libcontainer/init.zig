@@ -1,4 +1,6 @@
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 
 const rootfs = @import("rootfs.zig");
 const process = @import("process.zig");
@@ -44,17 +46,17 @@ fn consoleOwner(creds: credentials.CredentialsConfig) terminal.Owner {
 
 /// Runs during OCI create, in the isolated child, before the start gate.
 pub fn prepare(config: InitConfig) !void {
-    std.log.debug("container initialization: pid={d}", .{c.getpid()});
+    std.log.debug("container initialization: pid={d}", .{linux.getpid()});
 
     // Joined roots are already selected. Inherited mounts need a local
     // root change only. Neither case may alter the shared mount table.
     if (config.shared_mount or config.inherit_mount) {
-        if (config.inherit_mount and c.chroot(config.rootfs_path) != 0)
+        if (config.inherit_mount and sys.result(linux.chroot(config.rootfs_path)) != 0)
             return error.ChrootFailed;
 
         var fs: c.struct_statfs = undefined;
 
-        if (c.chdir("/") != 0 or c.statfs("/", &fs) != 0)
+        if (sys.result(linux.chdir("/")) != 0 or sys.result(linux.syscall2(.statfs, @intFromPtr("/"), @intFromPtr(&fs))) != 0)
             return error.JoinedRootFailed;
 
         if (config.readonly and (fs.f_flags & c.ST_RDONLY) == 0)
@@ -85,7 +87,7 @@ pub fn prepare(config: InitConfig) !void {
 
     // 3. Switch to the OCI process credentials.
     if (config.no_new_privileges) {
-        if (c.prctl(c.PR_SET_NO_NEW_PRIVS, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0)
+        if (sys.result(linux.prctl(c.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0)
             return error.NoNewPrivilegesFailed;
     }
     // Without no_new_privs the kernel requires CAP_SYS_ADMIN to attach.
@@ -115,8 +117,8 @@ pub fn prepare(config: InitConfig) !void {
 /// The create/start lifecycle instead calls prepare() and
 /// process.execAfterStart() in runtime.zig.
 pub fn run(config: InitConfig) noreturn {
-    std.log.debug("container execution: pid={d}", .{c.getpid()});
-    process.run(config.process orelse c._exit(125));
+    std.log.debug("container execution: pid={d}", .{linux.getpid()});
+    process.run(config.process orelse linux.exit_group(125));
 }
 
 test "console ownership uses the process UID and primary GID" {

@@ -3,6 +3,7 @@
 // Caller must be single-threaded when createPaused() is called. The raw
 // clone syscalls have fork-like semantics but do not run libc's atfork hooks.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
 const idmap = @import("idmap.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -46,7 +47,7 @@ pub const TimeNamespace = struct {
     // unshare changes time_for_children only. Offsets become immutable
     // when the first child enters the namespace.
     fn prepare(self: TimeNamespace) !void {
-        if (c.unshare(c.CLONE_NEWTIME) != 0)
+        if (sys.result(linux.unshare(@intCast(c.CLONE_NEWTIME))) != 0)
             return error.TimeNamespaceFailed;
 
         var buf: [80]u8 = undefined;
@@ -98,7 +99,7 @@ fn openTargets(paths: Paths) !Handles {
         try validatePath(path);
         var buf: [4096]u8 = undefined;
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
-        const fd = c.open(name.ptr, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOCTTY);
+        const fd = sys.result(linux.open(name.ptr, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0));
 
         if (fd < 0) {
             std.log.err("open {s} namespace {s}: errno={d}", .{ @tagName(kind), path, std.c._errno().* });
@@ -109,7 +110,7 @@ fn openTargets(paths: Paths) !Handles {
 
         var fs: c.struct_statfs = undefined;
 
-        if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x6e736673 or c.ioctl(fd, c.NS_GET_NSTYPE) != flag(kind))
+        if (sys.result(sys.fstatfs(fd, &fs)) != 0 or fs.f_type != 0x6e736673 or sys.result(linux.ioctl(fd, c.NS_GET_NSTYPE, 0)) != flag(kind))
             return error.WrongNamespaceType;
     }
 
@@ -120,7 +121,7 @@ fn closeTargets(handles: Handles) void {
     for (order) |kind| {
         const fd = handles.get(kind);
 
-        if (fd >= 0) _ = c.close(fd);
+        if (fd >= 0) _ = linux.close(fd);
     }
 }
 
@@ -130,7 +131,7 @@ fn joinTargets(handles: Handles, mount_only: bool) !void {
 
         if (fd < 0 or (kind == .Mount) != mount_only) continue;
 
-        if (c.setns(fd, flag(kind)) != 0) {
+        if (sys.result(linux.setns(fd, @intCast(flag(kind)))) != 0) {
             std.log.err("setns({s}): errno={d}", .{ @tagName(kind), std.c._errno().* });
 
             return error.JoinNamespaceFailed;
@@ -139,15 +140,15 @@ fn joinTargets(handles: Handles, mount_only: bool) !void {
 }
 
 fn groupsLocked() !bool {
-    const fd = c.open("/proc/self/setgroups", c.O_RDONLY | c.O_CLOEXEC);
+    const fd = sys.result(linux.open("/proc/self/setgroups", .{ .CLOEXEC = true }, 0));
 
     if (fd < 0)
         return error.ReadSetgroupsFailed;
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var buf: [16]u8 = undefined;
-    const n = c.read(fd, &buf, buf.len);
+    const n = sys.count(linux.read(fd, @ptrCast(&buf), buf.len));
 
     if (n <= 0)
         return error.ReadSetgroupsFailed;
@@ -248,18 +249,18 @@ pub fn createPaused(
         return error.InvalidSynchronizationDescriptors;
     }
 
-    var locked = config.new_user and c.geteuid() != 0 and config.gid_map.len <= 1;
+    var locked = config.new_user and linux.geteuid() != 0 and config.gid_map.len <= 1;
     const pid = try spawnViaIntermediate(namespaceFlags(config), config, &locked);
 
     if (pid != 0) {
-        _ = c.close(ready_read_fd);
+        _ = linux.close(ready_read_fd);
 
         return .{ .parent = pid };
     }
 
     // Only the child enters this branch. Never return an error to the
     // caller here: it would execute the host runtime's cleanup logic.
-    _ = c.close(ready_write_fd);
+    _ = linux.close(ready_write_fd);
     waitForParent(ready_read_fd) catch |err| childFailure(err);
 
     // The parent has completed any requested cgroup attachment.
@@ -342,29 +343,29 @@ fn namespaceFlags(config: NamespaceConfig) usize {
 }
 
 fn writeProcFile(path: [*:0]const u8, value: []const u8) !void {
-    const fd = c.open(path, c.O_WRONLY | c.O_CLOEXEC);
+    const fd = sys.result(linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0));
 
     if (fd < 0)
         return error.OpenProcFileFailed;
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
-    if (c.write(fd, value.ptr, value.len) != value.len)
+    if (sys.count(linux.write(fd, value.ptr, value.len)) != value.len)
         return error.WriteProcFileFailed;
 }
 
 fn signalMapping(fd: c_int) !void {
     const token: u8 = 1;
 
-    if (c.send(fd, &token, 1, c.MSG_NOSIGNAL) != 1)
+    if (sys.count(linux.sendto(fd, @ptrCast(&token), 1, c.MSG_NOSIGNAL, null, 0)) != 1)
         return error.MappingSyncFailed;
 }
 
 fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
-    const uid = c.geteuid();
-    const gid = c.getegid();
+    const uid = linux.geteuid();
+    const gid = linux.getegid();
 
-    if (c.unshare(c.CLONE_NEWUSER) != 0)
+    if (sys.result(linux.unshare(@intCast(c.CLONE_NEWUSER))) != 0)
         return error.UserNamespaceFailed;
 
     var buf: [64]u8 = undefined;
@@ -385,7 +386,7 @@ fn enterUserNamespace(config: NamespaceConfig, fd: c_int) !void {
     // A privileged launcher may itself be outside the installed ranges.
     // Enter mapped root before touching the bundle or creating tmpfs nodes.
     if (uid == 0) {
-        if (c.setgroups(0, null) != 0 or c.setresgid(0, 0, 0) != 0 or c.setresuid(0, 0, 0) != 0)
+        if (sys.result(linux.setgroups(0, &.{})) != 0 or sys.result(linux.setresgid(0, 0, 0)) != 0 or sys.result(linux.setresuid(0, 0, 0)) != 0)
             return error.UserNamespaceFailed;
     }
 }
@@ -409,16 +410,16 @@ fn writeIdMap(pid: c.pid_t, name: []const u8, entries: []const idmap.Entry, fall
 }
 
 fn installMappings(config: NamespaceConfig, pid: c.pid_t, fd: c_int) !void {
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var token: u8 = 0;
 
-    if (c.read(fd, &token, 1) != 1 or token != 1)
+    if (sys.count(linux.read(fd, @ptrCast(&token), 1)) != 1 or token != 1)
         return error.MappingSyncFailed;
 
-    if (c.geteuid() == 0) {
-        try writeIdMap(pid, "uid_map", config.uid_map, c.geteuid());
-        try writeIdMap(pid, "gid_map", config.gid_map, c.getegid());
+    if (linux.geteuid() == 0) {
+        try writeIdMap(pid, "uid_map", config.uid_map, linux.geteuid());
+        try writeIdMap(pid, "gid_map", config.gid_map, linux.getegid());
 
         return signalMapping(fd);
     }
@@ -438,87 +439,87 @@ fn spawnViaIntermediate(flags: usize, config: NamespaceConfig, locked: *bool) Na
     // Even if the intermediate dies immediately after clone, the runtime
     // still owns and can reap the paused init.
     const size = @sizeOf(c.pid_t);
-    const mapping = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED | c.MAP_ANONYMOUS, -1, 0);
+    const mapping = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
 
-    if (mapping == c.MAP_FAILED)
+    if (linux.errno(mapping) != .SUCCESS)
         return error.IntermediateSetupFailed;
 
-    defer _ = c.munmap(mapping, size);
+    defer _ = linux.munmap(@ptrFromInt(mapping), size);
 
-    const init_pid: *volatile c.pid_t = @ptrCast(@alignCast(mapping.?));
+    const init_pid: *volatile c.pid_t = @ptrFromInt(mapping);
 
     var channel = [2]c_int{ -1, -1 };
 
-    if (config.new_user and (c.geteuid() == 0 or config.uid_map.len > 1 or config.gid_map.len > 1)) {
-        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel) != 0)
+    if (config.new_user and (linux.geteuid() == 0 or config.uid_map.len > 1 or config.gid_map.len > 1)) {
+        if (sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &channel)) != 0)
             return error.IntermediateSetupFailed;
     }
 
-    const intermediate = c.fork();
+    const intermediate = sys.result(linux.fork());
 
     if (intermediate < 0) {
         for (channel) |fd| if (fd >= 0) {
-            _ = c.close(fd);
+            _ = linux.close(fd);
         };
 
         return error.IntermediateSetupFailed;
     }
 
     if (intermediate == 0) {
-        if (channel[0] >= 0) _ = c.close(channel[0]);
+        if (channel[0] >= 0) _ = linux.close(channel[0]);
         // Only the intermediate changes namespaces. PID setns selects
         // the namespace of its next child, preserving the host PID handoff.
         const targets = openTargets(config.join) catch |err| {
             std.log.err("open namespace targets: {s}", .{@errorName(err)});
             init_pid.* = -3;
-            c._exit(setup_failure_exit);
+            linux.exit_group(setup_failure_exit);
         };
         joinTargets(targets, false) catch {
             init_pid.* = -3;
-            c._exit(setup_failure_exit);
+            linux.exit_group(setup_failure_exit);
         };
 
         if (config.join.get(.User) != null) {
             locked.* = groupsLocked() catch {
                 init_pid.* = -3;
-                c._exit(setup_failure_exit);
+                linux.exit_group(setup_failure_exit);
             };
         }
 
         if (config.new_user) enterUserNamespace(config, channel[1]) catch |err| {
             std.log.err("user namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
             init_pid.* = -1;
-            c._exit(setup_failure_exit);
+            linux.exit_group(setup_failure_exit);
         };
 
         if (config.time) |time| time.prepare() catch |err| {
             std.log.err("time namespace setup failed: {s}, errno={d}", .{ @errorName(err), std.c._errno().* });
             init_pid.* = -2;
-            c._exit(setup_failure_exit);
+            linux.exit_group(setup_failure_exit);
         };
 
         // All procfs writes must finish before switching the mount view.
         joinTargets(targets, true) catch {
             init_pid.* = -3;
-            c._exit(setup_failure_exit);
+            linux.exit_group(setup_failure_exit);
         };
         closeTargets(targets);
-        const pid = spawnInit(flags, init_pid) catch c._exit(setup_failure_exit);
+        const pid = spawnInit(flags, init_pid) catch linux.exit_group(setup_failure_exit);
 
-        if (pid != 0) c._exit(0);
+        if (pid != 0) linux.exit_group(0);
 
         return 0;
     }
 
     if (channel[0] >= 0) {
-        _ = c.close(channel[1]);
+        _ = linux.close(channel[1]);
         // Closing the socket on error aborts the blocked intermediate.
         installMappings(config, intermediate, channel[0]) catch |err| {
             std.log.err("install ID mappings: {s}", .{@errorName(err)});
         };
     }
 
-    while (c.waitpid(intermediate, null, 0) < 0) {
+    while (sys.result(sys.waitpid(intermediate, null, 0)) < 0) {
         if (std.c._errno().* == c.EINTR) continue;
 
         if (init_pid.* > 0) return init_pid.*;
@@ -597,12 +598,12 @@ fn syscallErrno(result: usize) c_int {
 
 /// Parent must write exactly one release byte with value 1.
 fn waitForParent(fd: c_int) NamespaceError!void {
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var token: u8 = 0;
 
     while (true) {
-        const result = c.read(fd, &token, 1);
+        const result = sys.count(linux.read(fd, @ptrCast(&token), 1));
 
         if (result == 1) {
             if (token != release_token)
@@ -645,7 +646,7 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
     std.log.debug("container hostname: {s}", .{config.hostname});
 
     if (config.domainname) |domainname| {
-        if (c.setdomainname(domainname.ptr, domainname.len) != 0) {
+        if (sys.result(linux.syscall2(.setdomainname, @intFromPtr(domainname.ptr), domainname.len)) != 0) {
             const err = std.c._errno().*;
             std.log.err("setdomainname failed: errno={d}", .{err});
 
@@ -657,21 +658,21 @@ fn setupUTS(config: NamespaceConfig) NamespaceError!void {
 }
 
 fn setupLoopback() NamespaceError!void {
-    const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+    const fd = sys.result(linux.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0));
 
     if (fd < 0) return loopbackFailure("socket");
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var req = std.mem.zeroes(linux.ifreq);
     @memcpy(req.ifrn.name[0..2], "lo");
 
-    if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0)
+    if (sys.result(linux.ioctl(fd, linux.SIOCGIFFLAGS, @intFromPtr(&req))) < 0)
         return loopbackFailure("SIOCGIFFLAGS");
 
     if (req.ifru.flags.UP) return;
     req.ifru.flags.UP = true;
 
-    if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0)
+    if (sys.result(linux.ioctl(fd, linux.SIOCSIFFLAGS, @intFromPtr(&req))) < 0)
         return loopbackFailure("SIOCSIFFLAGS");
 }
 
@@ -685,7 +686,7 @@ fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
     if (!config.new_cgroup)
         return;
 
-    if (c.unshare(c.CLONE_NEWCGROUP) != 0) {
+    if (sys.result(linux.unshare(@intCast(c.CLONE_NEWCGROUP))) != 0) {
         const err = std.c._errno().*;
         std.log.err("unshare(CLONE_NEWCGROUP) failed: errno={d}", .{err});
 
@@ -697,7 +698,7 @@ fn setupCgroupNamespace(config: NamespaceConfig) NamespaceError!void {
 
 fn childFailure(err: NamespaceError) noreturn {
     std.log.err("container namespace setup failed: {s}", .{@errorName(err)});
-    c._exit(setup_failure_exit);
+    linux.exit_group(setup_failure_exit);
 }
 
 test "namespace flags exclude cgroup namespace" {
@@ -744,8 +745,8 @@ test "raw syscall errno decoding" {
 test "intermediate leaves paused init directly waitable by runtime" {
     var release: [2]c_int = undefined;
 
-    try std.testing.expectEqual(0, c.pipe(&release));
-    const runtime_pid = c.getpid();
+    try std.testing.expectEqual(0, sys.result(linux.pipe(&release)));
+    const runtime_pid = linux.getpid();
     const result = try createPaused(.{
         .new_pid = false,
         .new_mount = false,
@@ -753,15 +754,15 @@ test "intermediate leaves paused init directly waitable by runtime" {
         .new_uts = false,
     }, release[0], release[1]);
     switch (result) {
-        .child => c._exit(if (c.getppid() == runtime_pid) 42 else 1),
+        .child => linux.exit_group(if (linux.getppid() == runtime_pid) 42 else 1),
         .parent => |pid| {
-            defer _ = c.close(release[1]);
+            defer _ = linux.close(release[1]);
 
             var status: c_int = undefined;
 
-            try std.testing.expectEqual(0, c.waitpid(pid, &status, c.WNOHANG));
-            try std.testing.expectEqual(1, c.write(release[1], &release_token, 1));
-            try std.testing.expectEqual(pid, c.waitpid(pid, &status, 0));
+            try std.testing.expectEqual(0, sys.result(sys.waitpid(pid, &status, c.WNOHANG)));
+            try std.testing.expectEqual(1, sys.count(linux.write(release[1], @ptrCast(&release_token), 1)));
+            try std.testing.expectEqual(pid, sys.result(sys.waitpid(pid, &status, 0)));
             try std.testing.expectEqual(42 << 8, status);
         },
     }
@@ -785,48 +786,48 @@ test "namespace targets must be absolute, typed namespace handles" {
 }
 
 test "loopback comes up in an isolated network namespace" {
-    const pid = c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
 
     if (pid == 0) {
-        if (c.unshare(c.CLONE_NEWUSER | c.CLONE_NEWNET) != 0) {
+        if (sys.result(linux.unshare(@intCast(c.CLONE_NEWUSER | c.CLONE_NEWNET))) != 0) {
             const err = std.c._errno().*;
 
             if (err == c.EPERM or err == c.EINVAL or err == c.ENOSYS)
-                c._exit(77);
+                linux.exit_group(77);
 
-            c._exit(1);
+            linux.exit_group(1);
         }
 
-        const fd = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0);
+        const fd = sys.result(linux.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_CLOEXEC, 0));
 
-        if (fd < 0) c._exit(4);
+        if (fd < 0) linux.exit_group(4);
         var req = std.mem.zeroes(linux.ifreq);
         @memcpy(req.ifrn.name[0..2], "lo");
         // Some runners permit unshare but deny network administration.
         // Probe permission with unchanged flags before testing activation.
-        if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0) c._exit(6);
+        if (sys.result(linux.ioctl(fd, linux.SIOCGIFFLAGS, @intFromPtr(&req))) < 0) linux.exit_group(6);
 
-        if (c.ioctl(fd, linux.SIOCSIFFLAGS, &req) < 0) {
+        if (sys.result(linux.ioctl(fd, linux.SIOCSIFFLAGS, @intFromPtr(&req))) < 0) {
             const err = std.c._errno().*;
 
-            if (err == c.EPERM or err == c.EACCES) c._exit(77);
-            c._exit(7);
+            if (err == c.EPERM or err == c.EACCES) linux.exit_group(77);
+            linux.exit_group(7);
         }
-        setupLoopback() catch c._exit(2);
-        setupLoopback() catch c._exit(3);
+        setupLoopback() catch linux.exit_group(2);
+        setupLoopback() catch linux.exit_group(3);
 
-        if (c.ioctl(fd, linux.SIOCGIFFLAGS, &req) < 0 or !req.ifru.flags.UP or !req.ifru.flags.LOOPBACK)
-            c._exit(5);
+        if (sys.result(linux.ioctl(fd, linux.SIOCGIFFLAGS, @intFromPtr(&req))) < 0 or !req.ifru.flags.UP or !req.ifru.flags.LOOPBACK)
+            linux.exit_group(5);
 
-        c._exit(0);
+        linux.exit_group(0);
     }
 
     var status: c_int = undefined;
 
-    while (c.waitpid(pid, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.WaitFailed;
     }

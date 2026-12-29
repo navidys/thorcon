@@ -1,4 +1,6 @@
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 
 const c = @import("linux_c");
 
@@ -47,26 +49,19 @@ pub fn applyMapped(config: CredentialsConfig, groups_locked: bool) CredentialsEr
     try setUID(config.uid);
 
     if (config.umask) |mask| {
-        _ = c.umask(@intCast(mask));
+        _ = linux.syscall1(.umask, @intCast(mask));
     }
 
     std.log.debug(
         "credentials applied: uid={d}, gid={d}",
-        .{ c.getuid(), c.getgid() },
+        .{ linux.getuid(), linux.getgid() },
     );
 }
 
 fn setSupplementaryGroups(
     groups: []const u32,
 ) CredentialsError!void {
-    // Linux gid_t is u32 on the target platform.
-    const ptr: [*c]const c.gid_t =
-        if (groups.len == 0)
-            null
-        else
-            groups.ptr;
-
-    if (c.setgroups(groups.len, ptr) != 0) {
+    if (sys.result(linux.setgroups(groups.len, groups.ptr)) != 0) {
         logErrno("setgroups");
 
         return error.SetGroupsFailed;
@@ -81,7 +76,7 @@ fn setSupplementaryGroups(
 fn setGID(gid: u32) CredentialsError!void {
     const id: c.gid_t = @intCast(gid);
 
-    if (c.setresgid(id, id, id) != 0) {
+    if (sys.result(linux.setresgid(id, id, id)) != 0) {
         logErrno("setresgid");
 
         return error.SetGIDFailed;
@@ -91,7 +86,7 @@ fn setGID(gid: u32) CredentialsError!void {
 fn setUID(uid: u32) CredentialsError!void {
     const id: c.uid_t = @intCast(uid);
 
-    if (c.setresuid(id, id, id) != 0) {
+    if (sys.result(linux.setresuid(id, id, id)) != 0) {
         logErrno("setresuid");
 
         return error.SetUIDFailed;

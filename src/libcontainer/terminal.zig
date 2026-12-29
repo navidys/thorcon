@@ -2,14 +2,10 @@
 // A host-side manager listens on a Unix stream socket and receives one
 // PTY master via SCM_RIGHTS. It must retain and drain that master.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 
 const c = @import("linux_c");
-
-// Avoid glibc's transparent-union sockaddr translation in translate-c.
-const libc = struct {
-    extern "c" fn connect(fd: c_int, addr: *const c.struct_sockaddr_un, len: c.socklen_t) c_int;
-};
 
 pub const WindowSize = struct {
     rows: u16 = 24,
@@ -73,7 +69,7 @@ pub fn sendPidfd(path: []const u8, pid: c_int, timeout_ms: u32) !void {
 
     const fd: c_int = @intCast(raw);
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var socket = try ChildConsole.connect(path, .{}, timeout_ms);
 
@@ -90,10 +86,10 @@ pub const ChildConsole = struct {
     pub fn connect(path: []const u8, size: WindowSize, timeout_ms: u32) TerminalError!ChildConsole {
         try validateSocketPath(path);
         const deadline = try Deadline.init(timeout_ms);
-        const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
+        const fd = sys.result(linux.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0));
 
         if (fd < 0) return failed("socket(AF_UNIX)", error.SocketFailed);
-        errdefer _ = c.close(fd);
+        errdefer _ = linux.close(fd);
 
         var addr = std.mem.zeroes(c.struct_sockaddr_un);
 
@@ -101,7 +97,7 @@ pub const ChildConsole = struct {
         @memcpy(std.mem.asBytes(&addr.sun_path)[0..path.len], path);
         const len: c.socklen_t = @intCast(@offsetOf(c.struct_sockaddr_un, "sun_path") + path.len + 1);
 
-        if (libc.connect(fd, &addr, len) != 0) {
+        if (sys.result(linux.connect(fd, @ptrCast(&addr), len)) != 0) {
             const err = std.c._errno().*;
 
             if (err != c.EINPROGRESS)
@@ -111,7 +107,7 @@ pub const ChildConsole = struct {
             var so_error: c_int = 0;
             var optlen: c.socklen_t = @sizeOf(c_int);
 
-            if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, &so_error, &optlen) != 0)
+            if (sys.result(linux.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, @ptrCast(&so_error), &optlen)) != 0)
                 return failed("getsockopt(SO_ERROR)", error.ConnectFailed);
 
             if (so_error != 0) {
@@ -127,7 +123,7 @@ pub const ChildConsole = struct {
     /// Called independently in parent and child; closes only that copy.
     pub fn deinit(self: *ChildConsole) void {
         if (self.fd >= 0) {
-            _ = c.close(self.fd);
+            _ = linux.close(self.fd);
             self.fd = -1;
         }
     }
@@ -177,7 +173,7 @@ pub const ChildConsole = struct {
 
         while (true) {
             try waitWritable(self.fd, deadline);
-            const n = c.sendmsg(self.fd, &message, c.MSG_NOSIGNAL);
+            const n = sys.count(linux.sendmsg(self.fd, @ptrCast(&message), c.MSG_NOSIGNAL));
 
             if (n == 1) return;
 
@@ -206,14 +202,14 @@ pub const PtyPair = struct {
 
         errdefer pair.deinit();
 
-        pair.master = c.open("/dev/pts/ptmx", c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC | c.O_NOFOLLOW);
+        pair.master = sys.result(linux.open("/dev/pts/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0));
 
         if (pair.master < 0)
             return failed("open(/dev/pts/ptmx)", error.OpenPtyFailed);
 
         var fs: c.struct_statfs = undefined;
 
-        if (c.fstatfs(pair.master, &fs) != 0)
+        if (sys.result(sys.fstatfs(pair.master, &fs)) != 0)
             return failed("fstatfs(devpts)", error.InvalidDevpts);
 
         if (fs.f_type != devpts_magic)
@@ -221,12 +217,12 @@ pub const PtyPair = struct {
 
         // Extra safeguard for exec: reject the host's devpts instance.
         if (forbidden_dev) |device| {
-            var info: c.struct_stat = undefined;
+            var info: sys.Stat = undefined;
 
-            if (c.fstat(pair.master, &info) != 0)
+            if (sys.fstat(pair.master, &info) != 0)
                 return failed("fstat(ptmx)", error.InvalidDevpts);
 
-            if (@as(u64, @intCast(info.st_dev)) == device)
+            if (@as(u64, @intCast(sys.device(info))) == device)
                 return error.SharedDevpts;
         }
 
@@ -235,10 +231,10 @@ pub const PtyPair = struct {
         _ = try ioctl(pair.master, c.TIOCSPTLCK, @intFromPtr(&unlocked), error.PtyUnlockFailed);
         pair.slave = @intCast(try ioctl(pair.master, tiocgptpeer, @intCast(c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC), error.PtyPeerFailed));
 
-        if (c.fchown(pair.slave, owner.uid, owner.gid) != 0)
+        if (sys.result(linux.fchown(pair.slave, owner.uid, owner.gid)) != 0)
             return failed("fchown(pty slave)", error.OwnerFailed);
 
-        if (c.fchmod(pair.slave, 0o620) != 0)
+        if (sys.result(linux.fchmod(pair.slave, 0o620)) != 0)
             return failed("fchmod(pty slave)", error.OwnerFailed);
 
         try resizeMaster(pair.master, size);
@@ -248,26 +244,26 @@ pub const PtyPair = struct {
 
     pub fn attachControllingTerminal(self: *const PtyPair) TerminalError!void {
         // For exec, run in the final workload child (not its supervisor).
-        if (c.getsid(0) != c.getpid() and c.setsid() < 0)
+        if (sys.result(linux.getsid(0)) != linux.getpid() and sys.result(linux.setsid()) < 0)
             return failed("setsid", error.SessionFailed);
 
         _ = try ioctl(self.slave, c.TIOCSCTTY, 0, error.SessionFailed);
 
-        if (c.tcsetpgrp(self.slave, c.getpgrp()) != 0)
+        if (sys.result(linux.tcsetpgrp(self.slave, &sys.result(linux.getpgid(0)))) != 0)
             return failed("tcsetpgrp(pty slave)", error.SessionFailed);
     }
 
     pub fn redirectStdio(self: *const PtyPair) TerminalError!void {
         for ([_]c_int{ 0, 1, 2 }) |fd| {
-            if (c.dup2(self.slave, fd) < 0)
+            if (sys.result(linux.dup2(self.slave, fd)) < 0)
                 return failed("dup2(pty)", error.StdioFailed);
         }
     }
 
     pub fn deinit(self: *PtyPair) void {
-        if (self.master >= 0) _ = c.close(self.master);
+        if (self.master >= 0) _ = linux.close(self.master);
 
-        if (self.slave >= 0) _ = c.close(self.slave);
+        if (self.slave >= 0) _ = linux.close(self.slave);
         self.master = -1;
         self.slave = -1;
     }
@@ -276,12 +272,12 @@ pub const PtyPair = struct {
 /// Host-side devpts filesystem device. Compare after entering the
 /// container to avoid accidentally allocating a PTY in the host instance.
 pub fn hostDevptsDevice() TerminalError!u64 {
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.stat("/dev/pts/ptmx", &info) != 0)
+    if (sys.stat("/dev/pts/ptmx", &info) != 0)
         return failed("stat(host devpts)", error.InvalidDevpts);
 
-    return @intCast(info.st_dev);
+    return @intCast(sys.device(info));
 }
 
 /// Use the same fd-passing protocol as create's external console socket.
@@ -309,7 +305,7 @@ pub fn receivePtyMaster(socket_fd: c_int) TerminalError!?c_int {
     msg.msg_control = &control;
     msg.msg_controllen = control.len;
 
-    const n = c.recvmsg(socket_fd, &msg, c.MSG_CMSG_CLOEXEC | c.MSG_DONTWAIT);
+    const n = sys.count(linux.recvmsg(socket_fd, @ptrCast(&msg), c.MSG_CMSG_CLOEXEC | c.MSG_DONTWAIT));
 
     if (n < 0) {
         const err = std.c._errno().*;
@@ -341,7 +337,7 @@ pub fn receivePtyMaster(socket_fd: c_int) TerminalError!?c_int {
         for (0..count) |i| {
             var descriptor: c_int = undefined;
             @memcpy(std.mem.asBytes(&descriptor), control[offset + i * @sizeOf(c_int) ..][0..@sizeOf(c_int)]);
-            _ = c.close(descriptor);
+            _ = linux.close(descriptor);
         }
 
         return error.ReceiveFailed;
@@ -350,8 +346,8 @@ pub fn receivePtyMaster(socket_fd: c_int) TerminalError!?c_int {
     var master: c_int = undefined;
     @memcpy(std.mem.asBytes(&master), control[offset..][0..@sizeOf(c_int)]);
 
-    if (c.isatty(master) != 1) {
-        _ = c.close(master);
+    if (!sys.isatty(master)) {
+        _ = linux.close(master);
 
         return error.ReceiveFailed;
     }
@@ -384,25 +380,33 @@ pub fn resizeMaster(master: c_int, size: WindowSize) TerminalError!void {
 /// its own cooked line discipline, so Ctrl-C and Ctrl-Z reach the actual
 /// container foreground process group. Restore on ordinary/error exits.
 pub const RawTerminal = struct {
-    saved: ?c.struct_termios = null,
+    saved: ?linux.termios = null,
 
     pub fn activate(self: *RawTerminal) TerminalError!void {
         if (self.saved != null) return;
-        var current: c.struct_termios = undefined;
+        var current: linux.termios = undefined;
 
-        if (c.tcgetattr(0, &current) != 0)
+        if (sys.result(linux.tcgetattr(0, &current)) != 0)
             return failed("tcgetattr(host stdin)", error.HostTerminalFailed);
 
         // Do not put a background host job into raw mode.
-        const foreground = c.tcgetpgrp(0);
+        var foreground: linux.pid_t = undefined;
 
-        if (foreground >= 0 and foreground != c.getpgrp())
+        if (linux.tcgetpgrp(0, &foreground) == 0 and foreground != sys.result(linux.getpgid(0)))
             return error.HostTerminalFailed;
 
         var raw = current;
-        c.cfmakeraw(&raw);
+        inline for (.{ "IGNBRK", "BRKINT", "PARMRK", "ISTRIP", "INLCR", "IGNCR", "ICRNL", "IXON" }) |flag|
+            @field(raw.iflag, flag) = false;
+        raw.oflag.OPOST = false;
+        inline for (.{ "ECHO", "ECHONL", "ICANON", "ISIG", "IEXTEN" }) |flag|
+            @field(raw.lflag, flag) = false;
+        raw.cflag.PARENB = false;
+        raw.cflag.CSIZE = .CS8;
+        raw.cc[@backingInt(linux.V.MIN)] = 1;
+        raw.cc[@backingInt(linux.V.TIME)] = 0;
 
-        while (c.tcsetattr(0, c.TCSANOW, &raw) != 0) {
+        while (sys.result(linux.tcsetattr(0, .NOW, &raw)) != 0) {
             if (std.c._errno().* == c.EINTR) continue;
 
             return failed("tcsetattr(raw)", error.HostTerminalFailed);
@@ -412,7 +416,7 @@ pub const RawTerminal = struct {
 
     pub fn deinit(self: *RawTerminal) void {
         if (self.saved) |*current| {
-            while (c.tcsetattr(0, c.TCSANOW, current) != 0) {
+            while (sys.result(linux.tcsetattr(0, .NOW, current)) != 0) {
                 if (std.c._errno().* == c.EINTR) continue;
                 std.log.warn("could not restore host terminal: errno={d}", .{std.c._errno().*});
 
@@ -425,41 +429,41 @@ pub const RawTerminal = struct {
 
 fn bindConsole(slave: c_int) TerminalError!void {
     // Require procfs, because the bind uses pinned descriptor paths.
-    const proc = c.open("/proc/self/fd", c.O_PATH | c.O_DIRECTORY | c.O_CLOEXEC);
+    const proc = sys.result(linux.open("/proc/self/fd", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
 
     if (proc < 0)
         return failed("open(/proc/self/fd)", error.ConsoleMountFailed);
 
-    defer _ = c.close(proc);
+    defer _ = linux.close(proc);
 
     var fs: c.struct_statfs = undefined;
 
-    if (c.fstatfs(proc, &fs) != 0 or fs.f_type != proc_magic)
+    if (sys.result(sys.fstatfs(proc, &fs)) != 0 or fs.f_type != proc_magic)
         return error.ConsoleMountFailed;
 
-    var target = c.open("/dev/console", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
+    var target = sys.result(linux.open("/dev/console", .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (target < 0 and std.c._errno().* == c.ENOENT) {
-        const created = c.open("/dev/console", c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+        const created = sys.result(linux.open("/dev/console", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600)));
 
         if (created < 0)
             return failed("create /dev/console", error.InvalidConsoleTarget);
 
-        _ = c.close(created);
-        target = c.open("/dev/console", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
+        _ = linux.close(created);
+        target = sys.result(linux.open("/dev/console", .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
     }
 
     if (target < 0)
         return failed("open /dev/console", error.InvalidConsoleTarget);
 
-    defer _ = c.close(target);
+    defer _ = linux.close(target);
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.fstat(target, &info) != 0)
+    if (sys.fstat(target, &info) != 0)
         return failed("fstat(/dev/console)", error.InvalidConsoleTarget);
 
-    const kind = info.st_mode & c.S_IFMT;
+    const kind = info.mode & c.S_IFMT;
 
     if (kind != c.S_IFREG and kind != c.S_IFCHR)
         return error.InvalidConsoleTarget;
@@ -471,7 +475,7 @@ fn bindConsole(slave: c_int) TerminalError!void {
     const dest = std.fmt.bufPrintSentinel(&dest_buf, "/proc/self/fd/{d}", .{target}, 0) catch
         return error.ConsoleMountFailed;
 
-    if (c.mount(source.ptr, dest.ptr, null, c.MS_BIND, null) != 0)
+    if (sys.result(linux.mount(source.ptr, dest.ptr, null, @intCast(c.MS_BIND), 0)) != 0)
         return failed("bind mount /dev/console", error.ConsoleMountFailed);
 }
 
@@ -497,12 +501,12 @@ const Deadline = struct {
     }
 
     fn nowMs() TerminalError!i64 {
-        var ts: c.struct_timespec = undefined;
+        var ts: linux.timespec = undefined;
 
-        if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0)
+        if (sys.result(linux.clock_gettime(.MONOTONIC, &ts)) != 0)
             return failed("clock_gettime", error.ClockFailed);
 
-        return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
     }
 };
 
@@ -513,9 +517,9 @@ fn waitWritable(fd: c_int, deadline: Deadline) TerminalError!void {
         if (remaining <= 0)
             return error.Timeout;
 
-        var pfd: c.struct_pollfd = .{ .fd = fd, .events = c.POLLOUT, .revents = 0 };
+        var pfd: linux.pollfd = .{ .fd = fd, .events = c.POLLOUT, .revents = 0 };
         const timeout: c_int = @intCast(@min(remaining, std.math.maxInt(c_int)));
-        const n = c.poll(&pfd, 1, timeout);
+        const n = sys.result(linux.poll(@ptrCast(&pfd), 1, timeout));
 
         if (n > 0) {
             if ((pfd.revents & c.POLLNVAL) != 0)
@@ -556,18 +560,18 @@ test "console socket pathname validation" {
 test "exec PTY descriptor handoff and window size" {
     var channel: [2]c_int = undefined;
 
-    if (c.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC, 0, &channel) != 0)
+    if (sys.result(linux.socketpair(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC, 0, &channel)) != 0)
         return error.TestSocketFailed;
 
-    defer _ = c.close(channel[0]);
-    defer _ = c.close(channel[1]);
+    defer _ = linux.close(channel[0]);
+    defer _ = linux.close(channel[1]);
 
     // The host may expose only /dev/ptmx to unprivileged users. Allocate
     // a real pair without requiring a container's private devpts mount.
     var pair: PtyPair = .{};
 
     defer pair.deinit();
-    pair.master = c.open("/dev/ptmx", c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC);
+    pair.master = sys.result(linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0));
 
     if (pair.master < 0)
         return error.OpenPtyFailed;
@@ -579,9 +583,9 @@ test "exec PTY descriptor handoff and window size" {
     try sendPtyMaster(channel[0], pair.master, 1000);
     const fd = (try receivePtyMaster(channel[1])) orelse return error.TestMissingPty;
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
-    _ = c.close(pair.master);
+    _ = linux.close(pair.master);
     pair.master = -1;
     try resizeMaster(fd, .{ .rows = 31, .cols = 97 });
     var ws = std.mem.zeroes(c.struct_winsize);
@@ -592,12 +596,12 @@ test "exec PTY descriptor handoff and window size" {
 
     const text = "thorcon-pty";
 
-    try std.testing.expectEqual(@as(isize, text.len), c.write(pair.slave, text.ptr, text.len));
-    var pfd: c.struct_pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+    try std.testing.expectEqual(@as(isize, text.len), sys.count(linux.write(pair.slave, text.ptr, text.len)));
+    var pfd: linux.pollfd = .{ .fd = fd, .events = c.POLLIN, .revents = 0 };
 
-    try std.testing.expect(c.poll(&pfd, 1, 1000) == 1);
+    try std.testing.expect(sys.result(linux.poll(@ptrCast(&pfd), 1, 1000)) == 1);
     var received: [64]u8 = undefined;
-    const n = c.read(fd, &received, received.len);
+    const n = sys.count(linux.read(fd, @ptrCast(&received), received.len));
 
     try std.testing.expect(n > 0);
     try std.testing.expectEqualStrings(text, received[0..@intCast(n)]);

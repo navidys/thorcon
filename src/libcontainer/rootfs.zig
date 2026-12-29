@@ -5,11 +5,6 @@ const sys = @import("linux_syscalls.zig");
 const devnodes = @import("devnodes.zig");
 const linux = std.os.linux;
 
-extern "c" fn pivot_root(
-    new_root: [*:0]const u8,
-    put_old: [*:0]const u8,
-) c_int;
-
 pub const RootfsError = error{
     MountFailed,
     UnmountFailed,
@@ -413,12 +408,12 @@ fn applyMount(m: MountConfig) !void {
     var file = false;
 
     if (m.tree >= 0) {
-        var stat: c.struct_stat = undefined;
+        var stat: sys.Stat = undefined;
 
-        if (c.fstat(m.tree, &stat) != 0)
+        if (sys.fstat(m.tree, &stat) != 0)
             return error.BindSourceFailed;
 
-        file = stat.st_mode & c.S_IFMT != c.S_IFDIR;
+        file = stat.mode & c.S_IFMT != c.S_IFDIR;
     }
     // Reject symlinks in every component, including the final target.
     var path: [4096]u8 = undefined;
@@ -433,14 +428,14 @@ fn applyMount(m: MountConfig) !void {
     }
 
     if (file) {
-        const fd = c.open(m.target, c.O_CREAT | c.O_EXCL | c.O_WRONLY | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c.mode_t, 0o644));
+        const fd = sys.result(linux.open(m.target, .{ .CREAT = true, .EXCL = true, .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o644)));
 
         if (fd >= 0) {
-            _ = c.close(fd);
+            _ = linux.close(fd);
         } else {
-            var st: c.struct_stat = undefined;
+            var st: sys.Stat = undefined;
 
-            if (std.c._errno().* != c.EEXIST or c.lstat(m.target, &st) != 0 or st.st_mode & c.S_IFMT != c.S_IFREG)
+            if (std.c._errno().* != c.EEXIST or sys.lstat(m.target, &st) != 0 or st.mode & c.S_IFMT != c.S_IFREG)
                 return error.InvalidMountPoint;
         }
     } else try makeDirectory(m.target, 0o755);
@@ -455,7 +450,7 @@ fn applyMount(m: MountConfig) !void {
             -1;
 
         defer if (source >= 0) {
-            _ = c.close(source);
+            _ = linux.close(source);
         };
         // Only remount a filesystem we just created, never the host source.
         var initial = m;
@@ -492,7 +487,7 @@ fn attachBind(m: MountConfig) !void {
 
     const tree: c_int = @intCast(fd);
 
-    defer _ = c.close(tree);
+    defer _ = linux.close(tree);
 
     const move_flags: linux.MOVE_MOUNT = @bitCast(@as(u32, c.MOVE_MOUNT_F_EMPTY_PATH));
     const err = linux.errno(linux.move_mount(tree, "", c.AT_FDCWD, m.target, move_flags));
@@ -519,7 +514,7 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes:
     // Create mtab before host binds so setup cannot write into a bound /etc.
     for (mounts) |m| {
         if (eq(std.mem.span(m.target), "/proc") and m.filesystem != null and eq(std.mem.span(m.filesystem.?), "proc")) {
-            if (!rootless or c.access("/etc", c.W_OK) == 0)
+            if (!rootless or sys.result(linux.access("/etc", c.W_OK)) == 0)
                 try setupMtab();
 
             break;
@@ -546,23 +541,23 @@ fn applyMounts(mounts: []MountConfig, device_mounts: []const MountConfig, nodes:
 // The helper shares init's mount namespace but has its own filesystem
 // root. Keep absolute mount targets confined without switching init's root.
 fn mountBeforeHooks(mounts: []MountConfig, device_mounts: []const MountConfig, nodes: []const devnodes.Node, rootless: bool) !void {
-    const pid = c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.MountFailed;
 
     if (pid == 0) {
-        if (c.chroot(".") != 0 or c.chdir("/") != 0) c._exit(1);
+        if (sys.result(linux.chroot(".")) != 0 or sys.result(linux.chdir("/")) != 0) linux.exit_group(1);
         applyMounts(mounts, device_mounts, nodes, rootless) catch |err| {
             std.log.err("prepare mounts before createContainer: {s}", .{@errorName(err)});
-            c._exit(1);
+            linux.exit_group(1);
         };
-        c._exit(0);
+        linux.exit_group(0);
     }
 
     var status: c_int = 0;
 
-    while (c.waitpid(pid, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.MountFailed;
     }
@@ -611,7 +606,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     });
 
     defer for (mounts) |*m| {
-        if (m.tree >= 0) _ = c.close(m.tree);
+        if (m.tree >= 0) _ = linux.close(m.tree);
         m.tree = -1;
     };
 
@@ -633,7 +628,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 
     for (nodes, options.device_nodes) |*node, d| node.* = .{ .device = d };
     defer for (nodes) |node| {
-        if (node.tree >= 0) _ = c.close(node.tree);
+        if (node.tree >= 0) _ = linux.close(node.tree);
     };
 
     for (nodes) |*node| {
@@ -673,7 +668,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     var device_mounts: [devices.len]MountConfig = @splat(.{ .target = "" });
 
     defer for (device_mounts) |m| {
-        if (m.tree >= 0) _ = c.close(m.tree);
+        if (m.tree >= 0) _ = linux.close(m.tree);
     };
 
     if (rootless) for (mounts) |mount| {
@@ -693,13 +688,13 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     defer std.heap.page_allocator.free(masks);
     @memset(masks, -1);
     defer for (masks) |fd| {
-        if (fd >= 0) _ = c.close(fd);
+        if (fd >= 0) _ = linux.close(fd);
     };
 
     if (masks.len != 0) {
         const null_fd = try openNullDevice();
 
-        defer _ = c.close(null_fd);
+        defer _ = linux.close(null_fd);
 
         for (masks) |*mask| {
             const clone = sys.openTree(null_fd, "", c.OPEN_TREE_CLONE | c.O_CLOEXEC | c.AT_EMPTY_PATH);
@@ -734,12 +729,12 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
     // A mapped root may have no write access to the supplied rootfs.
     // Stack the old mount on the new root and retain it until proc/sys setup.
     const old_root = if (rootless and !options.no_pivot)
-        c.open("/", c.O_DIRECTORY | c.O_PATH | c.O_CLOEXEC)
+        sys.result(linux.open("/", .{ .DIRECTORY = true, .PATH = true, .CLOEXEC = true }, 0))
     else
         -1;
 
     defer if (old_root >= 0) {
-        _ = c.close(old_root);
+        _ = linux.close(old_root);
     };
 
     if (options.no_pivot) {
@@ -747,18 +742,18 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         // root. Both "." and the new root refer to the same mount.
         try mountFilesystem(.{ .source = ".", .target = "/", .flags = c.MS_MOVE });
 
-        if (c.chroot(".") != 0) {
+        if (sys.result(linux.chroot(".")) != 0) {
             logErrno("chroot", rootfs_path);
 
             return error.ChrootFailed;
         }
     } else if (rootless) {
-        if (old_root < 0 or pivot_root(".", ".") != 0)
+        if (old_root < 0 or sys.result(linux.syscall2(.pivot_root, @intFromPtr("."), @intFromPtr("."))) != 0)
             return error.PivotRootFailed;
     } else {
         try makeDirectory(".oldroot", 0o700);
 
-        if (pivot_root(".", ".oldroot") != 0) {
+        if (sys.result(linux.syscall2(.pivot_root, @intFromPtr("."), @intFromPtr(".oldroot"))) != 0) {
             logErrno("pivot_root", rootfs_path);
 
             return error.PivotRootFailed;
@@ -776,7 +771,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
         try applyMounts(mounts, &device_mounts, nodes, rootless);
 
     if (old_root >= 0) {
-        if (c.fchdir(old_root) != 0 or c.umount2(".", c.MNT_DETACH) != 0)
+        if (sys.result(linux.fchdir(old_root)) != 0 or sys.result(linux.umount2(".", c.MNT_DETACH)) != 0)
             return error.UnmountFailed;
 
         try changeDirectory("/");
@@ -796,17 +791,17 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
 }
 
 fn openNullDevice() !c_int {
-    const fd = c.open("/dev/null", c.O_PATH | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = sys.result(linux.open("/dev/null", .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (fd < 0)
         return error.InvalidNullDevice;
 
-    errdefer _ = c.close(fd);
+    errdefer _ = linux.close(fd);
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.fstat(fd, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFCHR or
-        info.st_rdev != c.thorcon_makedev(1, 3))
+    if (sys.fstat(fd, &info) != 0 or info.mode & c.S_IFMT != c.S_IFCHR or
+        sys.makeDev(info.rdev_major, info.rdev_minor) != sys.makeDev(1, 3))
         return error.InvalidNullDevice;
     return fd;
 }
@@ -819,7 +814,7 @@ fn emptyDirectoryMount() !c_int {
 
     const fs: c_int = @intCast(opened);
 
-    defer _ = c.close(fs);
+    defer _ = linux.close(fs);
 
     if (linux.errno(linux.fsconfig(fs, .CREATE, null, null, 0)) != .SUCCESS)
         return error.MountFailed;
@@ -847,7 +842,7 @@ fn readonlyMount(fd: c_int, directory: bool) !c_int {
 
     const tree: c_int = @intCast(clone);
 
-    errdefer _ = c.close(tree);
+    errdefer _ = linux.close(tree);
     try setAttributes(tree, "", @as(c_uint, c.AT_EMPTY_PATH) | scope, c.MOUNT_ATTR_RDONLY);
 
     return tree;
@@ -878,20 +873,20 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
 
     const fd: c_int = @intCast(opened);
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.fstat(fd, &info) != 0)
+    if (sys.fstat(fd, &info) != 0)
         return error.InvalidMountPoint;
 
-    const directory = info.st_mode & c.S_IFMT == c.S_IFDIR;
+    const directory = info.mode & c.S_IFMT == c.S_IFDIR;
     const tree = switch (protection) {
         .mask => |null_fd| if (directory) try emptyDirectoryMount() else null_fd,
         .readonly => try readonlyMount(fd, directory),
     };
     defer if (directory or protection == .readonly) {
-        _ = c.close(tree);
+        _ = linux.close(tree);
     };
     const move_flags: linux.MOVE_MOUNT = @bitCast(@as(u32, c.MOVE_MOUNT_F_EMPTY_PATH | c.MOVE_MOUNT_T_EMPTY_PATH));
     const err = linux.errno(linux.move_mount(tree, "", fd, "", move_flags));
@@ -904,13 +899,13 @@ fn protectPath(path: []const u8, protection: PathProtection) !void {
 }
 
 fn detachOldRoot() !void {
-    if (c.umount2("/.oldroot", c.MNT_DETACH) != 0) {
+    if (sys.result(linux.umount2("/.oldroot", c.MNT_DETACH)) != 0) {
         logErrno("umount2", "/.oldroot");
 
         return error.UnmountFailed;
     }
 
-    if (c.rmdir("/.oldroot") != 0) {
+    if (sys.result(linux.rmdir("/.oldroot")) != 0) {
         logErrno("rmdir", "/.oldroot");
 
         return error.RemoveFailed;
@@ -922,10 +917,10 @@ fn makeDirectory(
     mode: c.mode_t,
 ) RootfsError!void {
     // A parent mount such as /sys can already be read-only.
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.lstat(path, &info) == 0) {
-        if ((info.st_mode & c.S_IFMT) != c.S_IFDIR)
+    if (sys.lstat(path, &info) == 0) {
+        if ((info.mode & c.S_IFMT) != c.S_IFDIR)
             return error.InvalidMountPoint;
 
         return;
@@ -937,7 +932,7 @@ fn makeDirectory(
         return error.MkdirFailed;
     }
 
-    if (c.mkdir(path, mode) == 0) return;
+    if (sys.result(linux.mkdir(path, mode)) == 0) return;
     logErrno("mkdir", path);
 
     return error.MkdirFailed;
@@ -946,7 +941,7 @@ fn makeDirectory(
 fn changeDirectory(
     path: [*:0]const u8,
 ) RootfsError!void {
-    if (c.chdir(path) != 0) {
+    if (sys.result(linux.chdir(path)) != 0) {
         logErrno("chdir", path);
 
         return error.ChdirFailed;
@@ -971,13 +966,7 @@ pub fn mountFilesystem(
         else
             null;
 
-    if (c.mount(
-        config.source,
-        config.target,
-        config.filesystem,
-        config.flags,
-        data,
-    ) != 0) {
+    if (sys.result(linux.mount(config.source, config.target, config.filesystem, @intCast(config.flags), @intFromPtr(data))) != 0) {
         logErrno("mount", config.target);
 
         return error.MountFailed;
@@ -991,9 +980,9 @@ fn setupMtab() RootfsError!void {
     const path = "/etc/mtab";
     const target = "/proc/self/mounts";
 
-    var info: c.struct_stat = undefined;
+    var info: sys.Stat = undefined;
 
-    if (c.lstat(path, &info) == 0) {
+    if (sys.lstat(path, &info) == 0) {
         // Preserve an existing file or symbolic link.
         return;
     }
@@ -1006,7 +995,7 @@ fn setupMtab() RootfsError!void {
 
     try makeDirectory("/etc", 0o755);
 
-    if (c.symlink(target, path) != 0) {
+    if (sys.result(linux.symlink(target, path)) != 0) {
         logErrno("symlink", path);
 
         return error.SymlinkFailed;
@@ -1073,7 +1062,7 @@ fn createDevices(nodes: []const devnodes.Node) RootfsError!void {
 }
 
 fn createDevice(device: Device) RootfsError!void {
-    const dev = c.thorcon_makedev(
+    const dev = sys.makeDev(
         device.major,
         device.minor,
     );
@@ -1082,13 +1071,13 @@ fn createDevice(device: Device) RootfsError!void {
         @as(c.mode_t, @intCast(c.S_IFCHR)) |
         device.mode;
 
-    if (c.mknod(device.path, mode, dev) != 0) {
+    if (sys.result(linux.mknod(device.path, mode, @intCast(dev))) != 0) {
         logErrno("mknod", device.path);
 
         return error.DeviceCreationFailed;
     }
 
-    if (c.chmod(device.path, device.mode) != 0) {
+    if (sys.result(linux.chmod(device.path, device.mode)) != 0) {
         logErrno("chmod", device.path);
 
         return error.DeviceCreationFailed;
@@ -1130,7 +1119,7 @@ fn createSymlink(
     target: [*:0]const u8,
     link_path: [*:0]const u8,
 ) RootfsError!void {
-    if (c.symlink(target, link_path) != 0) {
+    if (sys.result(linux.symlink(target, link_path)) != 0) {
         logErrno("symlink", link_path);
 
         return error.SymlinkFailed;

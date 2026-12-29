@@ -5,6 +5,7 @@
 // execAfterStart(): called only after the start gate accepts a request.
 // Both functions must run in the isolated, single-threaded child.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
 const sync = @import("sync.zig");
 const linux = std.os.linux;
 
@@ -56,7 +57,7 @@ pub fn prepare(config: ProcessConfig) ProcessError!void {
 pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: ?u32) ProcessError!void {
     // Run this after pivot_root and dropping to the requested UID/GID
     // so relative paths and directory permissions are container-local.
-    if (c.chdir(cwd) != 0) {
+    if (sys.result(linux.chdir(cwd)) != 0) {
         const err = std.c._errno().*;
         std.log.err("chdir({s}) failed: errno={d}", .{ cwd, err });
 
@@ -109,7 +110,7 @@ pub fn execAfterStart(
 
     std.log.debug(
         "Executing container process: {s}, pid={d}",
-        .{ config.path, c.getpid() },
+        .{ config.path, linux.getpid() },
     );
 
     if (config.late_seccomp) |filter| {
@@ -147,7 +148,7 @@ pub fn validatePreservedFds(count: u32) !void {
 
     for (0..count) |i| {
         const fd: c_int = @intCast(3 + i);
-        const flags = c.fcntl(fd, c.F_GETFD);
+        const flags = sys.result(linux.fcntl(fd, c.F_GETFD, 0));
 
         if (flags < 0 or flags & c.FD_CLOEXEC != 0)
             return error.InvalidPreserveFds;
@@ -181,9 +182,13 @@ fn resetSignalDispositions() ProcessError!void {
         if (sig == c.SIGKILL or sig == c.SIGSTOP)
             continue;
 
-        if (@intFromPtr(c.signal(sig, null)) == std.math.maxInt(usize)) {
+        const action = linux.Sigaction{
+            .handler = .{ .handler = linux.SIG.DFL },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        if (sys.result(linux.sigaction(@fromBackingInt(@intCast(sig)), &action, null)) != 0) {
             const err = std.c._errno().*;
-            // Reserved glibc thread signals can return EINVAL.
             if (err == c.EINVAL)
                 continue;
 
@@ -195,18 +200,11 @@ fn resetSignalDispositions() ProcessError!void {
 }
 
 fn resetSignalMask() ProcessError!void {
-    var mask: c.sigset_t = undefined;
-
-    if (c.sigemptyset(&mask) != 0) {
-        const err = std.c._errno().*;
-        std.log.err("sigemptyset failed: errno={d}", .{err});
-
-        return error.SignalMaskFailed;
-    }
+    const mask = linux.sigemptyset();
 
     // exec preserves the signal mask; clear the host monitor's inherited
     // signalfd-related blocks before the container application starts.
-    if (c.sigprocmask(c.SIG_SETMASK, &mask, null) != 0) {
+    if (sys.result(linux.sigprocmask(linux.SIG.SETMASK, &mask, null)) != 0) {
         const err = std.c._errno().*;
         std.log.err("sigprocmask failed: errno={d}", .{err});
 
@@ -238,7 +236,7 @@ fn failStart(
     );
 
     // Do not return into the host runtime cleanup path.
-    c._exit(code);
+    linux.exit_group(code);
 }
 
 test "validate executable, arguments and absolute cwd" {
@@ -275,29 +273,29 @@ test "standard execution failure exit codes" {
 
 test "only requested consecutive descriptors survive exec" {
     try std.testing.expectError(error.InvalidPreserveFds, validatePreservedFds(std.math.maxInt(u32)));
-    const pid = c.fork();
+    const pid = sys.result(linux.fork());
 
     if (pid < 0)
         return error.ForkFailed;
 
     if (pid == 0) {
-        if (c.dup2(1, 3) < 0 or c.dup2(1, 5) < 0) c._exit(1);
-        _ = c.close(4);
+        if (sys.result(linux.dup2(1, 3)) < 0 or sys.result(linux.dup2(1, 5)) < 0) linux.exit_group(1);
+        _ = linux.close(4);
 
-        if (validatePreservedFds(2)) |_| c._exit(2) else |_| {}
-        if (c.dup2(1, 4) < 0) c._exit(3);
-        validatePreservedFds(2) catch c._exit(4);
+        if (validatePreservedFds(2)) |_| linux.exit_group(2) else |_| {}
+        if (sys.result(linux.dup2(1, 4)) < 0) linux.exit_group(3);
+        validatePreservedFds(2) catch linux.exit_group(4);
 
-        if (protectDescriptors(2) != 0) c._exit(5);
+        if (protectDescriptors(2) != 0) linux.exit_group(5);
         const argv = [_]?[*:0]const u8{ "sh", "-c", "test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5", null };
 
-        _ = c.execv("/bin/sh", @ptrCast(&argv));
-        c._exit(6);
+        _ = sys.result(linux.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ)));
+        linux.exit_group(6);
     }
 
     var status: c_int = undefined;
 
-    while (c.waitpid(pid, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.WaitFailed;
     }

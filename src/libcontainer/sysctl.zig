@@ -122,16 +122,16 @@ pub fn openProc(settings: ?Settings) !c_int {
     if (entries.map.count() == 0 or (entries.map.count() == 1 and domainName(entries) != null))
         return -1;
 
-    const fd = c.open("/proc", c.O_PATH | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
+    const fd = sys.result(linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
 
     if (fd < 0)
         return error.OpenSysctlFailed;
 
-    errdefer _ = c.close(fd);
+    errdefer _ = linux.close(fd);
 
     var fs: c.struct_statfs = undefined;
 
-    if (c.fstatfs(fd, &fs) != 0 or fs.f_type != 0x9fa0)
+    if (sys.result(sys.fstatfs(fd, &fs)) != 0 or fs.f_type != 0x9fa0)
         return error.InvalidProcfs;
 
     return fd;
@@ -155,10 +155,10 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
 
     const fd: c_int = @intCast(result);
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     while (true) {
-        const n = c.write(fd, value.ptr, value.len);
+        const n = sys.count(linux.write(fd, value.ptr, value.len));
 
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
 

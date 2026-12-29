@@ -1,6 +1,8 @@
 // Runtime diagnostics use a host descriptor inherited across fork and closed
 // on exec. Keep this path independent of allocators and stdio locks.
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 const c = @import("linux_c");
 const Level = std.log.Level;
 const Format = enum { text, json };
@@ -44,8 +46,8 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
 
     var buf: [4096]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.InvalidLogPath;
-    const flags = c.O_WRONLY | c.O_APPEND | c.O_CREAT | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_NOCTTY;
-    const fd = c.open(z.ptr, flags, @as(c.mode_t, 0o600));
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true };
+    const fd = sys.result(linux.open(z.ptr, flags, @as(c.mode_t, 0o600)));
 
     if (fd < 0) {
         std.log.err("open log {s} failed: errno={d}", .{ name, std.c._errno().* });
@@ -53,21 +55,21 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
         return error.OpenLogFailed;
     }
     defer if (fd < 3) {
-        _ = c.close(fd);
+        _ = linux.close(fd);
     };
     errdefer if (fd >= 3) {
-        _ = c.close(fd);
+        _ = linux.close(fd);
     };
-    var st: c.struct_stat = undefined;
+    var st: sys.Stat = undefined;
 
-    if (c.fstat(fd, &st) != 0 or st.st_mode & c.S_IFMT != c.S_IFREG or st.st_nlink != 1)
+    if (sys.fstat(fd, &st) != 0 or st.mode & c.S_IFMT != c.S_IFREG or st.nlink != 1)
         return error.InvalidLogTarget;
 
     // Never accidentally turn a closed stdin/stdout/stderr into the log file.
     destination = if (fd >= 3)
         fd
     else
-        c.fcntl(fd, c.F_DUPFD_CLOEXEC, @as(c_int, 3));
+        sys.result(linux.fcntl(fd, c.F_DUPFD_CLOEXEC, 3));
 
     if (destination < 0) {
         destination = 2;
@@ -77,7 +79,7 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
 }
 
 pub fn deinit() void {
-    if (destination != 2) _ = c.close(destination);
+    if (destination != 2) _ = linux.close(destination);
     destination = 2;
     format = .text;
     threshold = .info;
@@ -98,19 +100,19 @@ pub fn diagnostic(diag: anytype, err: anyerror) error{CliDiagnosticReported} {
 }
 
 fn timestamp(buf: []u8) []const u8 {
-    var now: c.struct_timespec = undefined;
+    var now: linux.timespec = undefined;
 
-    if (c.clock_gettime(c.CLOCK_REALTIME, &now) != 0 or now.tv_sec < 0)
+    if (linux.clock_gettime(.REALTIME, &now) != 0 or now.sec < 0)
         return "1970-01-01T00:00:00Z";
 
-    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(now.tv_sec) };
+    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(now.sec) };
     const year = epoch.getEpochDay().calculateYearDay();
     const date = year.calculateMonthDay();
     const day = epoch.getDaySeconds();
 
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>9}Z", .{
-        year.year,                date.month.numeric(),       date.day_index + 1,              day.getHoursIntoDay(),
-        day.getMinutesIntoHour(), day.getSecondsIntoMinute(), @as(u32, @intCast(now.tv_nsec)),
+        year.year,                date.month.numeric(),       date.day_index + 1,           day.getHoursIntoDay(),
+        day.getMinutesIntoHour(), day.getSecondsIntoMinute(), @as(u32, @intCast(now.nsec)),
     }) catch "1970-01-01T00:00:00Z";
 }
 
@@ -183,14 +185,14 @@ pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt
     var offset: usize = 0;
 
     while (offset < line.len) {
-        const n = c.write(destination, line[offset..].ptr, line.len - offset);
+        const n = sys.count(linux.write(destination, line[offset..].ptr, line.len - offset));
 
         if (n < 0 and std.c._errno().* == c.EINTR) continue;
 
         if (n <= 0) {
             // A full or unavailable log must not hide a runtime failure.
             if (destination != 2 and level == .err)
-                _ = c.write(2, line.ptr, line.len);
+                _ = sys.count(linux.write(2, line.ptr, line.len));
 
             break;
         }

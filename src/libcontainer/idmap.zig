@@ -1,4 +1,6 @@
 const std = @import("std");
+const sys = @import("linux_syscalls.zig");
+const linux = std.os.linux;
 pub const Entry = @import("ocispec").runtime.LinuxIdMapping;
 const c = @import("linux_c");
 
@@ -7,22 +9,22 @@ const max_entries = 340;
 // Rootless Podman runs the OCI runtime as UID 0 in a user namespace.
 // Return the parent UID for the runtime directory fallback, or null for host root.
 pub fn rootlessUid() !?u32 {
-    const uid = c.geteuid();
+    const uid = linux.geteuid();
 
     if (uid != 0) return uid;
 
-    const fd = c.open("/proc/self/uid_map", c.O_RDONLY | c.O_CLOEXEC);
+    const fd = sys.result(linux.open("/proc/self/uid_map", .{ .CLOEXEC = true }, 0));
 
     if (fd < 0)
         return error.ReadUidMapFailed;
 
-    defer _ = c.close(fd);
+    defer _ = linux.close(fd);
 
     var buf: [max_entries * 40]u8 = undefined;
     var used: usize = 0;
 
     while (used < buf.len) {
-        const n = c.read(fd, buf[used..].ptr, buf.len - used);
+        const n = sys.count(linux.read(fd, buf[used..].ptr, buf.len - used));
 
         if (n < 0) {
             if (std.c._errno().* == c.EINTR) continue;
@@ -154,7 +156,7 @@ pub fn subordinate(io: std.Io, a: std.mem.Allocator, path: []const u8) !Entry {
 
     defer a.free(data);
 
-    const uid = c.geteuid();
+    const uid = linux.geteuid();
     const user = c.getpwuid(uid) orelse return error.UnknownUser;
     var buf: [16]u8 = undefined;
 
@@ -204,22 +206,22 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     }
     argv[n] = null;
 
-    const child = c.fork();
+    const child = sys.result(linux.fork());
 
     if (child < 0)
         return error.MappingHelperForkFailed;
 
     if (child == 0) {
         if (@import("process.zig").protectDescriptors(0) != 0)
-            c._exit(125);
+            linux.exit_group(125);
 
-        _ = c.execv(helper, @ptrCast(&argv));
-        c._exit(127);
+        _ = sys.result(linux.execve(helper, @ptrCast(&argv), @ptrCast(std.c.environ)));
+        linux.exit_group(127);
     }
 
     var status: c_int = undefined;
 
-    while (c.waitpid(child, &status, 0) < 0) {
+    while (sys.result(sys.waitpid(child, &status, 0)) < 0) {
         if (std.c._errno().* != c.EINTR)
             return error.MappingHelperWaitFailed;
     }
