@@ -35,11 +35,12 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
 
     const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
-    try libcontainer.runtime.deleteWithForce(
+    try libcontainer.runtime.deleteWithEnv(
         allocator,
         root_dir,
         container_name,
         res.args.force != 0,
+        init.minimal.environ,
     );
 }
 

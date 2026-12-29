@@ -82,6 +82,14 @@ by default thorcon using libseccomp bundled, if you want to use system libseccom
 $ make build SYSTEM_SECCOMP=1
 ```
 
+By default, `thorcon spec --rootless --subids` looks up the effective UID in
+`/etc/passwd`. Both `/etc/subuid` and `/etc/subgid` accept a username or
+numeric UID. The first matching entry wins. Numeric entries also work when
+the user has no local account.
+
+For hosts using glibc NSS services such as LDAP or SSSD, build with
+`zig build -Dabi=gnu -Didentity=libc` to use the system's `getpwuid` lookup.
+
 ### Tutorial
 
 Lets try to run a container that executes sleep 30 with thorcon. You may need root permission.

@@ -10,22 +10,42 @@ const linux = std.os.linux;
 pub const Stage = enum { prestart, createRuntime, createContainer, startContainer, poststart, poststop };
 
 pub fn poststop(allocator: std.mem.Allocator, list: []const Hook, input: state.OciState) void {
+    return poststopWithEnv(allocator, list, input, .empty);
+}
+
+pub fn poststopWithEnv(
+    allocator: std.mem.Allocator,
+    list: []const Hook,
+    input: state.OciState,
+    host_env: std.process.Environ,
+) void {
     if (list.len == 0) return;
-    execute(allocator, list, input, .poststop, null) catch |err| {
+    execute(allocator, list, input, .poststop, null, host_env) catch |err| {
         std.log.warn("cannot prepare poststop hooks: {s}", .{@errorName(err)});
     };
 }
 
 pub fn poststart(allocator: std.mem.Allocator, list: []const Hook, input: state.OciState) !void {
-    try execute(allocator, list, input, .poststart, null);
+    return poststartWithEnv(allocator, list, input, .empty);
+}
+
+pub fn poststartWithEnv(
+    allocator: std.mem.Allocator,
+    list: []const Hook,
+    input: state.OciState,
+    host_env: std.process.Environ,
+) !void {
+    try execute(allocator, list, input, .poststart, null, host_env);
 }
 
 pub fn startContainer(list: []const Hook, input: state.OciState) !void {
-    try execute(std.heap.page_allocator, list, input, .startContainer, null);
+    // Never pass the runtime environment across the root switch.
+    try execute(std.heap.page_allocator, list, input, .startContainer, null, .empty);
 }
 
 // Both host-side stages run at the same pre-pivot synchronization point.
 pub const RuntimeCreate = struct {
+    host_env: std.process.Environ = .empty,
     prestart: []const Hook = &.{},
     create_runtime: []const Hook = &.{},
 
@@ -39,19 +59,29 @@ pub const RuntimeCreate = struct {
             var legacy = input;
 
             legacy.status = .created;
-            try execute(allocator, self.prestart, legacy, .prestart, null);
+            try execute(allocator, self.prestart, legacy, .prestart, null, self.host_env);
         }
 
         if (self.create_runtime.len != 0)
-            try createRuntime(allocator, self.create_runtime, input);
+            try createRuntimeWithEnv(allocator, self.create_runtime, input, self.host_env);
     }
 };
 
 pub fn createRuntime(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciState) !void {
-    return execute(allocator, hooks, input, .createRuntime, null);
+    return createRuntimeWithEnv(allocator, hooks, input, .empty);
+}
+
+pub fn createRuntimeWithEnv(
+    allocator: std.mem.Allocator,
+    hooks: []const Hook,
+    input: state.OciState,
+    host_env: std.process.Environ,
+) !void {
+    return execute(allocator, hooks, input, .createRuntime, null, host_env);
 }
 
 pub const Container = struct {
+    host_env: std.process.Environ = .empty,
     list: []const Hook,
     files: []const linux.fd_t,
     input: state.OciState,
@@ -61,7 +91,7 @@ pub const Container = struct {
         var input = self.input;
 
         input.pid = @intCast(try self.ready.waitForHooks());
-        try execute(std.heap.page_allocator, self.list, input, .createContainer, self.files);
+        try execute(std.heap.page_allocator, self.list, input, .createContainer, self.files, self.host_env);
         try self.ready.containerHooksDone();
     }
 };
@@ -93,7 +123,14 @@ pub fn closeFiles(a: std.mem.Allocator, files: []linux.fd_t, count: usize) void 
     a.free(files);
 }
 
-fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciState, stage: Stage, files: ?[]const linux.fd_t) !void {
+fn execute(
+    allocator: std.mem.Allocator,
+    hooks: []const Hook,
+    input: state.OciState,
+    stage: Stage,
+    files: ?[]const linux.fd_t,
+    host_env: std.process.Environ,
+) !void {
     // OCI 1.3 changed poststart failure from warn-and-continue to fatal.
     const warn_only = if (stage == .poststart) blk: {
         const version = try std.SemanticVersion.parse(input.ociVersion);
@@ -104,14 +141,10 @@ fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciSt
     defer allocator.free(json);
 
     for (hooks, 0..) |hook, index| {
-        // The host bundle is only metadata after the root switch.
-        // Never inherit runtime environment variables into the container.
-        var command = hook;
+        const cwd = if (stage == .startContainer) "/" else input.bundle;
+        const file = if (files) |fds| fds[index] else null;
 
-        if (stage == .startContainer and command.env == null)
-            command.env = &.{};
-
-        run(allocator, command, if (stage == .startContainer) "/" else input.bundle, json, if (files) |fds| fds[index] else null) catch |err| {
+        run(allocator, hook, cwd, json, file, host_env) catch |err| {
             std.log.warn("{s} hook {d} ({s}) failed: {s}", .{ @tagName(stage), index, hook.path, @errorName(err) });
 
             if (warn_only) continue;
@@ -121,7 +154,14 @@ fn execute(allocator: std.mem.Allocator, hooks: []const Hook, input: state.OciSt
     }
 }
 
-fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: []const u8, executable: ?linux.fd_t) !void {
+fn run(
+    allocator: std.mem.Allocator,
+    hook: Hook,
+    working_dir: []const u8,
+    json: []const u8,
+    executable: ?linux.fd_t,
+    host_env: std.process.Environ,
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
 
     defer arena.deinit();
@@ -131,10 +171,10 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
     const cwd = try a.dupeSentinel(u8, working_dir, 0);
     const args: []const []const u8 = hook.args orelse &.{};
     const argv = try config.makeCStringArray(a, if (args.len == 0) &.{hook.path} else args);
-    const envp = if (hook.env) |env|
-        try config.makeCStringArray(a, env)
+    const envp: [*:null]const ?[*:0]const u8 = if (hook.env) |env|
+        @ptrCast((try config.makeCStringArray(a, env)).ptr)
     else
-        null;
+        host_env.block.slice.ptr;
 
     // A separate anonymous file per hook avoids blocking on a full pipe
     // when a hook ignores stdin or the annotations are large.
@@ -171,14 +211,12 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 
         process.prepareContext(cwd, 0) catch linux.exit_group(126);
 
-        const hook_env = if (envp) |env| env.ptr else std.c.environ;
-
         if (executable) |file| {
-            const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(hook_env), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+            const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), envp, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
             // A shebang interpreter needs the script descriptor after exec.
             if (linux.errno(exec_rc) == .NOENT and linux.errno(linux.fcntl(file, linux.F.SETFD, 0)) == .SUCCESS)
-                _ = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(hook_env), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
-        } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(hook_env));
+                _ = linux.execveat(file, "", @ptrCast(argv.ptr), envp, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+        } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), envp);
         linux.exit_group(127);
     }
 
@@ -265,10 +303,10 @@ test "createRuntime supplies OCI state, argv and environment to each hook" {
 test "hook failure and timeout abort execution" {
     const a = std.testing.allocator;
 
-    try std.testing.expectError(error.HookFailed, run(a, .{ .path = "/bin/false" }, "/", "{}", null));
+    try std.testing.expectError(error.HookFailed, run(a, .{ .path = "/bin/false" }, "/", "{}", null, .empty));
     var args = [_][]const u8{ "sleep", "10" };
 
-    try std.testing.expectError(error.HookTimeout, run(a, .{ .path = "/bin/sleep", .args = &args, .timeout = 1 }, "/", "{}", null));
+    try std.testing.expectError(error.HookTimeout, run(a, .{ .path = "/bin/sleep", .args = &args, .timeout = 1 }, "/", "{}", null, .empty));
 }
 
 test "createContainer waits for createRuntime and uses the runtime PID and pinned executable" {
@@ -331,7 +369,7 @@ test "createContainer stops at the first failing executable" {
     const files = try openFiles(a, &list);
 
     defer closeFiles(a, files, files.len);
-    try std.testing.expectError(error.HookFailed, execute(a, &list, input, .createContainer, files));
+    try std.testing.expectError(error.HookFailed, execute(a, &list, input, .createContainer, files, .empty));
 }
 
 test "startContainer uses the container root and keeps the host bundle in state" {
@@ -411,4 +449,27 @@ test "prestart runs alone or before createRuntime and failure stops both lists" 
         expected.status = status;
         try std.testing.expectEqualDeep(expected, parsed.value);
     }
+}
+
+test "only omitted host hook environments inherit the caller's variables" {
+    const input = state.OciState{
+        .ociVersion = "1.1.0",
+        .id = "demo",
+        .status = .creating,
+        .pid = 123,
+        .bundle = "/",
+    };
+    const host_env: std.process.Environ = .{ .block = .{ .slice = &.{"HOST_ONLY=yes"} } };
+    var inherit = [_][]const u8{ "sh", "-c", "test \"$HOST_ONLY\" = yes" };
+    var empty = [_][]const u8{ "sh", "-c", "test -z \"$HOST_ONLY\"" };
+    var explicit = [_][]const u8{ "sh", "-c", "test -z \"$HOST_ONLY\" && test \"$HOOK_ONLY\" = yes" };
+    var env = [_][]const u8{"HOOK_ONLY=yes"};
+
+    try createRuntimeWithEnv(std.testing.allocator, &.{
+        .{ .path = "/bin/sh", .args = &inherit },
+        .{ .path = "/bin/sh", .args = &empty, .env = &.{} },
+        .{ .path = "/bin/sh", .args = &explicit, .env = &env },
+    }, input, host_env);
+
+    try startContainer(&.{.{ .path = "/bin/sh", .args = &empty }}, input);
 }

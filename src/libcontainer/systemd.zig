@@ -35,7 +35,13 @@ pub const Scope = struct {
     }
 };
 
-fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: linux.pid_t) !void {
+fn startScope(
+    bus: Bus,
+    slice: [*:0]const u8,
+    unit: [*:0]const u8,
+    pid: linux.pid_t,
+    host_env: std.process.Environ,
+) !void {
     var buf: [24]u8 = undefined;
     const number = try std.fmt.bufPrintSentinel(&buf, "{d}", .{pid}, 0);
     const argv = [_:null]?[*:0]const u8{
@@ -72,7 +78,7 @@ fn startScope(bus: Bus, slice: [*:0]const u8, unit: [*:0]const u8, pid: linux.pi
         if (@import("process.zig").protectDescriptors(0) != .SUCCESS)
             linux.exit_group(125);
 
-        _ = linux.execve(argv[0].?, @ptrCast(&argv), @ptrCast(std.c.environ));
+        _ = linux.execve(argv[0].?, @ptrCast(&argv), host_env.block.slice.ptr);
         linux.exit_group(127);
     }
 
@@ -106,6 +112,16 @@ fn scopePath(path: []const u8, slice: []const u8, unit: []const u8) bool {
 }
 
 pub fn delegate(bus: Bus, pid: linux.pid_t, requested: ?Scope, buffer: []u8) ![:0]const u8 {
+    return delegateWithEnv(bus, pid, requested, buffer, .empty);
+}
+
+pub fn delegateWithEnv(
+    bus: Bus,
+    pid: linux.pid_t,
+    requested: ?Scope,
+    buffer: []u8,
+    host_env: std.process.Environ,
+) ![:0]const u8 {
     var slice_buf: [256]u8 = undefined;
     var unit_buf: [256]u8 = undefined;
     const slice = try std.fmt.bufPrintSentinel(&slice_buf, "{s}", .{if (requested) |scope| scope.slice else "thorcon.slice"}, 0);
@@ -117,7 +133,7 @@ pub fn delegate(bus: Bus, pid: linux.pid_t, requested: ?Scope, buffer: []u8) ![:
     var original: [4096]u8 = undefined;
     var current: [4096]u8 = undefined;
     const before = try membership(pid, &original);
-    startScope(bus, slice.ptr, unit.ptr, pid) catch |err| {
+    startScope(bus, slice.ptr, unit.ptr, pid, host_env) catch |err| {
         if (!std.mem.eql(u8, before, try membership(pid, &current)))
             return error.UnexpectedCgroup;
 

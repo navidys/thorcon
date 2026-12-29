@@ -36,10 +36,11 @@ pub fn exec(init: std.process.Init, iter: *std.process.Args.Iterator, main_args:
     const root_dir = main_args.args.root orelse libcontainer.state.default_root;
     const container_name = res.positionals[0] orelse return error.MissingContainerName;
 
-    try libcontainer.runtime.start(
+    try libcontainer.runtime.startWithEnv(
         allocator,
         root_dir,
         container_name,
+        init.minimal.environ,
     );
 }
 

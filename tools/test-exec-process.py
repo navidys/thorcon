@@ -23,7 +23,9 @@ PROBE = r"""
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+    if (getenv("THORCON_HOST_ONLY")) return 90;
     if (argc == 1) return 1;
+    if (!strcmp(argv[1], "hook")) return 0;
     if (!strcmp(argv[1], "hold")) {
         if (sched_getscheduler(0) != SCHED_BATCH || getpriority(PRIO_PROCESS,0) != 2 ||
             syscall(SYS_ioprio_get, 1, 0) != (2<<13)+4) return 2;
@@ -76,6 +78,7 @@ def check(bundle):
 
     def run(*args, data=None, code=0):
         result = subprocess.run([*cli, *args], cwd=bundle, input=data, text=True,
+                                env=dict(os.environ, THORCON_HOST_ONLY=args[0]),
                                 capture_output=True, timeout=10)
         assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
         return result.stdout.strip()
@@ -99,6 +102,12 @@ def check(bundle):
                            scheduler={"policy": "SCHED_BATCH", "nice": 2},
                            ioPriority={"class": "IOPRIO_CLASS_BE", "priority": 4})
     spec["linux"].pop("resources", None)
+    # Each host hook inherits the environment of the invoking CLI command.
+    spec["hooks"] = {
+        stage: [dict(path="/bin/sh", args=["sh", "-c", f'echo "$THORCON_HOST_ONLY" > {stage}'])]
+        for stage in ("createRuntime", "poststart", "poststop")
+    }
+    spec["hooks"]["startContainer"] = [dict(path="/probe", args=["probe", "hook"])]
     path.write_text(json.dumps(spec))
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.settimeout(5)
@@ -127,6 +136,8 @@ def check(bundle):
         check_pidfd(int(initfile.read_text()))
         run("start", "demo")
         wait(root / "ready")
+        assert (bundle / "createRuntime").read_text().strip() == "create"
+        assert (bundle / "poststart").read_text().strip() == "start"
         proc = bundle / "process.json"
         base = dict(args=["/probe", "check"], cwd="/", user=dict(uid=0, gid=0, umask=23),
                     env=["CHECK=ok"], noNewPrivileges=True)
@@ -163,9 +174,11 @@ def check(bundle):
     finally:
         run("delete", "--force", "demo")
 
+    assert (bundle / "poststop").read_text().strip() == "delete"
     run("run", "-d", "--pidfd-socket", addr, "--pid-file", initfile, "second")
     try:
         check_pidfd(int(initfile.read_text()))
+        assert (bundle / "poststart").read_text().strip() == "run"
     finally:
         run("delete", "--force", "second")
         listener.close()

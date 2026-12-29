@@ -702,7 +702,7 @@ fn testStartGate(expected: std.meta.Tag(StartOutcome)) !void {
             var arg0 = "/bin/true".*;
             var argv = [_:null]?[*:0]u8{&arg0};
 
-            const err = @backingInt(linux.errno(linux.execve("/bin/true", @ptrCast(&argv), @ptrCast(std.c.environ))));
+            const err = @backingInt(linux.errno(linux.execve("/bin/true", @ptrCast(&argv), &.{})));
             ticket.reportExecFailure(err) catch linux.exit_group(2);
             linux.exit_group(3);
         }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const identity = @import("identity.zig");
 const sys = @import("linux_syscalls.zig");
 const linux = std.os.linux;
 pub const Entry = @import("ocispec").runtime.LinuxIdMapping;
@@ -150,26 +151,38 @@ pub fn parseProc(a: std.mem.Allocator, data: []const u8, caller: ?u32) ![]Entry 
 }
 
 pub fn subordinate(io: std.Io, a: std.mem.Allocator, path: []const u8) !Entry {
+    const uid = linux.geteuid();
+    const name = try identity.usernameForUid(io, a, uid);
+
+    defer if (name) |value| a.free(value);
+
+    return subordinateFor(io, a, path, uid, name);
+}
+
+pub fn subordinateFor(
+    io: std.Io,
+    a: std.mem.Allocator,
+    path: []const u8,
+    uid: linux.uid_t,
+    name: ?[]const u8,
+) !Entry {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
 
     defer a.free(data);
 
-    const uid = linux.geteuid();
-    const user = std.c.getpwuid(uid) orelse return error.UnknownUser;
-    const name = user.name orelse return error.UnknownUser;
     var buf: [16]u8 = undefined;
 
-    return findRange(data, std.mem.span(name), try std.fmt.bufPrint(&buf, "{d}", .{uid}));
+    return findRange(data, name, try std.fmt.bufPrint(&buf, "{d}", .{uid}));
 }
 
-fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
+fn findRange(data: []const u8, username: ?[]const u8, uid: []const u8) !Entry {
     var lines = std.mem.tokenizeAny(u8, data, "\r\n");
 
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ':');
         const owner = fields.first();
 
-        if (!std.mem.eql(u8, owner, username) and !std.mem.eql(u8, owner, uid))
+        if (!std.mem.eql(u8, owner, uid) and (username == null or !std.mem.eql(u8, owner, username.?)))
             continue;
 
         const start = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidSubid, 10);
@@ -187,6 +200,15 @@ fn findRange(data: []const u8, username: []const u8, uid: []const u8) !Entry {
 // Run in the host user namespace while the intermediate waits. No shell
 // or PATH lookup. A failed helper must never fall back to a smaller map.
 pub fn install(helper: [*:0]const u8, pid: linux.pid_t, entries: []const Entry) !void {
+    return installWithEnv(helper, pid, entries, .empty);
+}
+
+pub fn installWithEnv(
+    helper: [*:0]const u8,
+    pid: linux.pid_t,
+    entries: []const Entry,
+    host_env: std.process.Environ,
+) !void {
     if (entries.len == 0 or entries.len > max_entries)
         return error.UnsupportedIdMapping;
 
@@ -213,7 +235,7 @@ pub fn install(helper: [*:0]const u8, pid: linux.pid_t, entries: []const Entry) 
         if (@import("process.zig").protectDescriptors(0) != .SUCCESS)
             linux.exit_group(125);
 
-        _ = linux.execve(helper, @ptrCast(&argv), @ptrCast(std.c.environ));
+        _ = linux.execve(helper, @ptrCast(&argv), host_env.block.slice.ptr);
         linux.exit_group(127);
     }
 
@@ -249,4 +271,14 @@ test "subordinate ID files accept names and numeric user IDs" {
     try std.testing.expectEqual(200000, (try findRange(data, "demo", "1000")).hostID);
     try std.testing.expectEqual(32, (try findRange(data, "other", "1001")).size);
     try std.testing.expectError(error.NoSubordinateRange, findRange(data, "missing", "1002"));
+}
+
+test "subordinate ranges preserve file order and allow unresolved numeric owners" {
+    const data = "demo:100000:32\n1000:200000:64\n";
+
+    try std.testing.expectEqual(100000, (try findRange(data, "demo", "1000")).hostID);
+    try std.testing.expectEqual(200000, (try findRange(data, null, "1000")).hostID);
+    try std.testing.expectError(error.NoSubordinateRange, findRange(data, null, "1001"));
+    try std.testing.expectError(error.InvalidSubid, findRange("1000:1", null, "1000"));
+    try std.testing.expectError(error.Overflow, findRange("1000:4294967296:1", null, "1000"));
 }
