@@ -78,11 +78,11 @@ pub fn openFiles(a: std.mem.Allocator, list: []const Hook) ![]c_int {
         const path = try a.dupeSentinel(u8, hook.path, 0);
 
         defer a.free(path);
-        fd.* = sys.result(linux.open(path.ptr, .{ .PATH = true, .CLOEXEC = true }, 0));
+        const opened = linux.open(path.ptr, .{ .PATH = true, .CLOEXEC = true }, 0);
 
-        if (fd.* < 0)
+        if (linux.errno(opened) != .SUCCESS)
             return error.OpenContainerHookFailed;
-
+        fd.* = @intCast(opened);
         count += 1;
     }
 
@@ -139,36 +139,35 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
 
     // A separate anonymous file per hook avoids blocking on a full pipe
     // when a hook ignores stdin or the annotations are large.
-    const fd = sys.result(linux.memfd_create("oci-state", c.MFD_CLOEXEC));
-
-    if (fd < 0)
-        return error.HookInputFailed;
+    const fd_rc = linux.memfd_create("oci-state", c.MFD_CLOEXEC);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.HookInputFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
     defer _ = linux.close(fd);
 
     var remaining = json;
 
     while (remaining.len != 0) {
-        const n = sys.count(linux.write(fd, remaining.ptr, remaining.len));
+        const n = linux.write(fd, remaining.ptr, remaining.len);
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        const write_err = linux.errno(n);
+        if (write_err == .INTR) continue;
 
-        if (n <= 0)
+        if (write_err != .SUCCESS or n == 0)
             return error.HookInputFailed;
 
-        remaining = remaining[@intCast(n)..];
+        remaining = remaining[n..];
     }
 
-    if (sys.count(linux.lseek(fd, 0, c.SEEK_SET)) < 0)
+    if (linux.errno(linux.lseek(fd, 0, c.SEEK_SET)) != .SUCCESS)
         return error.HookInputFailed;
 
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.HookForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.HookForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (sys.result(linux.setpgid(0, 0)) != 0 or sys.result(linux.dup2(fd, 0)) < 0 or sys.result(linux.fcntl(0, c.F_SETFD, 0)) < 0)
+        if (linux.errno(linux.setpgid(0, 0)) != .SUCCESS or linux.errno(linux.dup2(fd, 0)) != .SUCCESS or linux.errno(linux.fcntl(0, c.F_SETFD, 0)) != .SUCCESS)
             linux.exit_group(126);
 
         process.prepareContext(cwd, 0) catch linux.exit_group(126);
@@ -176,17 +175,17 @@ fn run(allocator: std.mem.Allocator, hook: Hook, working_dir: []const u8, json: 
         if (envp) |env| std.c.environ = env;
 
         if (executable) |file| {
-            _ = sys.result(linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true }));
+            const exec_rc = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
             // A shebang interpreter needs the script descriptor after exec.
-            if (std.c._errno().* == c.ENOENT and sys.result(linux.fcntl(file, c.F_SETFD, 0)) == 0)
-                _ = sys.result(linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true }));
-        } else _ = sys.result(linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(std.c.environ)));
+            if (linux.errno(exec_rc) == .NOENT and linux.errno(linux.fcntl(file, c.F_SETFD, 0)) == .SUCCESS)
+                _ = linux.execveat(file, "", @ptrCast(argv.ptr), @ptrCast(std.c.environ), .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+        } else _ = linux.execve(path.ptr, @ptrCast(argv.ptr), @ptrCast(std.c.environ));
         linux.exit_group(127);
     }
 
     const status = wait(pid, hook.timeout) catch |err| {
-        _ = sys.result(linux.kill(-pid, .KILL));
-        _ = sys.result(linux.kill(pid, .KILL));
+        _ = linux.kill(-pid, .KILL);
+        _ = linux.kill(pid, .KILL);
         _ = reap(pid) catch {};
 
         return err;
@@ -222,10 +221,11 @@ fn wait(pid: c_int, timeout: ?i64) !c_int {
 fn reap(pid: c_int) !c_int {
     var status: c_int = 0;
 
-    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.HookWaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.HookWaitFailed,
+    };
 
     return status;
 }
@@ -292,10 +292,9 @@ test "createContainer waits for createRuntime and uses the runtime PID and pinne
     defer closeFiles(a, files, files.len);
     list[0].path = "/unavailable-in-container";
     const stage = Container{ .list = &list, .files = files, .input = input, .ready = &pair };
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.ForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
         pair.childCloseParent();

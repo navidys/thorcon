@@ -27,12 +27,9 @@ pub const Monitor = struct {
         const signals = [_]linux.SIG{ .CHLD, .WINCH, .PIPE, .TERM, .INT, .QUIT, .HUP, .USR1, .USR2 };
         for (signals) |sig| linux.sigaddset(&mask, sig);
 
-        if (sys.result(linux.sigprocmask(
-            c.SIG_BLOCK,
-            &mask,
-            &original_mask,
-        )) != 0) {
-            logErrno("sigprocmask");
+        const mask_err = linux.errno(linux.sigprocmask(c.SIG_BLOCK, &mask, &original_mask));
+        if (mask_err != .SUCCESS) {
+            logErrno("sigprocmask", mask_err);
 
             return error.SignalMaskFailed;
         }
@@ -45,20 +42,16 @@ pub const Monitor = struct {
             );
         }
 
-        const fd = sys.result(linux.signalfd(
-            -1,
-            &mask,
-            c.SFD_CLOEXEC,
-        ));
-
-        if (fd < 0) {
-            logErrno("signalfd");
+        const fd = linux.signalfd(-1, &mask, c.SFD_CLOEXEC);
+        const fd_err = linux.errno(fd);
+        if (fd_err != .SUCCESS) {
+            logErrno("signalfd", fd_err);
 
             return error.SignalFdFailed;
         }
 
         return .{
-            .signal_fd = fd,
+            .signal_fd = @intCast(fd),
             .original_mask = original_mask,
         };
     }
@@ -123,22 +116,17 @@ pub const Monitor = struct {
         var info: linux.signalfd_siginfo = undefined;
 
         while (true) {
-            const count = sys.count(linux.read(self.signal_fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo)));
+            const count = linux.read(self.signal_fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
 
-            if (count < 0) {
-                if (std.c._errno().* == c.EINTR)
-                    continue;
-
-                logErrno("read(signalfd)");
-
-                return error.SignalReadFailed;
+            switch (linux.errno(count)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => |err| {
+                    logErrno("read(signalfd)", err);
+                    return error.SignalReadFailed;
+                },
             }
-
-            if (count !=
-                @sizeOf(linux.signalfd_siginfo))
-            {
-                return error.SignalReadFailed;
-            }
+            if (count != @sizeOf(linux.signalfd_siginfo)) return error.SignalReadFailed;
 
             return info;
         }
@@ -149,21 +137,16 @@ fn checkExit(pid: c.pid_t) MonitorError!?u8 {
     while (true) {
         var status: c_int = 0;
 
-        const result = sys.result(sys.waitpid(pid, &status, c.WNOHANG));
+        const result = sys.waitpid(pid, &status, c.WNOHANG);
 
-        if (result == 0)
-            return null;
-
-        if (result < 0) {
-            if (std.c._errno().* == c.EINTR)
-                continue;
-
-            logErrno("waitpid");
-
-            return error.WaitFailed;
+        switch (linux.errno(result)) {
+            .SUCCESS => return if (result == 0) null else decodeExitStatus(status),
+            .INTR => continue,
+            else => |err| {
+                logErrno("waitpid", err);
+                return error.WaitFailed;
+            },
         }
-
-        return decodeExitStatus(status);
     }
 }
 
@@ -173,10 +156,9 @@ fn forwardSignal(pid: c.pid_t, sig: c_int) void {
         .{ sig, pid },
     );
 
-    if (sys.result(linux.kill(pid, @fromBackingInt(@intCast(sig)))) != 0) {
-        if (std.c._errno().* != c.ESRCH) {
-            logErrno("kill");
-        }
+    switch (linux.errno(linux.kill(pid, @fromBackingInt(@intCast(sig))))) {
+        .SUCCESS, .SRCH => {},
+        else => |err| logErrno("kill", err),
     }
 }
 
@@ -184,17 +166,9 @@ pub fn terminateAndReap(pid: c.pid_t) void {
     if (pid <= 0)
         return;
 
-    _ = sys.result(linux.kill(pid, .KILL));
+    _ = linux.kill(pid, .KILL);
 
-    while (true) {
-        const result = sys.result(sys.waitpid(pid, null, 0));
-
-        if (result >= 0)
-            return;
-
-        if (std.c._errno().* != c.EINTR)
-            return;
-    }
+    while (linux.errno(sys.waitpid(pid, null, 0)) == .INTR) {}
 }
 
 fn decodeExitStatus(status: c_int) u8 {
@@ -209,11 +183,8 @@ fn decodeExitStatus(status: c_int) u8 {
     return @intCast(128 + sig);
 }
 
-fn logErrno(operation: []const u8) void {
-    std.log.err(
-        "{s} failed: errno={d}",
-        .{ operation, std.c._errno().* },
-    );
+fn logErrno(operation: []const u8, err: linux.E) void {
+    std.log.err("{s} failed: errno={t}", .{ operation, err });
 }
 
 test "wait status distinguishes normal exits, signals and core dumps" {
@@ -224,10 +195,19 @@ test "wait status distinguishes normal exits, signals and core dumps" {
 }
 
 pub fn nonblocking(fd: c_int) !void {
-    const flags = sys.result(linux.fcntl(fd, c.F_GETFL, 0));
+    const flags = linux.fcntl(fd, c.F_GETFL, 0);
 
-    if (flags < 0 or sys.result(linux.fcntl(fd, c.F_SETFL, @intCast(flags | c.O_NONBLOCK))) < 0)
-        return failed("fcntl O_NONBLOCK", error.PipeFailed);
+    const get_err = linux.errno(flags);
+    if (get_err != .SUCCESS) {
+        logErrno("fcntl F_GETFL", get_err);
+        return error.PipeFailed;
+    }
+
+    const set_err = linux.errno(linux.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK));
+    if (set_err != .SUCCESS) {
+        logErrno("fcntl O_NONBLOCK", set_err);
+        return error.PipeFailed;
+    }
 }
 
 /// Host-side interactive relay. Only the master is visible here; host
@@ -244,7 +224,8 @@ pub fn superviseTty(
     resize_on_handoff: bool,
 ) !u8 {
     var read_input = interactive;
-    const host_tty = sys.isatty(0);
+    var term: linux.termios = undefined;
+    const host_tty = linux.errno(linux.tcgetattr(0, &term)) == .SUCCESS;
     var master: c_int = -1;
 
     defer closeFd(&master);
@@ -261,7 +242,16 @@ pub fn superviseTty(
 
     while (true) {
         var status: c_int = 0;
-        const n = sys.result(sys.waitpid(pid, &status, c.WNOHANG));
+        const n = sys.waitpid(pid, &status, c.WNOHANG);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| {
+                if (err == .CHILD) owned.* = null;
+                logErrno("waitpid terminal workload", err);
+                return error.WaitFailed;
+            },
+        }
 
         if (n == pid) {
             owned.* = null;
@@ -273,14 +263,6 @@ pub fn superviseTty(
             try drainPty(&master, 64);
 
             return decodeExitStatus(status);
-        }
-
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            if (std.c._errno().* == c.ECHILD) owned.* = null;
-
-            return failed("waitpid terminal workload", error.WaitFailed);
         }
 
         const can_read = read_input and master >= 0 and first == end;
@@ -298,10 +280,13 @@ pub fn superviseTty(
                 -1, .events = c.POLLIN, .revents = 0 },
         };
 
-        if (sys.result(linux.poll(&fds, fds.len, 100)) < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            return failed("poll terminal workload", error.WaitFailed);
+        switch (linux.errno(linux.poll(&fds, fds.len, 100))) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| {
+                logErrno("poll terminal workload", err);
+                return error.WaitFailed;
+            },
         }
 
         if (fds[0].revents != 0)
@@ -334,40 +319,36 @@ pub fn superviseTty(
             return error.InvalidPtyDescriptor;
 
         if (master >= 0 and can_read and fds[5].revents != 0) {
-            const count = sys.count(linux.read(0, @ptrCast(&input), input.len));
+            const count = linux.read(0, @ptrCast(&input), input.len);
 
-            if (count == 0) {
-                // A pipe cannot half-close a PTY. Send a cooked EOF once
-                // and keep draining output until the workload exits.
-                read_input = false;
-                input[0] = 4;
-                first = 0;
-                end = 1;
-            } else if (count < 0) {
-                const e = std.c._errno().*;
-
-                if (e != c.EINTR and e != c.EAGAIN)
-                    return error.ReadInputFailed;
-            } else {
-                first = 0;
-                end = @intCast(count);
+            switch (linux.errno(count)) {
+                .SUCCESS => if (count == 0) {
+                    // A pipe cannot half-close a PTY. Send a cooked EOF once
+                    // and keep draining output until the workload exits.
+                    read_input = false;
+                    input[0] = 4;
+                    first = 0;
+                    end = 1;
+                } else {
+                    first = 0;
+                    end = count;
+                },
+                .INTR, .AGAIN => {},
+                else => return error.ReadInputFailed,
             }
         }
 
         if (master >= 0 and first < end) {
-            const count = sys.count(linux.write(master, input[first..end].ptr, end - first));
+            const count = linux.write(master, input[first..end].ptr, end - first);
 
-            if (count > 0) {
-                first += @intCast(count);
-            } else if (count < 0) {
-                const e = std.c._errno().*;
-
-                if (e == c.EIO) {
+            switch (linux.errno(count)) {
+                .SUCCESS => first += count,
+                .INTR, .AGAIN => {},
+                .IO => {
                     closeFd(&master);
                     first = end;
-                } else if (e != c.EINTR and e != c.EAGAIN) {
-                    return error.WriteInputFailed;
-                }
+                },
+                else => return error.WriteInputFailed,
             }
         }
         // The workload may explicitly close all slave descriptors before
@@ -398,83 +379,37 @@ fn acceptPty(handoff: *c_int, master: *c_int) !void {
 /// Linux PTY masters report EIO (rather than zero) after the last slave
 /// closes. Both are normal end-of-stream, not container execution errors.
 fn drainPty(master: *c_int, iterations: usize) !void {
-    if (master.* < 0) return;
-    var buf: [8192]u8 = undefined;
-
-    for (0..iterations) |_| {
-        const n = sys.count(linux.read(master.*, @ptrCast(&buf), buf.len));
-
-        if (n == 0) {
-            closeFd(master);
-
-            return;
-        }
-
-        if (n < 0) {
-            const e = std.c._errno().*;
-
-            if (e == c.EINTR) continue;
-
-            if (e == c.EAGAIN) return;
-
-            if (e == c.EIO) {
-                closeFd(master);
-
-                return;
-            }
-
-            return error.ReadOutputFailed;
-        }
-
-        const count: usize = @intCast(n);
-        var offset: usize = 0;
-
-        while (offset < count) {
-            const written = sys.count(linux.write(1, buf[offset..count].ptr, count - offset));
-
-            if (written < 0 and std.c._errno().* == c.EINTR) continue;
-
-            if (written <= 0)
-                return error.WriteOutputFailed;
-
-            offset += @intCast(written);
-        }
-    }
+    return drainOutput(master, 1, iterations, .pty);
 }
 
 pub fn drain(fd: *c_int, destination: c_int, iterations: usize) !void {
+    return drainOutput(fd, destination, iterations, .pipe);
+}
+
+fn drainOutput(fd: *c_int, destination: c_int, iterations: usize, source: enum { pipe, pty }) !void {
     if (fd.* < 0) return;
     var buf: [8192]u8 = undefined;
 
     for (0..iterations) |_| {
-        const n = sys.count(linux.read(fd.*, @ptrCast(&buf), buf.len));
-
-        if (n == 0) {
-            closeFd(fd);
-
-            return;
+        const n = linux.read(fd.*, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => if (n == 0) return closeFd(fd),
+            .INTR => continue,
+            .AGAIN => return,
+            // Linux reports EIO when the last PTY slave closes.
+            .IO => if (source == .pty) return closeFd(fd) else return error.ReadOutputFailed,
+            else => return error.ReadOutputFailed,
         }
 
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            if (std.c._errno().* == c.EAGAIN) return;
-
-            return error.ReadOutputFailed;
-        }
-
-        const size: usize = @intCast(n);
         var offset: usize = 0;
-
-        while (offset < size) {
-            const written = sys.count(linux.write(destination, buf[offset..size].ptr, size - offset));
-
-            if (written < 0 and std.c._errno().* == c.EINTR) continue;
-
-            if (written <= 0)
-                return error.WriteOutputFailed;
-
-            offset += @intCast(written);
+        while (offset < n) {
+            const written = linux.write(destination, buf[offset..n].ptr, n - offset);
+            switch (linux.errno(written)) {
+                .SUCCESS => if (written == 0) return error.WriteOutputFailed,
+                .INTR => continue,
+                else => return error.WriteOutputFailed,
+            }
+            offset += written;
         }
     }
 }
@@ -484,9 +419,25 @@ fn closeFd(fd: *c_int) void {
     fd.* = -1;
 }
 
-fn failed(op: []const u8, e: anyerror) anyerror {
-    const eno = std.c._errno().*;
-    std.log.err("{s}: errno={d}", .{ op, eno });
+test "drain keeps an empty nonblocking pipe open until EOF" {
+    var input: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.pipe(&input));
+    defer closeFd(&input[0]);
+    defer closeFd(&input[1]);
+    try nonblocking(input[0]);
+    try drain(&input[0], -1, 1);
+    try std.testing.expect(input[0] >= 0);
 
-    return e;
+    var output: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.pipe(&output));
+    defer closeFd(&output[0]);
+    defer closeFd(&output[1]);
+    try std.testing.expectEqual(3, linux.write(input[1], "end", 3));
+    closeFd(&input[1]);
+    try drain(&input[0], output[1], 2);
+    try std.testing.expectEqual(-1, input[0]);
+    closeFd(&output[1]);
+    var buf: [3]u8 = undefined;
+    try std.testing.expectEqual(3, linux.read(output[0], &buf, buf.len));
+    try std.testing.expectEqualStrings("end", &buf);
 }

@@ -57,9 +57,9 @@ pub fn prepare(config: ProcessConfig) ProcessError!void {
 pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: ?u32) ProcessError!void {
     // Run this after pivot_root and dropping to the requested UID/GID
     // so relative paths and directory permissions are container-local.
-    if (sys.result(linux.chdir(cwd)) != 0) {
-        const err = std.c._errno().*;
-        std.log.err("chdir({s}) failed: errno={d}", .{ cwd, err });
+    const err = linux.errno(linux.chdir(cwd));
+    if (err != .SUCCESS) {
+        std.log.err("chdir({s}) failed: errno={t}", .{ cwd, err });
 
         return error.ChangeDirectoryFailed;
     }
@@ -69,10 +69,10 @@ pub fn prepareContext(cwd: [*:0]const u8, preserve_fds: ?u32) ProcessError!void 
     const fd_errno = if (preserve_fds) |count|
         protectDescriptors(count)
     else
-        0;
+        linux.E.SUCCESS;
 
-    if (fd_errno != 0) {
-        std.log.err("close_range(CLOEXEC) failed: errno={d}", .{fd_errno});
+    if (fd_errno != .SUCCESS) {
+        std.log.err("close_range(CLOEXEC) failed: errno={t}", .{fd_errno});
 
         return error.FileDescriptorSetupFailed;
     }
@@ -92,11 +92,11 @@ pub fn execAfterStart(
     // An early filter may deny close_range. In that case all internal
     // descriptors were protected before loading it and accept4 uses CLOEXEC.
     const fd_errno = if (config.descriptors_protected)
-        0
+        linux.E.SUCCESS
     else
         protectDescriptors(config.preserve_fds);
 
-    if (fd_errno != 0) {
+    if (fd_errno != .SUCCESS) {
         failStart(config, ticket, "close_range(CLOEXEC)", fd_errno, exit_not_executable);
     }
 
@@ -114,7 +114,7 @@ pub fn execAfterStart(
     );
 
     if (config.late_seccomp) |filter| {
-        filter.install() catch failStart(config, ticket, "seccomp", c.EPERM, exit_not_executable);
+        filter.install() catch failStart(config, ticket, "seccomp", .PERM, exit_not_executable);
     }
     // execvp ultimately uses execve, preserving this PID. It also gives
     // OCI args[0] execvp-compatible search semantics, including normal
@@ -123,7 +123,7 @@ pub fn execAfterStart(
 
     // A successful exec never returns. Capture errno before logging,
     // sending packets, or performing any other libc operation.
-    const err = std.c._errno().*;
+    const err: linux.E = @fromBackingInt(@intCast(std.c._errno().*));
     failStart(config, ticket, "execvp", err, execExitCode(err));
 }
 
@@ -148,29 +148,24 @@ pub fn validatePreservedFds(count: u32) !void {
 
     for (0..count) |i| {
         const fd: c_int = @intCast(3 + i);
-        const flags = sys.result(linux.fcntl(fd, c.F_GETFD, 0));
+        const flags = linux.fcntl(fd, c.F_GETFD, 0);
 
-        if (flags < 0 or flags & c.FD_CLOEXEC != 0)
+        if (linux.errno(flags) != .SUCCESS or flags & c.FD_CLOEXEC != 0)
             return error.InvalidPreserveFds;
     }
 }
 
 /// Keep stdio and the requested inherited range. Protect everything above
 /// it, including the readiness socket and start ticket, until exec.
-pub fn protectDescriptors(count: u32) c_int {
-    if (count > std.math.maxInt(c_int) - 2) return c.EINVAL;
+pub fn protectDescriptors(count: u32) linux.E {
+    if (count > std.math.maxInt(c_int) - 2) return .INVAL;
     const result = linux.syscall3(
         .close_range,
         3 + count,
         @as(usize, std.math.maxInt(c_uint)),
         close_range_cloexec,
     );
-    const signed: isize = @bitCast(result);
-
-    if (signed < 0 and signed >= -4095)
-        return @intCast(-signed);
-
-    return 0;
+    return linux.errno(result);
 }
 
 fn resetSignalDispositions() ProcessError!void {
@@ -187,12 +182,12 @@ fn resetSignalDispositions() ProcessError!void {
             .mask = linux.sigemptyset(),
             .flags = 0,
         };
-        if (sys.result(linux.sigaction(@fromBackingInt(@intCast(sig)), &action, null)) != 0) {
-            const err = std.c._errno().*;
-            if (err == c.EINVAL)
+        const err = linux.errno(linux.sigaction(@fromBackingInt(@intCast(sig)), &action, null));
+        if (err != .SUCCESS) {
+            if (err == .INVAL)
                 continue;
 
-            std.log.err("signal({d}, SIG_DFL) failed: errno={d}", .{ sig, err });
+            std.log.err("signal({d}, SIG_DFL) failed: errno={t}", .{ sig, err });
 
             return error.SignalDispositionFailed;
         }
@@ -204,34 +199,34 @@ fn resetSignalMask() ProcessError!void {
 
     // exec preserves the signal mask; clear the host monitor's inherited
     // signalfd-related blocks before the container application starts.
-    if (sys.result(linux.sigprocmask(linux.SIG.SETMASK, &mask, null)) != 0) {
-        const err = std.c._errno().*;
-        std.log.err("sigprocmask failed: errno={d}", .{err});
+    const err = linux.errno(linux.sigprocmask(linux.SIG.SETMASK, &mask, null));
+    if (err != .SUCCESS) {
+        std.log.err("sigprocmask failed: errno={t}", .{err});
 
         return error.SignalMaskFailed;
     }
 }
 
-fn execExitCode(err: c_int) c_int {
-    return if (err == c.ENOENT) exit_not_found else exit_not_executable;
+fn execExitCode(err: linux.E) c_int {
+    return if (err == .NOENT) exit_not_found else exit_not_executable;
 }
 
 fn failStart(
     config: ProcessConfig,
     ticket: *sync.ExecTicket,
     operation: []const u8,
-    err: c_int,
+    err: linux.E,
     code: c_int,
 ) noreturn {
     // The sync protocol uses its exec_failed message for a failure after
     // the start acknowledgement, including descriptor preparation.
     // reportExecFailure closes the ticket even if sending fails.
-    ticket.reportExecFailure(err) catch |report_err| {
+    ticket.reportExecFailure(@backingInt(err)) catch |report_err| {
         std.log.warn("could not notify start client: {s}", .{@errorName(report_err)});
     };
 
     std.log.err(
-        "{s}({s}) failed: errno={d}",
+        "{s}({s}) failed: errno={t}",
         .{ operation, config.path, err },
     );
 
@@ -266,39 +261,43 @@ test "validate executable, arguments and absolute cwd" {
 }
 
 test "standard execution failure exit codes" {
-    try std.testing.expectEqual(@as(c_int, 127), execExitCode(c.ENOENT));
-    try std.testing.expectEqual(@as(c_int, 126), execExitCode(c.EACCES));
-    try std.testing.expectEqual(@as(c_int, 126), execExitCode(c.ENOEXEC));
+    try std.testing.expectEqual(@as(c_int, 127), execExitCode(.NOENT));
+    try std.testing.expectEqual(@as(c_int, 126), execExitCode(.ACCES));
+    try std.testing.expectEqual(@as(c_int, 126), execExitCode(.NOEXEC));
 }
 
 test "only requested consecutive descriptors survive exec" {
     try std.testing.expectError(error.InvalidPreserveFds, validatePreservedFds(std.math.maxInt(u32)));
-    const pid = sys.result(linux.fork());
-
-    if (pid < 0)
-        return error.ForkFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
+    const pid: linux.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (sys.result(linux.dup2(1, 3)) < 0 or sys.result(linux.dup2(1, 5)) < 0) linux.exit_group(1);
+        if (linux.errno(linux.dup2(1, 3)) != .SUCCESS or linux.errno(linux.dup2(1, 5)) != .SUCCESS) linux.exit_group(1);
         _ = linux.close(4);
 
         if (validatePreservedFds(2)) |_| linux.exit_group(2) else |_| {}
-        if (sys.result(linux.dup2(1, 4)) < 0) linux.exit_group(3);
+        if (linux.errno(linux.dup2(1, 4)) != .SUCCESS) linux.exit_group(3);
         validatePreservedFds(2) catch linux.exit_group(4);
 
-        if (protectDescriptors(2) != 0) linux.exit_group(5);
+        if (protectDescriptors(2) != .SUCCESS) linux.exit_group(5);
         const argv = [_]?[*:0]const u8{ "sh", "-c", "test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/5", null };
 
-        _ = sys.result(linux.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ)));
+        _ = linux.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
         linux.exit_group(6);
     }
 
     var status: c_int = undefined;
 
-    while (sys.result(sys.waitpid(pid, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.WaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.WaitFailed,
+    };
 
     try std.testing.expectEqual(0, status);
+}
+
+test "descriptor protection rejects overflowing ranges before close_range" {
+    try std.testing.expectEqual(linux.E.INVAL, protectDescriptors(std.math.maxInt(u32)));
 }

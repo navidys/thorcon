@@ -122,16 +122,15 @@ pub fn openProc(settings: ?Settings) !c_int {
     if (entries.map.count() == 0 or (entries.map.count() == 1 and domainName(entries) != null))
         return -1;
 
-    const fd = sys.result(linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
-
-    if (fd < 0)
-        return error.OpenSysctlFailed;
+    const fd_rc = linux.open("/proc", .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenSysctlFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
     errdefer _ = linux.close(fd);
 
     var fs: c.struct_statfs = undefined;
 
-    if (sys.result(sys.fstatfs(fd, &fs)) != 0 or fs.f_type != 0x9fa0)
+    if (linux.errno(sys.fstatfs(fd, &fs)) != .SUCCESS or fs.f_type != 0x9fa0)
         return error.InvalidProcfs;
 
     return fd;
@@ -158,12 +157,12 @@ fn write(proc: c_int, name: []const u8, value: []const u8) !void {
     defer _ = linux.close(fd);
 
     while (true) {
-        const n = sys.count(linux.write(fd, value.ptr, value.len));
+        const n = linux.write(fd, value.ptr, value.len);
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
-
+        const write_err = linux.errno(n);
+        if (write_err == .INTR) continue;
         if (n != value.len) {
-            std.log.err("write /proc/{s} failed: errno={d}", .{ path, if (n < 0) std.c._errno().* else c.EIO });
+            std.log.err("write /proc/{s} failed: errno={t}", .{ path, if (write_err == .SUCCESS) linux.E.IO else write_err });
 
             return error.WriteSysctlFailed;
         }

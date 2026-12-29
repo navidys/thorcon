@@ -47,13 +47,15 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
     var buf: [4096]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.InvalidLogPath;
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true };
-    const fd = sys.result(linux.open(z.ptr, flags, @as(c.mode_t, 0o600)));
+    const opened = linux.open(z.ptr, flags, @as(c.mode_t, 0o600));
 
-    if (fd < 0) {
-        std.log.err("open log {s} failed: errno={d}", .{ name, std.c._errno().* });
+    const open_err = linux.errno(opened);
+    if (open_err != .SUCCESS) {
+        std.log.err("open log {s} failed: errno={t}", .{ name, open_err });
 
         return error.OpenLogFailed;
     }
+    const fd: linux.fd_t = @intCast(opened);
     defer if (fd < 3) {
         _ = linux.close(fd);
     };
@@ -62,19 +64,19 @@ pub fn configure(path: ?[]const u8, kind: ?[]const u8, level: ?[]const u8, debug
     };
     var st: sys.Stat = undefined;
 
-    if (sys.fstat(fd, &st) != 0 or st.mode & c.S_IFMT != c.S_IFREG or st.nlink != 1)
+    if (sys.fstat(fd, &st) != .SUCCESS or st.mode & c.S_IFMT != c.S_IFREG or st.nlink != 1)
         return error.InvalidLogTarget;
 
     // Never accidentally turn a closed stdin/stdout/stderr into the log file.
-    destination = if (fd >= 3)
-        fd
-    else
-        sys.result(linux.fcntl(fd, c.F_DUPFD_CLOEXEC, 3));
-
-    if (destination < 0) {
-        destination = 2;
-
-        return error.OpenLogFailed;
+    if (fd >= 3) {
+        destination = fd;
+    } else {
+        const dup = linux.fcntl(fd, c.F_DUPFD_CLOEXEC, 3);
+        if (linux.errno(dup) != .SUCCESS) {
+            destination = 2;
+            return error.OpenLogFailed;
+        }
+        destination = @intCast(dup);
     }
 }
 
@@ -146,9 +148,6 @@ fn render(writer: *std.Io.Writer, kind: Format, level: Level, msg: []const u8, t
 
 pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
     if (@backingInt(level) > @backingInt(threshold)) return;
-    const saved = std.c._errno().*;
-
-    defer std.c._errno().* = saved;
 
     var message: [max_message]u8 = undefined;
     var text = std.Io.Writer.fixed(&message);
@@ -185,18 +184,19 @@ pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt
     var offset: usize = 0;
 
     while (offset < line.len) {
-        const n = sys.count(linux.write(destination, line[offset..].ptr, line.len - offset));
+        const n = linux.write(destination, line[offset..].ptr, line.len - offset);
 
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        const write_err = linux.errno(n);
+        if (write_err == .INTR) continue;
 
-        if (n <= 0) {
+        if (write_err != .SUCCESS or n == 0) {
             // A full or unavailable log must not hide a runtime failure.
             if (destination != 2 and level == .err)
-                _ = sys.count(linux.write(2, line.ptr, line.len));
+                _ = linux.write(2, line.ptr, line.len);
 
             break;
         }
-        offset += @intCast(n);
+        offset += n;
     }
 }
 

@@ -13,10 +13,9 @@ pub fn rootlessUid() !?u32 {
 
     if (uid != 0) return uid;
 
-    const fd = sys.result(linux.open("/proc/self/uid_map", .{ .CLOEXEC = true }, 0));
-
-    if (fd < 0)
-        return error.ReadUidMapFailed;
+    const fd_rc = linux.open("/proc/self/uid_map", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.ReadUidMapFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
     defer _ = linux.close(fd);
 
@@ -24,16 +23,16 @@ pub fn rootlessUid() !?u32 {
     var used: usize = 0;
 
     while (used < buf.len) {
-        const n = sys.count(linux.read(fd, buf[used..].ptr, buf.len - used));
+        const n = linux.read(fd, buf[used..].ptr, buf.len - used);
 
-        if (n < 0) {
-            if (std.c._errno().* == c.EINTR) continue;
-
-            return error.ReadUidMapFailed;
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.ReadUidMapFailed,
         }
 
         if (n == 0) return mappedRootUid(buf[0..used]);
-        used += @intCast(n);
+        used += n;
     }
 
     return error.UnsupportedIdMapping;
@@ -206,25 +205,25 @@ pub fn install(helper: [*:0]const u8, pid: c.pid_t, entries: []const Entry) !voi
     }
     argv[n] = null;
 
-    const child = sys.result(linux.fork());
-
-    if (child < 0)
-        return error.MappingHelperForkFailed;
+    const child_rc = linux.fork();
+    if (linux.errno(child_rc) != .SUCCESS) return error.MappingHelperForkFailed;
+    const child: linux.pid_t = @intCast(child_rc);
 
     if (child == 0) {
-        if (@import("process.zig").protectDescriptors(0) != 0)
+        if (@import("process.zig").protectDescriptors(0) != .SUCCESS)
             linux.exit_group(125);
 
-        _ = sys.result(linux.execve(helper, @ptrCast(&argv), @ptrCast(std.c.environ)));
+        _ = linux.execve(helper, @ptrCast(&argv), @ptrCast(std.c.environ));
         linux.exit_group(127);
     }
 
     var status: c_int = undefined;
 
-    while (sys.result(sys.waitpid(child, &status, 0)) < 0) {
-        if (std.c._errno().* != c.EINTR)
-            return error.MappingHelperWaitFailed;
-    }
+    while (true) switch (linux.errno(sys.waitpid(child, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.MappingHelperWaitFailed,
+    };
 
     if (status != 0)
         return error.MappingHelperFailed;
