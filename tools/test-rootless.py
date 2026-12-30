@@ -152,7 +152,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         # No manager may silently discard requested limits.
         for request in ("none", "auto", "systemd"):
             result = subprocess.run(
-                [thorcon, "create", "--cgroup-manager", request, "demo"],
+                [thorcon, "--cgroup-manager", request, "create", "demo"],
                 cwd=bundle, env=env, capture_output=True, text=True, timeout=10,
             )
             expected = "RootlessCgroupUnsupported" if request == "none" else "UserManagerUnavailable"
@@ -167,7 +167,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                        {"unified": {"memory.oom.group": "1"}}):
             spec["linux"]["resources"] = single
             path.write_text(json.dumps(spec))
-            result = subprocess.run([thorcon, "create", "--cgroup-manager", "auto", "demo"],
+            result = subprocess.run([thorcon, "--cgroup-manager", "auto", "create", "demo"],
                                     cwd=bundle, env=env, capture_output=True, text=True, timeout=10)
             assert result.returncode and "UserManagerUnavailable" in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()
@@ -185,7 +185,8 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 time.sleep(0.02)
         run("delete", name)
 
-    options = ["--cgroup-manager", manager]
+    global_options = ["--cgroup-manager", manager]
+    options = []
     if no_pivot:
         options.append("--no-pivot")
     def masks(status):
@@ -198,10 +199,10 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     defaults = {**empty, "CapBnd:": 0x20000420}
     if not subids:
         defaults.update({"CapEff:": 0x20000420, "CapPrm:": 0x20000420})
-    assert masks(run("run", *options, "demo")) == defaults
+    assert masks(run(*global_options, "run", *options, "demo")) == defaults
     spec["process"].pop("capabilities", None)
     path.write_text(json.dumps(spec))
-    assert masks(run("run", *options, "demo")) == empty
+    assert masks(run(*global_options, "run", *options, "demo")) == empty
     spec["process"]["capabilities"] = {"bounding": ["CAP_KILL"], "permitted": ["CAP_KILL"],
                                        "effective": ["CAP_KILL"]}
     path.write_text(json.dumps(spec))
@@ -209,7 +210,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     partial = {**empty, "CapBnd:": kill}
     if not subids:
         partial.update({"CapEff:": kill, "CapPrm:": kill})
-    assert masks(run("run", *options, "demo")) == partial
+    assert masks(run(*global_options, "run", *options, "demo")) == partial
     # Include a capability in the upper word and a nonzero ambient set.
     names = ["CAP_KILL", "CAP_AUDIT_READ"]
     expected_caps = dict.fromkeys(empty, kill | (1 << 37))
@@ -217,7 +218,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         ("bounding", "effective", "permitted", "ambient", "inheritable"), names)
     spec["process"].update(terminal=True, args=["/probe", "tty"])
     path.write_text(json.dumps(spec))
-    command = [thorcon, "run", *options, "demo"]
+    command = [thorcon, *global_options, "run", *options, "demo"]
     def controlling_terminal():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -259,7 +260,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
     path.write_text(json.dumps(spec))
     for flags in ([], ["--keep"]):
         result = subprocess.run(
-            [thorcon, "run", *options, *flags, "demo"], cwd=bundle, env=env,
+            [thorcon, *global_options, "run", *options, *flags, "demo"], cwd=bundle, env=env,
             stdout=subprocess.PIPE, text=True, timeout=10,
         )
         assert result.returncode == 37 and result.stdout == "finished\n", result
@@ -272,13 +273,13 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
 
     spec["process"]["args"] = ["/probe"]
     path.write_text(json.dumps(spec))
-    run("run", "--detach", *options, "demo")
+    run(*global_options, "run", "--detach", *options, "demo")
     try:
         assert json.loads(run("state", "demo"))["status"] == "running"
     finally:
         cleanup()
 
-    run("create", *options, "demo")
+    run(*global_options, "create", *options, "demo")
     try:
         state = json.loads(run("state", "demo"))
         assert state["status"] == "created"
@@ -287,7 +288,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
         if manager == "none" and not subids:
             # Reuse the donor's user namespace and its owned namespaces.
             joined = json.loads(path.read_text())
-            for key in ("uidMappings", "gidMappings", "timeOffsets"):
+            for key in ("uidMappings", "gidMappings", "timeOffsets", "maskedPaths", "readonlyPaths", "rootfsPropagation"):
                 joined["linux"].pop(key, None)
             joined.pop("hostname", None)
             joined["mounts"] = []
@@ -301,12 +302,12 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
             network = next(ns for ns in bad["linux"]["namespaces"] if ns["type"] == "network")
             network["path"] = str(proc / "ns/ipc")
             join_path.write_text(json.dumps(bad))
-            result = subprocess.run([thorcon, "create", *options, "-f", str(join_path), "joined"],
+            result = subprocess.run([thorcon, *global_options, "create", *options, "-f", str(join_path), "joined"],
                                     cwd=bundle, env=env, text=True, capture_output=True, timeout=10)
             assert result.returncode and "WrongNamespaceType" in result.stderr, result.stderr
             assert not (bundle / "thorcon/joined").exists()
             join_path.write_text(json.dumps(joined))
-            run("create", *options, "-f", str(join_path), "joined")
+            run(*global_options, "create", *options, "-f", str(join_path), "joined")
             try:
                 other = json.loads(run("state", "joined"))
                 assert other["pid"] != state["pid"]
@@ -410,7 +411,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 "devices": [{"allow": False, "type": "c", "major": 1, "minor": 5, "access": "w"}]
             }
             path.write_text(json.dumps(spec))
-            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+            result = subprocess.run([thorcon, *global_options, "create", *options, "demo"], cwd=bundle,
                                     env=env, capture_output=True, text=True, timeout=10)
             if result.returncode:
                 assert "DeviceFilterPermissionDenied" in result.stderr, result.stderr
@@ -426,7 +427,7 @@ def test_rootless(bundle, subids, manager, no_bus, time_ns, no_pivot):
                 continue
             spec["linux"]["resources"] = resources
             path.write_text(json.dumps(spec))
-            result = subprocess.run([thorcon, "create", *options, "demo"], cwd=bundle,
+            result = subprocess.run([thorcon, *global_options, "create", *options, "demo"], cwd=bundle,
                                     env=env, capture_output=True, text=True, timeout=10)
             assert result.returncode and f"{controller} controller unavailable" in result.stderr, result.stderr
             assert not (bundle / "thorcon/demo").exists()

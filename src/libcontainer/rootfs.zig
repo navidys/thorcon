@@ -20,6 +20,12 @@ pub const RootfsError = error{
     InvalidMountPoint,
 };
 
+pub const IdMapMode = enum {
+    none,
+    single,
+    recursive,
+};
+
 pub const MountConfig = struct {
     source: ?[*:0]const u8 = null,
     target: [*:0]const u8,
@@ -34,9 +40,21 @@ pub const MountConfig = struct {
     propagation: usize = 0,
     tree: linux.fd_t = -1,
     default_devpts: bool = false,
+    idmap_mode: IdMapMode = .none,
+    uid_mappings: []const idmap.Entry = &.{},
+    gid_mappings: []const idmap.Entry = &.{},
 };
 
-const Mount = @import("ocispec").runtime.Mount;
+const idmap = @import("idmap.zig");
+// ocispec 0.6 omits the per-mount ID mappings.
+pub const Mount = struct {
+    destination: []const u8,
+    source: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    options: ?[][]const u8 = null,
+    uidMappings: ?[]const idmap.Entry = null,
+    gidMappings: ?[]const idmap.Entry = null,
+};
 
 const defaults = [_]MountConfig{
     .{ .source = "proc", .target = "/proc", .filesystem = "proc", .flags = restricted },
@@ -104,6 +122,7 @@ pub const mount_options = [_][]const u8{
     "diratime",
     "dirsync",
     "exec",
+    "idmap",
     "iversion",
     "lazytime",
     "loud",
@@ -127,6 +146,7 @@ pub const mount_options = [_][]const u8{
     "relatime",
     "remount",
     "rexec",
+    "ridmap",
     "rnoatime",
     "rnodev",
     "rnodiratime",
@@ -210,6 +230,17 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
         if (eq(opt, "bind") or eq(opt, "rbind")) bind = true;
     }
 
+    if (m.uidMappings != null or m.gidMappings != null) {
+        if (!bind)
+            return error.InvalidMountOption;
+
+        result.uid_mappings = m.uidMappings orelse return error.UnsupportedIdMapping;
+        result.gid_mappings = m.gidMappings orelse return error.UnsupportedIdMapping;
+
+        try idmap.validateRanges(result.uid_mappings, null);
+        try idmap.validateRanges(result.gid_mappings, null);
+    }
+
     var private_pts = false;
     var data: std.ArrayList(u8) = .empty;
     options: for (m.options orelse &.{}) |opt| {
@@ -217,6 +248,15 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
             return error.InvalidMountOption;
 
         if (eq(opt, "defaults")) continue;
+
+        if (eq(opt, "idmap") or eq(opt, "ridmap")) {
+            if (!bind or result.idmap_mode != .none)
+                return error.InvalidMountOption;
+
+            result.idmap_mode = if (eq(opt, "ridmap")) .recursive else .single;
+
+            continue;
+        }
 
         if (eq(opt, "bind") or eq(opt, "rbind")) {
             result.recursive = eq(opt, "rbind");
@@ -259,6 +299,9 @@ fn parseMount(a: std.mem.Allocator, bundle: []const u8, m: Mount) !MountConfig {
 
         try data.appendSlice(a, opt);
     }
+
+    if (result.uid_mappings.len != 0 and result.idmap_mode == .none)
+        result.idmap_mode = .single;
 
     if (bind) {
         if (m.source == null or data.items.len != 0 or result.flags & ~(bind_mask | linux.MS.REMOUNT | linux.MS.SILENT) != 0)
@@ -331,6 +374,18 @@ pub fn plan(a: std.mem.Allocator, bundle: []const u8, mounts: ?[]const Mount, co
         return error.PrivateDevptsRequired;
 
     return result;
+}
+
+pub fn cloneMapped(m: *MountConfig, userns: linux.fd_t) !void {
+    try cloneBind(m);
+
+    // These clones originate before the container makes its mounts private.
+    try applyAttributes(m.tree, "", linux.AT.EMPTY_PATH | linux.AT.RECURSIVE, .{ .propagation = linux.MS.PRIVATE });
+
+    var scope: u32 = linux.AT.EMPTY_PATH;
+    if (m.idmap_mode == .recursive) scope |= linux.AT.RECURSIVE;
+
+    try applyAttributes(m.tree, "", scope, .{ .attr_set = sys.MOUNT_ATTR.IDMAP, .userns_fd = @intCast(userns) });
 }
 
 // Clone host bind sources before switching roots. Detached mount descriptors
@@ -474,6 +529,11 @@ fn applyMount(m: MountConfig) !void {
 }
 
 fn attachBind(m: MountConfig) !void {
+    // A mapped tree prepared in the launcher can cross namespace boundaries
+    // via move_mount, but cannot be re-cloned in the child namespace.
+    if (m.idmap_mode != .none)
+        return moveBind(m.tree, m.target);
+
     // Allocate the final mount in OCI order. The pinned tree was cloned
     // before pivot_root and already carries the requested restrictions.
     var opts: u32 = sys.clone_tree_flags | linux.AT.EMPTY_PATH;
@@ -488,10 +548,14 @@ fn attachBind(m: MountConfig) !void {
 
     defer _ = linux.close(tree);
 
-    const err = linux.errno(linux.move_mount(tree, "", linux.AT.FDCWD, m.target, sys.move_from_fd));
+    try moveBind(tree, m.target);
+}
+
+fn moveBind(tree: linux.fd_t, target: [*:0]const u8) !void {
+    const err = linux.errno(linux.move_mount(tree, "", linux.AT.FDCWD, target, sys.move_from_fd));
 
     if (err != .SUCCESS) {
-        std.log.err("move_mount({s}) failed: errno={t}", .{ m.target, err });
+        std.log.err("move_mount({s}) failed: errno={t}", .{ target, err });
 
         return error.MountFailed;
     }
@@ -616,7 +680,7 @@ pub fn setupWithOptions(rootfs_path: [*:0]const u8, mounts: []MountConfig, optio
                 "newinstance,ptmxmode=0666,mode=0620,gid=5";
         }
 
-        if (m.filesystem == null)
+        if (m.filesystem == null and m.tree < 0)
             try cloneBind(m);
     }
 
@@ -1160,7 +1224,8 @@ test "sample OCI configuration retains mount order, flags and filesystem data" {
 
     defer parsed.deinit();
 
-    const mounts = try plan(a, "/bundle", parsed.value.mounts, true);
+    const entries = try std.json.parseFromSliceLeaky([]Mount, a, try std.json.Stringify.valueAlloc(a, parsed.value.mounts, .{}), .{});
+    const mounts = try plan(a, "/bundle", entries, true);
 
     try std.testing.expectEqual(parsed.value.mounts.?.len, mounts.len);
 
@@ -1229,7 +1294,7 @@ test "all advertised mount options parse without leaking into filesystem data" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
 
     defer arena.deinit();
-    try std.testing.expectEqual(60, mount_options.len);
+    try std.testing.expectEqual(62, mount_options.len);
 
     for (mount_options, 0..) |name, index| {
         if (index != 0)
@@ -1239,7 +1304,7 @@ test "all advertised mount options parse without leaking into filesystem data" {
         const m = try parseMount(arena.allocator(), "/", .{
             .destination = "/mnt",
             .source = "/src",
-            .type = "tmpfs",
+            .type = if (eq(name, "idmap") or eq(name, "ridmap")) "bind" else "tmpfs",
             .options = &options,
         });
         try std.testing.expect(m.data == null);
@@ -1265,4 +1330,26 @@ test "recursive mount options are independent of bind recursion and local overri
 
     try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/dest", .source = "/src", .options = &copy }));
     try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", .{ .destination = "/proc", .type = "proc", .options = &copy }));
+}
+
+test "mount mappings require valid paired ranges and unambiguous bind options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const a = arena.allocator();
+    const ranges = [_]idmap.Entry{.{ .containerID = 10, .hostID = 20, .size = 1 }};
+    var entry = Mount{ .source = "/src", .destination = "/dst", .uidMappings = &ranges };
+
+    try std.testing.expectError(error.UnsupportedIdMapping, parseMount(a, "/", entry));
+
+    entry.gidMappings = &ranges;
+    try std.testing.expectEqual(IdMapMode.single, (try parseMount(a, "/", entry)).idmap_mode);
+
+    var options = [_][]const u8{ "idmap", "ridmap" };
+    entry.options = &options;
+    try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", entry));
+
+    entry.options = null;
+    entry.type = "tmpfs";
+    try std.testing.expectError(error.InvalidMountOption, parseMount(a, "/", entry));
 }

@@ -32,7 +32,7 @@ pub fn json(allocator: std.mem.Allocator, version: []const u8, commit: []const u
             // Exec labels alone do not provide container-wide SELinux support.
             .selinux = disabled,
             .intelRdt = disabled,
-            .mountExtensions = .{ .idmap = disabled },
+            .mountExtensions = .{ .idmap = .{ .enabled = true } },
             .netDevices = disabled,
             .memoryPolicy = .{ .modes = [_][]const u8{}, .flags = [_][]const u8{} },
         },
@@ -79,14 +79,17 @@ test "OCI feature report uses wire names and the supplied build version" {
     try testing.expect(contains(report.get("mountOptions").?, "rprivate"));
     const linux = report.get("linux").?.object;
 
+    try testing.expect(linux.get("mountExtensions").?.object.get("idmap").?.object.get("enabled").?.bool);
+    try testing.expect(contains(report.get("mountOptions").?, "idmap"));
+    try testing.expect(contains(report.get("mountOptions").?, "ridmap"));
     try testing.expect(contains(linux.get("namespaces").?, "network"));
     try testing.expect(contains(linux.get("capabilities").?, "CAP_SYS_ADMIN"));
-    const cgroup = linux.get("cgroup").?.object;
 
+    const cgroup = linux.get("cgroup").?.object;
     try testing.expect(!cgroup.get("v1").?.bool and cgroup.get("v2").?.bool);
     try testing.expect(!linux.get("selinux").?.object.get("enabled").?.bool);
-    const policy = linux.get("memoryPolicy").?.object;
 
+    const policy = linux.get("memoryPolicy").?.object;
     try testing.expectEqual(0, policy.get("modes").?.array.items.len);
     try testing.expectEqual(0, policy.get("flags").?.array.items.len);
 }
