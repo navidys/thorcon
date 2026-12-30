@@ -134,6 +134,7 @@ pub const MOUNT_ATTR = struct {
     pub const STRICTATIME = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "STRICTATIME");
     pub const NODIRATIME = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "NODIRATIME");
     pub const NOSYMFOLLOW = 1 << @bitOffsetOf(linux.MOUNT_ATTR, "NOSYMFOLLOW");
+    pub const IDMAP: u64 = 0x00100000;
     // Clearing atime requires the entire field, including the reserved bit.
     pub const ATIME = 0x70;
 };

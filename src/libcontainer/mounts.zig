@@ -5,7 +5,7 @@ const std = @import("std");
 const sys = @import("linux_syscalls.zig");
 const state = @import("state.zig");
 const rootfs = @import("rootfs.zig");
-const Mount = @import("ocispec").runtime.Mount;
+const Mount = rootfs.Mount;
 const linux = std.os.linux;
 
 pub const Action = enum { add, remove };
@@ -182,7 +182,25 @@ fn apply(proc: linux.fd_t, ns: linux.fd_t, rootfd: linux.fd_t, items: []rootfs.M
 
                 if (std.mem.eql(u8, name, "cgroup2")) needs_cgroup = true;
             } else {
-                try rootfs.cloneBind(item);
+                if (item.idmap_mode == .none) {
+                    try rootfs.cloneBind(item);
+                } else {
+                    const userns = if (item.uid_mappings.len != 0)
+                        try @import("namespace.zig").mountUserNamespace(item.uid_mappings, item.gid_mappings)
+                    else blk: {
+                        const fd = linux.openat(proc, "ns/user", .{ .CLOEXEC = true }, 0);
+
+                        if (linux.errno(fd) != .SUCCESS)
+                            return error.OpenNamespaceFailed;
+
+                        break :blk @as(linux.fd_t, @intCast(fd));
+                    };
+
+                    defer _ = linux.close(userns);
+                    try rootfs.cloneMapped(item, userns);
+
+                    continue;
+                }
                 // A clone of a shared host mount must not propagate later
                 // container mount changes back to its host peers.
                 const attr: sys.MountAttr = .{ .propagation = linux.MS.PRIVATE };

@@ -178,7 +178,7 @@ The tables describe runtime capabilities. Build options, kernel support, permiss
 | Masked paths | ✅ | ✅ | ✅ | ✅ |
 | Read-only paths | ✅ | ✅ | ✅ | ✅ |
 | Standard `/dev` devices | ✅ | ✅ | ✅ | ✅ |
-| ID-mapped mounts | ❌ | ✅ | ❌ | ✅ |
+| ID-mapped mounts | ✅ | ✅ | ❌ | ✅ |
 | Add mounts to a running container via CLI | ✅ | ✅ | ❌ | ❌ |
 | Remove mounts from a running container via CLI | ✅ | ✅ | ❌ | ❌ |
 

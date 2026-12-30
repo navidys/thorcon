@@ -40,5 +40,5 @@ SPDX-License-Identifier: MIT
 | OCI compliance | Implement the OCI Runtime Specification | 🟡 |
 | Podman integration | Run containers through Podman | 🟡 |
 | Docker integration | Run containers through Docker |  |
-| ID-mapped mounts | Translate filesystem ownership per mount | |
+| ID-mapped mounts | Translate ownership on privileged bind mounts with `idmap` or `ridmap` | ✅ |
 | CRIU integration | Checkpoint and restore containers |  |

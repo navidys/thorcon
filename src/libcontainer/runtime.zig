@@ -1125,6 +1125,34 @@ fn launchLocked(
 
     defer closeFd(&sysctl_proc);
 
+    // The launcher still has privileges over the source filesystem here.
+    const mounts = config.spec.mounts;
+    defer for (mounts) |*m| {
+        if (m.idmap_mode != .none)
+            closeFd(&m.tree);
+    };
+
+    for (mounts) |*m| {
+        if (m.idmap_mode == .none)
+            continue;
+        const userns = if (m.uid_mappings.len != 0)
+            try namespace.mountUserNamespace(m.uid_mappings, m.gid_mappings)
+        else if (ns_config.new_user)
+            try namespace.mountUserNamespace(ns_config.uid_map, ns_config.gid_map)
+        else if (ns_config.join.get(.User)) |path| blk: {
+            const fd = std.os.linux.open(try allocator.dupeSentinel(u8, path, 0), .{ .CLOEXEC = true }, 0);
+
+            if (std.os.linux.errno(fd) != .SUCCESS)
+                return error.UserNamespaceFailed;
+
+            break :blk @as(std.os.linux.fd_t, @intCast(fd));
+        } else return error.MissingMountMapping;
+
+        defer _ = std.os.linux.close(userns);
+
+        try @import("rootfs.zig").cloneMapped(m, userns);
+    }
+
     const result = namespace.createPaused(ns_config, release[0], release[1]) catch |err|
         return reported("namespace creation", err, error.NamespaceCreationFailed);
 
@@ -1272,6 +1300,11 @@ fn launchLocked(
             process.execAfterStart(payload, &ticket);
         },
         .parent => |pid| {
+            for (mounts) |*m| {
+                if (m.idmap_mode != .none)
+                    closeFd(&m.tree);
+            }
+
             // createPaused already closed the parent's read endpoint.
             release[0] = -1;
             child_pid = pid;

@@ -72,7 +72,8 @@ pub const Config = struct {
             .{runtime_spec},
         );
 
-        const parsed = try loadSpec(allocator, runtime_spec);
+        var entries: ?[]rootfs_mounts.Mount = null;
+        const parsed = try loadSpec(allocator, runtime_spec, &entries);
 
         errdefer parsed.deinit();
 
@@ -129,7 +130,7 @@ pub const Config = struct {
             .mounts = if (shared_mount)
                 &.{}
             else
-                try rootfs_mounts.plan(allocator, bundle, oci_spec.mounts, terminal_enabled),
+                try rootfs_mounts.plan(allocator, bundle, entries, terminal_enabled),
 
             .process_path = process_path,
             .cwd = cwd,
@@ -290,7 +291,7 @@ pub const Config = struct {
     }
 };
 
-fn loadSpec(allocator: Allocator, path: []const u8) !std.json.Parsed(Spec) {
+fn loadSpec(allocator: Allocator, path: []const u8, entries: *?[]rootfs_mounts.Mount) !std.json.Parsed(Spec) {
     var threaded = std.Io.Threaded.init(allocator, .{});
 
     defer threaded.deinit();
@@ -299,7 +300,21 @@ fn loadSpec(allocator: Allocator, path: []const u8) !std.json.Parsed(Spec) {
 
     defer allocator.free(data);
 
-    return parseSpec(allocator, data);
+    const parsed = try parseSpec(allocator, data);
+    errdefer parsed.deinit();
+
+    if (parsed.value.mounts != null) {
+        const wire = try std.json.parseFromSliceLeaky(
+            struct { mounts: []rootfs_mounts.Mount },
+            parsed.arena.allocator(),
+            data,
+            .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
+        );
+
+        entries.* = wire.mounts;
+    }
+
+    return parsed;
 }
 
 fn parseSpec(allocator: Allocator, data: []const u8) !std.json.Parsed(Spec) {

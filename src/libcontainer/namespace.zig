@@ -828,3 +828,61 @@ test "loopback comes up in an isolated network namespace" {
 
     try std.testing.expectEqual(0, status);
 }
+
+// Pin a user namespace without requiring that its maps include UID or GID 0.
+// Closing the socket releases the helper on both success and failure.
+pub fn mountUserNamespace(uids: []const idmap.Entry, gids: []const idmap.Entry) !linux.fd_t {
+    if (linux.geteuid() != 0)
+        return error.UnprivilegedMountMapping;
+    var pair: [2]linux.fd_t = undefined;
+
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS)
+        return error.MappingSyncFailed;
+
+    const rc = linux.fork();
+    if (rc == 0) {
+        _ = linux.close(pair[0]);
+
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS)
+            linux.exit_group(1);
+
+        signalMapping(pair[1]) catch linux.exit_group(1);
+
+        var token: u8 = 0;
+
+        while (linux.errno(linux.read(pair[1], @ptrCast(&token), 1)) == .INTR) {}
+
+        linux.exit_group(0);
+    }
+
+    _ = linux.close(pair[1]);
+
+    defer {
+        _ = linux.close(pair[0]);
+
+        if (linux.errno(rc) == .SUCCESS) {
+            while (linux.errno(sys.waitpid(@intCast(rc), null, 0)) == .INTR) {}
+        }
+    }
+
+    if (linux.errno(rc) != .SUCCESS)
+        return error.UserNamespaceFailed;
+
+    const pid: linux.pid_t = @intCast(rc);
+    var token: u8 = 0;
+
+    if (linux.read(pair[0], @ptrCast(&token), 1) != 1 or token != 1)
+        return error.UserNamespaceFailed;
+
+    try writeIdMap(pid, "uid_map", uids, linux.geteuid());
+    try writeIdMap(pid, "gid_map", gids, linux.getegid());
+
+    var buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "/proc/{d}/ns/user", .{pid}, 0);
+    const fd = linux.open(path, .{ .CLOEXEC = true }, 0);
+
+    if (linux.errno(fd) != .SUCCESS)
+        return error.UserNamespaceFailed;
+
+    return @intCast(fd);
+}
